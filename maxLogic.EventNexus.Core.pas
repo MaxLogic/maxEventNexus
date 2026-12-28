@@ -200,6 +200,11 @@ procedure AutoUnsubscribe(const aInstance: TObject);
 
 type
   TmaxTopicBase = class(TmaxMonitorObject)
+  private
+    function WaitUntilDeadlineLocked: Boolean;
+    function AdmitQueuedItemLocked: Boolean;
+    function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
+    procedure DrainQueue;
   protected
     fQueue: TmaxProcQueue;
     fProcessing: boolean;
@@ -542,7 +547,11 @@ type
 			      var aDetails: TArray<TmaxDispatchErrorDetail>); static;
 			    class procedure EmitInvokeTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; aKind: TmaxTraceKind;
 			      aDurationUs: Int64; const aException: Exception); static;
-			    class procedure InvokeWithTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc); static;
+			    class procedure InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+      const aHandler, aOnException: TmaxProc; aDeferred: Boolean); static;
+    class function DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+      const aHandler, aOnException: TmaxProc): TmaxProc; static;
+    class procedure InvokeWithTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc); static;
 			    class function WildcardPrefixMatches(const aPrefix: TmaxString; const aName: TmaxString): boolean; static;
 			    class function TryParseWildcardPattern(const aPattern: TmaxString; out aPrefix: TmaxString): boolean; static;
 			    class procedure MergeDispatchError(const aSource: EmaxDispatchError; var aErrors: TmaxExceptionList;
@@ -1847,6 +1856,11 @@ begin
 end;
 
 procedure TmaxTopicBase.EndDirectDispatch;
+begin
+  DrainQueue;
+end;
+
+procedure TmaxTopicBase.DrainQueue;
 var
   lProc: TmaxProc;
 begin
@@ -1886,188 +1900,117 @@ begin
   end;
 end;
 
-function TmaxTopicBase.EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: boolean): boolean;
+function TmaxTopicBase.WaitUntilDeadlineLocked: Boolean;
 var
-  lProc: TmaxProc;
   lTimer: TMaxStopwatch;
   lDeadlineMs: Cardinal;
-  lDeadlineUs: Int64;
-  lDeadlineTicks: Int64;
   lRemainingMs: Int64;
-  lWaitMs: Cardinal;
-  lElapsedMs: Int64;
+begin
+  if fPolicy.DeadlineUs <= 0 then
+    Exit(False);
+  lDeadlineMs := Cardinal((fPolicy.DeadlineUs + 999) div 1000);
+  if lDeadlineMs = 0 then
+    lDeadlineMs := 1;
+  lTimer := TMaxStopwatch.StartNew;
+  while fQueue.Count >= fPolicy.MaxDepth do
+  begin
+    lRemainingMs := Int64(lDeadlineMs) - lTimer.ElapsedMilliseconds;
+    if lRemainingMs <= 0 then
+      Exit(False);
+    TMonitor.Wait(Self, lRemainingMs);
+  end;
+  Result := True;
+end;
+
+function TmaxTopicBase.AdmitQueuedItemLocked: Boolean;
+begin
+  Result := True;
+  // Only waiting items consume capacity, not the item currently executing.
+  if fPolicy.MaxDepth <= 0 then
+    Exit;
+  case fPolicy.Overflow of
+    DropNewest:
+      Result := fQueue.Count < fPolicy.MaxDepth;
+    DropOldest:
+      if fQueue.Count >= fPolicy.MaxDepth then
+      begin
+        fQueue.Dequeue;
+        if fCurrentQueueDepth > 0 then
+          Dec(fCurrentQueueDepth);
+        AddDropped;
+      end;
+    Block:
+      while fQueue.Count >= fPolicy.MaxDepth do
+        TMonitor.Wait(Self, Cardinal(-1));
+    Deadline:
+      Result := WaitUntilDeadlineLocked;
+  end;
+  if not Result then
+    AddDropped;
+end;
+
+function TmaxTopicBase.WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
+var
+  lDeadlineUs, lDeadlineTicks: Int64;
   lEnqueueTimer: TMaxStopwatch;
-  lWrapped: TmaxProc;
-  lNeedDeadlineGuard: boolean;
-  lEmitTrace: boolean;
-  lAlreadyProcessing: boolean;
+begin
+  lDeadlineUs := fPolicy.DeadlineUs;
+  lDeadlineTicks := (lDeadlineUs * TMaxStopwatch.Frequency) div 1000000;
+  if lDeadlineTicks <= 0 then
+    lDeadlineTicks := 1;
+  lEnqueueTimer := TMaxStopwatch.StartNew;
+  Result :=
+    procedure
+    begin
+      if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs = lDeadlineUs) and
+        (lEnqueueTimer.ElapsedTicks >= lDeadlineTicks) then
+      begin
+        AddDropped;
+        Exit;
+      end;
+      aProc();
+    end;
+end;
+
+function TmaxTopicBase.EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: Boolean): Boolean;
+var
+  lEmitTrace: Boolean;
   lTrace: TmaxDispatchTrace;
 begin
   aDispatchedInline := False;
-  Result := True;
-  lEmitTrace := False;
-  TMonitor.Enter(self);
+  TMonitor.Enter(Self);
   try
-    // Capacity check - ONLY count queued items, not the active one
-    if (fPolicy.MaxDepth > 0) then
-    begin
-      case fPolicy.Overflow of
-        DropNewest:
-          begin
-            if fQueue.Count >= fPolicy.MaxDepth then
-            begin
-              AddDropped;
-              exit(False);
-            end;
-          end;
-        DropOldest:
-          begin
-            if fQueue.Count >= fPolicy.MaxDepth then
-            begin
-              // Drop the oldest *queued* item (not the active one)
-              if fQueue.Count > 0 then
-              begin
-                fQueue.Dequeue;
-					if fCurrentQueueDepth > 0 then
-						Dec(fCurrentQueueDepth);
-					AddDropped;
-				end;
-			end;
-          end;
-        Block:
-          begin
-            while fQueue.Count >= fPolicy.MaxDepth do
-              TMonitor.Wait(self, Cardinal(-1));
-          end;
-        Deadline:
-          begin
-            if fPolicy.DeadlineUs <= 0 then
-            begin
-              AddDropped;
-              exit(False);
-            end
-            else
-            begin
-              lDeadlineMs := Cardinal((fPolicy.DeadlineUs + 999) div 1000);
-              if lDeadlineMs = 0 then
-                lDeadlineMs := 1;
-              lTimer := TMaxStopwatch.StartNew;
-              while fQueue.Count >= fPolicy.MaxDepth do
-              begin
-                lElapsedMs := lTimer.ElapsedMilliseconds;
-                lRemainingMs := Int64(lDeadlineMs) - lElapsedMs;
-                if lRemainingMs <= 0 then
-                begin
-                  AddDropped;
-                  exit(False);
-                end;
-                if lRemainingMs > High(Cardinal) then
-                  lWaitMs := High(Cardinal)
-                else
-                  lWaitMs := lRemainingMs;
-                TMonitor.Wait(self, lWaitMs);
-              end;
-            end;
-          end;
-      end;
-    end;
-
-    // Wrap with deadline staleness guard (only if the item can actually sit in the queue)
-    lNeedDeadlineGuard := (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs > 0) and (fProcessing or (fQueue.Count > 0));
-    if lNeedDeadlineGuard then
-    begin
-      lDeadlineUs := fPolicy.DeadlineUs;
-      lDeadlineTicks := (lDeadlineUs * TMaxStopwatch.Frequency) div 1000000;
-      if lDeadlineTicks <= 0 then
-        lDeadlineTicks := 1;
-
-      lEnqueueTimer := TMaxStopwatch.StartNew;
-      lWrapped :=
-        procedure
-        begin
-          if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs = lDeadlineUs) then
-          begin
-            if lEnqueueTimer.ElapsedTicks >= lDeadlineTicks then
-            begin
-              AddDropped;
-              Exit;
-            end;
-          end;
-          aProc();
-        end;
-    end
+    Result := AdmitQueuedItemLocked;
+    if not Result then
+      Exit;
+    if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs > 0) and (fProcessing or (fQueue.Count > 0)) then
+      fQueue.Enqueue(WithQueueDeadline(aProc))
     else
-      lWrapped := aProc;
-
-	fQueue.Enqueue(lWrapped);
-	Inc(fCurrentQueueDepth);
-	if fCurrentQueueDepth > fMaxQueueDepth then
-		fMaxQueueDepth := fCurrentQueueDepth;
-	CheckHighWater;
-	TouchMetrics;
-    if Assigned(gDispatchTrace) then
+      fQueue.Enqueue(aProc);
+    Inc(fCurrentQueueDepth);
+    if fCurrentQueueDepth > fMaxQueueDepth then
+      fMaxQueueDepth := fCurrentQueueDepth;
+    CheckHighWater;
+    TouchMetrics;
+    lEmitTrace := Assigned(gDispatchTrace);
+    if lEmitTrace then
     begin
+      lTrace := Default(TmaxDispatchTrace);
       lTrace.Kind := TmaxTraceKind.TraceEnqueue;
       lTrace.Topic := fMetricName;
       lTrace.Delivery := TmaxDelivery.Posting;
       lTrace.QueueDepth := fCurrentQueueDepth;
-      lTrace.DurationUs := 0;
-      lTrace.SubscriberToken := 0;
       lTrace.SubscriberIndex := -1;
-      lTrace.ExceptionClassName := '';
-      lTrace.ExceptionMessage := '';
-      lEmitTrace := True;
     end;
-    lAlreadyProcessing := fProcessing;
-    if not lAlreadyProcessing then
-    begin
-      fProcessing := True;
-      aDispatchedInline := True;
-    end;
+    aDispatchedInline := not fProcessing;
+    fProcessing := True;
   finally
-    TMonitor.exit(self);
+    TMonitor.Exit(Self);
   end;
-
   if lEmitTrace and Assigned(gDispatchTrace) then
     gDispatchTrace(lTrace);
-  if lAlreadyProcessing then
-    Exit(Result);
-  
-  // Processing loop (unchanged)
-  while True do
-  begin
-    TMonitor.Enter(self);
-    try
-      if fQueue.Count = 0 then
-      begin
-        fProcessing := False;
-        TMonitor.PulseAll(self);
-        TouchMetrics;
-        exit;
-      end;
-	lProc := fQueue.Dequeue();
-	if fCurrentQueueDepth > 0 then
-		Dec(fCurrentQueueDepth);
-	CheckHighWater;
-	TouchMetrics;
-      TMonitor.Pulse(self);
-    finally
-      TMonitor.exit(self);
-    end;
-    try
-      lProc();
-    except
-      TMonitor.Enter(self);
-      try
-        fProcessing := False;
-        TMonitor.PulseAll(self);
-        TouchMetrics;
-      finally
-        TMonitor.Exit(self);
-      end;
-      raise;
-    end;
-  end;
+  if aDispatchedInline then
+    DrainQueue;
 end;
 
 procedure TmaxTopicBase.SetSticky(aEnable: boolean);
@@ -4135,9 +4078,7 @@ begin
   try
     if not fAutoSubs.TryGetValue(aInstance, lList) then
       Exit;
-    SetLength(lSubs, lList.Count);
-    for i := 0 to lList.Count - 1 do
-      lSubs[i] := lList[i];
+    lSubs := lList.ToArray;
     fAutoSubs.Remove(aInstance);
   finally
     TMonitor.Exit(fAutoSubsLock);
@@ -5081,150 +5022,70 @@ begin
   end;
 end;
 
+class procedure TmaxBus.InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+  const aHandler, aOnException: TmaxProc; aDeferred: Boolean);
+begin
+  try
+    InvokeWithTrace(aTopic, aDelivery, aHandler);
+  except
+    on e: Exception do
+    begin
+      if Assigned(aOnException) then
+        aOnException();
+      if (aDelivery <> Posting) and Assigned(gAsyncError) then
+        gAsyncError(aTopic, e);
+      if not aDeferred then
+        raise;
+    end;
+  end;
+end;
+
+class function TmaxBus.DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+  const aHandler, aOnException: TmaxProc): TmaxProc;
+begin
+  Result :=
+    procedure
+    begin
+      InvokeDelivery(aTopic, aDelivery, aHandler, aOnException, True);
+    end;
+end;
+
 procedure TmaxBus.Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc);
 begin
   case aDelivery of
-    Posting:
-      try
-        InvokeWithTrace(aTopic, aDelivery, aHandler);
-      except
-        on e: Exception do
-        begin
-          if Assigned(aOnException) then
-            aOnException();
-          raise;
-        end;
-      end;
     Main:
-      if (TThread.CurrentThread.ThreadID = fMainThreadId) or fAsync.IsMainThread() then
-      begin
-        try
-          InvokeWithTrace(aTopic, aDelivery, aHandler);
-        except
-          on e: Exception do
-          begin
-            if Assigned(aOnException) then
-              aOnException();
-            if Assigned(gAsyncError) then
-              gAsyncError(aTopic, e);
-            raise;
-          end;
-        end;
-      end
-      else
+      if (TThread.CurrentThread.ThreadID <> fMainThreadId) and not fAsync.IsMainThread then
       begin
         if not IsConsole then
         begin
-          fAsync.RunOnMain(
-            procedure
-                begin
-                  try
-                    InvokeWithTrace(aTopic, aDelivery, aHandler);
-                  except
-                    on e: Exception do
-                begin
-                  if Assigned(aOnException) then
-                    aOnException();
-                  if Assigned(gAsyncError) then
-                    gAsyncError(aTopic, e);
-                end;
-              end;
-            end);
-        end
-        else
-        begin
-          case gMainThreadPolicy of
-            TmaxMainThreadPolicy.Strict:
-              raise EmaxMainThreadRequired.CreateFmt(
-                'Main delivery requires a UI main thread (topic=%s, postingTid=%d)',
-                [aTopic, TThread.CurrentThread.ThreadID]);
-            TmaxMainThreadPolicy.DegradeToAsync:
-              begin
-                fAsync.RunAsync(
-                  procedure
-                  begin
-                    try
-                      InvokeWithTrace(aTopic, aDelivery, aHandler);
-                    except
-                      on e: Exception do
-                      begin
-                        if Assigned(aOnException) then
-                          aOnException();
-                        if Assigned(gAsyncError) then
-                          gAsyncError(aTopic, e);
-                      end;
-                    end;
-                  end);
-              end;
-            TmaxMainThreadPolicy.DegradeToPosting:
-              begin
-                try
-                  InvokeWithTrace(aTopic, aDelivery, aHandler);
-                except
-                  on e: Exception do
-                  begin
-                    if Assigned(aOnException) then
-                      aOnException();
-                    if Assigned(gAsyncError) then
-                      gAsyncError(aTopic, e);
-                    raise;
-                  end;
-                end;
-              end;
-          end;
+          fAsync.RunOnMain(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+          Exit;
+        end;
+        case gMainThreadPolicy of
+          TmaxMainThreadPolicy.Strict:
+            raise EmaxMainThreadRequired.CreateFmt(
+              'Main delivery requires a UI main thread (topic=%s, postingTid=%d)',
+              [aTopic, TThread.CurrentThread.ThreadID]);
+          TmaxMainThreadPolicy.DegradeToAsync:
+            begin
+              fAsync.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+              Exit;
+            end;
         end;
       end;
     Async:
       begin
-        fAsync.RunAsync(
-          procedure
-          begin
-            try
-              InvokeWithTrace(aTopic, aDelivery, aHandler);
-            except
-              on e: Exception do
-              begin
-                if Assigned(aOnException) then
-                  aOnException();
-                if Assigned(gAsyncError) then
-                  gAsyncError(aTopic, e);
-              end;
-            end;
-          end);
+        fAsync.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+        Exit;
       end;
     Background:
-      if (TThread.CurrentThread.ThreadID = fMainThreadId) or fAsync.IsMainThread() then
+      if (TThread.CurrentThread.ThreadID = fMainThreadId) or fAsync.IsMainThread then
       begin
-        fAsync.RunAsync(
-          procedure
-          begin
-            try
-              InvokeWithTrace(aTopic, aDelivery, aHandler);
-            except
-              on e: Exception do
-              begin
-                if Assigned(aOnException) then
-                  aOnException();
-                if Assigned(gAsyncError) then
-                  gAsyncError(aTopic, e);
-              end;
-            end;
-          end)
-      end
-      else
-      try
-        InvokeWithTrace(aTopic, aDelivery, aHandler);
-      except
-        on e: Exception do
-        begin
-          if Assigned(aOnException) then
-            aOnException();
-          if Assigned(gAsyncError) then
-            gAsyncError(aTopic, e);
-          raise;
-        end;
+        fAsync.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+        Exit;
       end;
   end;
+  InvokeDelivery(aTopic, aDelivery, aHandler, aOnException, False);
 end;
 
 function TmaxBus.Subscribe<t>(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
@@ -8395,7 +8256,7 @@ begin
       fTyped.Add(lKey, lTopic);
     end
     else
-      lTopic := TTypedTopic<t>(lObj);
+      lTopic := lObj as TTypedTopic<t>;
     lTopic.SetMetricName(lMetric);
   finally
     TMonitor.Exit(fTypedLock);
@@ -8465,7 +8326,7 @@ begin
       lTypeDict.Add(lKey, lTopic);
     end
     else
-      lTopic := TTypedTopic<t>(lObj);
+      lTopic := lObj as TTypedTopic<t>;
     lTopic.SetMetricName(lMetric);
   finally
     TMonitor.Exit(fNamedTypedLock);
@@ -8509,7 +8370,7 @@ begin
       fGuid.Add(lGuid, lTopic);
     end
     else
-      lTopic := TTypedTopic<t>(lObj);
+      lTopic := lObj as TTypedTopic<t>;
     lTopic.SetMetricName(lMetric);
   finally
     TMonitor.Exit(fGuidLock);
@@ -8796,7 +8657,7 @@ begin
       lCreated := True;
     end
     else
-      lTopic := TTypedTopic<t>(lObj);
+      lTopic := lObj as TTypedTopic<t>;
     lTopic.SetMetricName(lMetric);
   finally
     TMonitor.Exit(fTypedLock);
@@ -8872,7 +8733,7 @@ begin
       lCreated := True;
     end
     else
-      lTopic := TTypedTopic<t>(lObj);
+      lTopic := lObj as TTypedTopic<t>;
     lTopic.SetMetricName(lMetric);
   finally
     TMonitor.Exit(fGuidLock);

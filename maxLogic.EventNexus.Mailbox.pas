@@ -349,7 +349,7 @@ begin
         lRemainingMs := Int64(aTimeoutMs) - lStarted.ElapsedMilliseconds;
         if lRemainingMs <= 0 then
           Exit(False);
-        if not TMonitor.Wait(fLock, Cardinal(lRemainingMs)) then
+        if not TMonitor.Wait(fLock, lRemainingMs) then
           Exit(False);
       end;
     end;
@@ -518,7 +518,7 @@ begin
         lRemainingMs := Int64(aDeadlineMs) - lElapsedMs;
         if lRemainingMs <= 0 then
           Exit(False);
-        Result := TMonitor.Wait(fLock, Cardinal(lRemainingMs));
+        Result := TMonitor.Wait(fLock, lRemainingMs);
       end;
   else
     Result := False;
