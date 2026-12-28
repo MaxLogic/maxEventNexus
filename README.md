@@ -150,6 +150,8 @@ An admitted asynchronous or mailbox callback holds the interface-owned bus
 through completion. For a manually owned `TmaxBus`, call `Free` from outside
 its callbacks after callers have stopped. It waits for admitted work. Avoid
 capturing a strong reference to the bus in its own subscriptions.
+A callback entering during the final interface release can also delay teardown.
+Keep callbacks independent of the thread releasing the last reference.
 
 ### Interface-first example (named topic)
 

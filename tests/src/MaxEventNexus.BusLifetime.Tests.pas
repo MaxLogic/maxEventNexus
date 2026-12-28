@@ -16,6 +16,7 @@ type
     procedure DelayedAndCoalescedTeardown;
     procedure MailboxAndScheduledTeardown;
     procedure RunningCallbackKeepsOwner;
+    procedure MailboxCallbacksKeepOwner;
     procedure ManualOwnerStillDispatches;
     procedure ManualCloseWaitsForRunningCallback;
   end;
@@ -210,6 +211,43 @@ begin
   Check(not lSub.IsActive);
 end;
 
+procedure TTestBusLifetime.MailboxCallbacksKeepOwner;
+var
+  lBus: ImaxBus;
+  lMailbox: ImaxMailbox;
+  lDestroyed, lInside: Integer;
+  lSub: ImaxSubscription;
+begin
+  lMailbox := TmaxMailbox.Create;
+  CreateBus(lBus, TmaxRawThreadScheduler.Create, lDestroyed);
+  lInside := -1;
+  lSub := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      lBus := nil;
+      lInside := lDestroyed;
+    end);
+  maxBusObj(lBus).Post<Integer>(7);
+  Check(lMailbox.PumpOne(0));
+  CheckEquals(0, lInside);
+  CheckEquals(1, lDestroyed);
+  Check(not lSub.IsActive);
+
+  CreateBus(lBus, TmaxRawThreadScheduler.Create, lDestroyed);
+  lInside := -1;
+  lSub := maxBusObj(lBus).SubscribeNamedIn('drop', lMailbox,
+    procedure
+    begin
+      lBus := nil;
+      lInside := lDestroyed;
+    end);
+  lBus.PostNamed('drop');
+  Check(lMailbox.PumpOne(0));
+  CheckEquals(0, lInside);
+  CheckEquals(1, lDestroyed);
+  Check(not lSub.IsActive);
+end;
+
 procedure TTestBusLifetime.ManualOwnerStillDispatches;
 var
   lBus: TmaxBus;
@@ -286,7 +324,7 @@ begin
     while lSub.IsActive and (TThread.GetTickCount64 < lDeadline) do
       TThread.Yield;
     Check(not lSub.IsActive);
-    Check(lClosed.WaitFor(0) = wrTimeout);
+    Check(lClosed.WaitFor(200) = wrTimeout, 'Free returned while the worker was held');
     lRelease.SetEvent;
     Check(lClosed.WaitFor(5000) = wrSignaled);
     lWorker.WaitFor;
