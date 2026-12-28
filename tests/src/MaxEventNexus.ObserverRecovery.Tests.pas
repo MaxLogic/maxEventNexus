@@ -13,6 +13,7 @@ type
   TTestObserverRecovery = class(TmaxTestCase)
   published
     procedure ThrowingEnqueueTraceRecovers;
+    procedure BlockedProducerWakes;
     procedure MetricReentryMakesProgress;
     procedure HandlerFailureStaysVisible;
     procedure ThrowingSamplerCannotSkipWork;
@@ -25,6 +26,7 @@ var
   lBus: ImaxBus;
   lSub: ImaxSubscription;
   lHits, lErrors: Integer;
+  lTyped: ImaxSubscription;
   lPrevious: TOnAsyncError;
 begin
   lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
@@ -50,10 +52,17 @@ begin
           raise Exception.Create('observer');
       end);
     lBus.PostNamed('trace');
+    lTyped := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits);
+      end);
+    maxBusObj(lBus).Post<Integer>(1);
     maxSetDispatchTrace(nil);
     lBus.PostNamed('trace');
-    CheckEquals(2, lHits);
-    CheckEquals(1, lErrors);
+    CheckEquals(3, lHits);
+    CheckEquals(2, lErrors);
+    lTyped.Unsubscribe;
     CheckEquals(0, maxBusObj(lBus).GetStatsNamed('trace').CurrentQueueDepth);
   finally
     maxSetDispatchTrace(nil);
@@ -184,6 +193,74 @@ begin
     maxSetMetricCallback(nil);
     maxSetMetricSampleInterval(1000);
     lSub.Unsubscribe;
+  end;
+end;
+
+procedure TTestObserverRecovery.BlockedProducerWakes;
+var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lPolicy: TmaxQueuePolicy;
+  lStarted, lDone: TEvent;
+  lThread: TThread;
+  lOrder: Integer;
+begin
+  lOrder := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lPolicy := Default(TmaxQueuePolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := Block;
+  maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
+  lStarted := TEvent.Create(nil, True, False, '');
+  lDone := TEvent.Create(nil, True, False, '');
+  lThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      lStarted.SetEvent;
+      maxBusObj(lBus).Post<Integer>(3);
+      lDone.SetEvent;
+    end);
+  lThread.FreeOnTerminate := False;
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lOrder := lOrder * 10 + aValue;
+      if aValue = 1 then
+      begin
+        maxBusObj(lBus).Post<Integer>(2);
+        lThread.Start;
+        if (lStarted.WaitFor(5000) <> wrSignaled) or (lDone.WaitFor(30) <> wrTimeout) then
+          raise Exception.Create('producer did not block');
+      end;
+    end);
+  try
+    maxSetMetricSampleInterval(0);
+    maxSetMetricCallback(
+      procedure(const aName: string; const aStats: TmaxTopicStats)
+      begin
+        raise Exception.Create('metric failure');
+      end);
+    maxSetDispatchTrace(
+      procedure(const aTrace: TmaxDispatchTrace)
+      begin
+        if aTrace.Kind = TraceEnqueue then
+          raise Exception.Create('enqueue failure');
+      end);
+    maxBusObj(lBus).Post<Integer>(1);
+    Check(lDone.WaitFor(3000) = wrSignaled, 'Blocked producer stranded');
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    CheckEquals(123, lOrder);
+    CheckEquals(0, maxBusObj(lBus).GetStatsFor<Integer>.CurrentQueueDepth);
+  finally
+    maxSetDispatchTrace(nil);
+    maxSetMetricCallback(nil);
+    maxSetMetricSampleInterval(1000);
+    lBus.Clear;
+    lThread.Free;
+    lSub.Unsubscribe;
+    lStarted.Free;
+    lDone.Free;
   end;
 end;
 
