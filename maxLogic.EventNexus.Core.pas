@@ -376,6 +376,7 @@ type
   TTypedTopic<t> = class(TmaxTopicBase)
   private
     fDeferredActive: boolean;
+    fDeferredEpoch: Integer;
     fDeferredBatches: TQueue<TmaxProc>;
     fSubs: TArray<TTypedSubscriber<t>>;
     fSubsVersion: UInt64;
@@ -404,8 +405,8 @@ type
     procedure RemoveByToken(aToken: TmaxSubscriptionToken);
     function Snapshot: TArray<TTypedSubscriber<t>>;
     function SnapshotAndTryBeginDirectDispatch(out aSubs: TArray<TTypedSubscriber<t>>): boolean;
-    function EnqueueDeferredBatch(const aBatch: TmaxProc): boolean;
-    function CompleteDeferredBatch(out aNextBatch: TmaxProc): boolean;
+    function EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
+    function CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: TmaxProc): boolean;
     procedure RemoveByTarget(const aTarget: TObject); override;
     procedure SetSticky(aEnable: boolean); override;
     procedure ResetTopic; override;
@@ -428,33 +429,16 @@ type
   type
     TmaxBus = class;
 
-    TInvokeBox<T> = class
-    private
-      class var fPoolLock: TObject;
-      class var fPool: TArray<TInvokeBox<T>>;
-      class var fPoolCount: integer;
-      class function PopPool: TInvokeBox<T>; static;
-      class procedure PushPool(aBox: TInvokeBox<T>); static;
-    public
-      Topic: TTypedTopic<T>;
-      Handler: TmaxProcOf<T>;
+    TDeferredDispatchItem<T> = record
+      Subscriber: TTypedSubscriber<T>;
+      SubscriberIndex: Integer;
       Value: T;
-      Token: TmaxSubscriptionToken;
-      StateObj: TmaxSubscriptionState;
-      AutoRemoveOnFault: boolean;
-      class constructor Create;
-      class destructor Destroy;
-      class function Acquire: TInvokeBox<T>; static;
-      procedure ReleaseToPool;
-      class procedure Execute(const aBox: TInvokeBox<T>); static;
-      class function MakeProc(const aBox: TInvokeBox<T>): TmaxProc; static;
     end;
 
-    TDeferredDispatchItem<T> = record
-      Box: TInvokeBox<T>;
-      Mode: TmaxDelivery;
-      Token: TmaxSubscriptionToken;
-      SubscriberIndex: integer;
+    IDeferredBatch = interface
+      procedure Start;
+      procedure Invoke(aIndex: Integer);
+      procedure RunNext(aIndex: Integer);
     end;
 
     TMailboxTypedDispatchItem<T> = class(TInterfacedObject, ImaxMailboxWorkItem)
@@ -474,9 +458,9 @@ type
       function Invoke: Boolean;
     end;
 
-    TDeferredBatchRunner<T> = class(TInterfacedObject)
+    TDeferredBatchRunner<T> = class(TInterfacedObject, IDeferredBatch)
     private
-      fKeepAlive: IInterface;
+      fEpoch: Integer;
       fBus: TmaxBus;
       fItems: TArray<TDeferredDispatchItem<T>>;
       fRaiseMainThreadRequired: boolean;
@@ -486,12 +470,15 @@ type
       fErrorDetails: TArray<TmaxDispatchErrorDetail>;
       procedure AddError(aMode: TmaxDelivery; aToken: TmaxSubscriptionToken; aSubscriberIndex: integer;
         const aError: Exception);
-      procedure AbortWithMainThreadRequired(const aError: EmaxMainThreadRequired);
+      procedure RecordResult(aSuccess: Boolean);
+      procedure Advance;
+      procedure Invoke(aIndex: Integer);
       procedure Finish;
       procedure RunNext(aIndex: integer);
     public
       constructor Create(const aBus: TmaxBus; const aTopicName: TmaxString; const aTopic: TTypedTopic<T>;
         const aItems: TArray<TDeferredDispatchItem<T>>; aRaiseMainThreadRequired: boolean);
+      destructor Destroy; override;
       procedure Start;
     end;
 
@@ -2545,7 +2532,7 @@ begin
     gDispatchTrace(lTrace);
 end;
 
-function TTypedTopic<t>.EnqueueDeferredBatch(const aBatch: TmaxProc): boolean;
+function TTypedTopic<t>.EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
 begin
   Result := False;
   if not Assigned(aBatch) then
@@ -2553,6 +2540,7 @@ begin
 
   TMonitor.Enter(Self);
   try
+    aEpoch := fDeferredEpoch;
     if not fDeferredActive then
     begin
       fDeferredActive := True;
@@ -2564,11 +2552,13 @@ begin
   end;
 end;
 
-function TTypedTopic<t>.CompleteDeferredBatch(out aNextBatch: TmaxProc): boolean;
+function TTypedTopic<t>.CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: TmaxProc): boolean;
 begin
   aNextBatch := nil;
   TMonitor.Enter(Self);
   try
+    if aEpoch <> fDeferredEpoch then
+      Exit(False);
     if fDeferredBatches.Count = 0 then
     begin
       fDeferredActive := False;
@@ -2636,10 +2626,9 @@ procedure TTypedTopic<t>.ResetTopic;
 var
   lIdx: integer;
 begin
-  inherited ResetTopic;
-
   TMonitor.Enter(Self);
   try
+    inherited ResetTopic;
     for lIdx := 0 to High(fSubs) do
       if assigned(fSubs[lIdx].State) then
         fSubs[lIdx].State.Deactivate;
@@ -2652,6 +2641,7 @@ begin
     TInterlocked.Exchange(fStickyFast, Ord(fSticky));
     TInterlocked.Exchange(fHasDeferredFast, 0);
     fDeferredActive := False;
+    Inc(fDeferredEpoch);
     fDeferredBatches.Clear;
   finally
     TMonitor.Exit(Self);
@@ -3393,150 +3383,6 @@ begin
   gMainThreadPolicy := aPolicy;
 end;
 
- // Stable-capture invoke helpers (avoid capturing loop locals by reference)
-
-class constructor TInvokeBox<T>.Create;
-begin
-  fPoolLock := TObject.Create;
-  fPoolCount := 0;
-  SetLength(fPool, 0);
-end;
-
-class destructor TInvokeBox<T>.Destroy;
-var
-  lIdx: integer;
-  lItems: TArray<TInvokeBox<T>>;
-begin
-  lItems := nil;
-  TMonitor.Enter(fPoolLock);
-  try
-    if fPoolCount > 0 then
-    begin
-      SetLength(lItems, fPoolCount);
-      for lIdx := 0 to fPoolCount - 1 do
-      begin
-        lItems[lIdx] := fPool[lIdx];
-        fPool[lIdx] := nil;
-      end;
-      fPoolCount := 0;
-      SetLength(fPool, 0);
-    end;
-  finally
-    TMonitor.Exit(fPoolLock);
-  end;
-  for lIdx := 0 to High(lItems) do
-    lItems[lIdx].Free;
-  fPoolLock.Free;
-  fPoolLock := nil;
-end;
-
-class function TInvokeBox<T>.PopPool: TInvokeBox<T>;
-begin
-  Result := nil;
-  TMonitor.Enter(fPoolLock);
-  try
-    if fPoolCount = 0 then
-      Exit;
-    Dec(fPoolCount);
-    Result := fPool[fPoolCount];
-    fPool[fPoolCount] := nil;
-  finally
-    TMonitor.Exit(fPoolLock);
-  end;
-end;
-
-class procedure TInvokeBox<T>.PushPool(aBox: TInvokeBox<T>);
-const
-  cPoolChunk = 64;
-  cPoolMax = 4096;
-var
-  lPooled: boolean;
-begin
-  if aBox = nil then
-    Exit;
-  aBox.Topic := nil;
-  aBox.Handler := nil;
-  aBox.Value := Default(T);
-  aBox.Token := 0;
-  aBox.StateObj := nil;
-  aBox.AutoRemoveOnFault := False;
-  lPooled := False;
-  TMonitor.Enter(fPoolLock);
-  try
-    if fPoolCount < cPoolMax then
-    begin
-      if fPoolCount = Length(fPool) then
-        SetLength(fPool, fPoolCount + cPoolChunk);
-      fPool[fPoolCount] := aBox;
-      Inc(fPoolCount);
-      lPooled := True;
-    end;
-  finally
-    TMonitor.Exit(fPoolLock);
-  end;
-  if not lPooled then
-    aBox.Free;
-end;
-
-class function TInvokeBox<T>.Acquire: TInvokeBox<T>;
-begin
-  Result := PopPool;
-  if Result = nil then
-    Result := TInvokeBox<T>.Create;
-end;
-
-procedure TInvokeBox<T>.ReleaseToPool;
-begin
-  PushPool(Self);
-end;
-
-class procedure TInvokeBox<T>.Execute(const aBox: TInvokeBox<T>);
-var
-  lHandler: TmaxProcOf<T>;
-  lValue: T;
-  lTopic: TTypedTopic<T>;
-  lStateObj: TmaxSubscriptionState;
-  lToken: TmaxSubscriptionToken;
-  lAutoRemoveOnFault: boolean;
-begin
-  lHandler := aBox.Handler;
-  lValue := aBox.Value;
-  lTopic := aBox.Topic;
-  lStateObj := aBox.StateObj;
-  lToken := aBox.Token;
-  lAutoRemoveOnFault := aBox.AutoRemoveOnFault;
-  try
-    try
-      lHandler(lValue);
-      lTopic.AddDelivered(1);
-    except
-      on e: Exception do
-      begin
-        lTopic.AddException;
-        if lAutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
-        begin
-          lTopic.RemoveByToken(lToken);
-          Exit;
-        end;
-        raise;
-      end;
-    end;
-  finally
-    if lStateObj <> nil then
-      lStateObj.Leave;
-    aBox.ReleaseToPool;
-  end;
-end;
-
-class function TInvokeBox<T>.MakeProc(const aBox: TInvokeBox<T>): TmaxProc;
-begin
-  Result :=
-    procedure
-    begin
-      Execute(aBox);
-    end;
-end;
-
 { TMailboxTypedDispatchItem<T> }
 
 constructor TMailboxTypedDispatchItem<T>.Create(const aOwner: TObject; aGeneration: Int64;
@@ -3641,7 +3487,6 @@ constructor TDeferredBatchRunner<T>.Create(const aBus: TmaxBus; const aTopicName
   const aTopic: TTypedTopic<T>; const aItems: TArray<TDeferredDispatchItem<T>>; aRaiseMainThreadRequired: boolean);
 begin
   inherited Create;
-  fKeepAlive := Self;
   fBus := aBus;
   fItems := aItems;
   fRaiseMainThreadRequired := aRaiseMainThreadRequired;
@@ -3656,14 +3501,17 @@ begin
     fErrors, fErrorDetails);
 end;
 
-procedure TDeferredBatchRunner<T>.AbortWithMainThreadRequired(const aError: EmaxMainThreadRequired);
+destructor TDeferredBatchRunner<T>.Destroy;
+begin
+  fErrors.Free;
+  inherited;
+end;
+
+procedure TDeferredBatchRunner<T>.Advance;
 var
-  lKeepAlive: IInterface;
   lNextBatch: TmaxProc;
 begin
-  lKeepAlive := fKeepAlive;
-  fKeepAlive := nil;
-  if fTopic.CompleteDeferredBatch(lNextBatch) then
+  if fTopic.CompleteDeferredBatch(fEpoch, lNextBatch) then
     try
       lNextBatch();
     except
@@ -3671,76 +3519,104 @@ begin
         if Assigned(gAsyncError) then
           gAsyncError(fTopicName, e);
     end;
-  raise EmaxMainThreadRequired.Create(aError.Message);
 end;
 
 procedure TDeferredBatchRunner<T>.Finish;
 var
-  lKeepAlive: IInterface;
-  lNextBatch: TmaxProc;
+  lErrors: TmaxExceptionList;
 begin
-  lKeepAlive := fKeepAlive;
-  fKeepAlive := nil;
-  if fTopic.CompleteDeferredBatch(lNextBatch) then
-    try
-      lNextBatch();
-    except
-      on e: Exception do
-        if Assigned(gAsyncError) then
-          gAsyncError(fTopicName, e);
-    end;
+  Advance;
   if fErrors <> nil then
-    raise EmaxDispatchError.Create(fErrors, fErrorDetails);
+  begin
+    lErrors := fErrors;
+    fErrors := nil;
+    raise EmaxDispatchError.Create(lErrors, fErrorDetails);
+  end;
 end;
 
-procedure TDeferredBatchRunner<T>.RunNext(aIndex: integer);
+procedure TDeferredBatchRunner<T>.RecordResult(aSuccess: Boolean);
+begin
+  TMonitor.Enter(fTopic);
+  try
+    if fEpoch <> fTopic.fDeferredEpoch then
+      Exit;
+    if aSuccess then
+      TInterlocked.Increment(fTopic.fDeliveredTotal.Value)
+    else
+      TInterlocked.Increment(fTopic.fExceptionsTotal.Value);
+  finally
+    TMonitor.Exit(fTopic);
+  end;
+  fTopic.TouchMetrics;
+end;
+
+procedure TDeferredBatchRunner<T>.Invoke(aIndex: Integer);
 var
-  lItem: TDeferredDispatchItem<T>;
+  lSub: TTypedSubscriber<T>;
+begin
+  lSub := fItems[aIndex].Subscriber;
+  if not fBus.EnterTypedSubscriber<T>(fTopic, lSub) then
+    Exit;
+  try
+    try
+      lSub.Handler(fItems[aIndex].Value);
+      RecordResult(True);
+    except
+      on e: Exception do
+      begin
+        RecordResult(False);
+        if not (lSub.Target.AutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
+          raise;
+        fTopic.RemoveByToken(lSub.Token);
+      end;
+    end;
+  finally
+    lSub.State.Leave;
+  end;
+end;
+
+procedure TDeferredBatchRunner<T>.RunNext(aIndex: Integer);
+var
+  lRunner: IDeferredBatch;
   lDispatchState: Integer;
-  lPrevState: Integer;
-  lStateObj: TmaxSubscriptionState;
+  lMode: TmaxDelivery;
 begin
   if aIndex > High(fItems) then
   begin
     Finish;
     Exit;
   end;
-
-  lItem := fItems[aIndex];
+  // The queued closure owns the runner. Only the last of submission and
+  // invocation to finish advances the batch, including inline schedulers.
+  lRunner := Self;
+  lMode := fItems[aIndex].Subscriber.Mode;
   lDispatchState := 0;
   try
-    fBus.Dispatch(fTopicName, lItem.Mode,
+    fBus.Dispatch(fTopicName, lMode,
       procedure
       begin
         try
-          TInvokeBox<T>.Execute(lItem.Box);
+          lRunner.Invoke(aIndex);
         finally
-          lPrevState := TInterlocked.Exchange(lDispatchState, 2);
-          if lPrevState = 1 then
-            RunNext(aIndex + 1);
+          if TInterlocked.Exchange(lDispatchState, 2) = 1 then
+            lRunner.RunNext(aIndex + 1);
         end;
-      end,
-      nil);
-    lPrevState := TInterlocked.CompareExchange(lDispatchState, 1, 0);
-    if lPrevState = 2 then
-      RunNext(aIndex + 1);
+      end, nil);
   except
     on e: Exception do
     begin
-      lPrevState := TInterlocked.Exchange(lDispatchState, 3);
-      if lPrevState <> 2 then
-      begin
-        lStateObj := lItem.Box.StateObj;
-        lItem.Box.ReleaseToPool;
-        if lStateObj <> nil then
-          lStateObj.Leave;
-      end;
       if (e is EmaxMainThreadRequired) and fRaiseMainThreadRequired then
-        AbortWithMainThreadRequired(EmaxMainThreadRequired(e));
-      AddError(lItem.Mode, lItem.Token, lItem.SubscriberIndex, e);
+      begin
+        Advance;
+        raise;
+      end;
+      AddError(lMode, fItems[aIndex].Subscriber.Token, fItems[aIndex].SubscriberIndex, e);
       RunNext(aIndex + 1);
+      Exit;
     end;
   end;
+  if TInterlocked.CompareExchange(lDispatchState, 1, 0) = 2 then
+    RunNext(aIndex + 1);
 end;
 
 procedure TDeferredBatchRunner<T>.Start;
@@ -4088,16 +3964,18 @@ end;
 procedure TmaxBus.StartDeferredBatch<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
       const aItems: TArray<TDeferredDispatchItem<t>>; var aDispatch: TTypedDispatch);
 var
-  lRunner: TDeferredBatchRunner<t>;
+  lBatch: TDeferredBatchRunner<t>;
+  lRunner: IDeferredBatch;
   lBatchStart: TmaxProc;
 begin
-  lRunner := TDeferredBatchRunner<t>.Create(Self, aTopicName, aTopic, aItems, aDispatch.RaiseMainThreadRequired);
+  lBatch := TDeferredBatchRunner<t>.Create(Self, aTopicName, aTopic, aItems, aDispatch.RaiseMainThreadRequired);
+  lRunner := lBatch;
   lBatchStart :=
     procedure
     begin
       lRunner.Start;
     end;
-  if not aTopic.EnqueueDeferredBatch(lBatchStart) then
+  if not aTopic.EnqueueDeferredBatch(lBatchStart, lBatch.fEpoch) then
     Exit;
   try
     lRunner.Start;
@@ -4119,7 +3997,6 @@ procedure TmaxBus.CollectDeferred<t>(const aTopicName: TmaxString; const aTopic:
 var
   i, lCount: Integer;
   lItems: TArray<TDeferredDispatchItem<t>>;
-  lBox: TInvokeBox<t>;
 begin
   lCount := 0;
   for i := 0 to High(aSubs) do
@@ -4133,20 +4010,12 @@ begin
         aDispatch.MailboxAccepted := True;
       Continue;
     end;
-    if (aSubs[i].Mode = Posting) or not EnterTypedSubscriber<t>(aTopic, aSubs[i]) then
+    if (aSubs[i].Mode = Posting) or not aSubs[i].State.IsActive then
       Continue;
-    lBox := TInvokeBox<t>.Acquire;
-    lBox.Topic := aTopic;
-    lBox.Handler := aSubs[i].Handler;
-    lBox.Value := aValue;
-    lBox.Token := aSubs[i].Token;
-    lBox.StateObj := aSubs[i].StateObj;
-    lBox.AutoRemoveOnFault := aSubs[i].Target.AutoRemoveOnFault;
     if lCount = Length(lItems) then
       SetLength(lItems, lCount + 16);
-    lItems[lCount].Box := lBox;
-    lItems[lCount].Mode := aSubs[i].Mode;
-    lItems[lCount].Token := aSubs[i].Token;
+    lItems[lCount].Subscriber := aSubs[i];
+    lItems[lCount].Value := aValue;
     lItems[lCount].SubscriberIndex := i;
     Inc(lCount);
   end;

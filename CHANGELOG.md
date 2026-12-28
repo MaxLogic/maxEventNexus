@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Cancel unstarted deferred deliveries on Clear and isolate the next batch from old completions. (NEXUS-1179)
 - Isolate mailbox coalescing by subscription even when independent buses share a receiver. (NEXUS-1174)
 - Keep GUID routing and statistics coherent during concurrent posts. (NEXUS-1173)
 - Reuse the metric name when posting to an existing named typed topic.
