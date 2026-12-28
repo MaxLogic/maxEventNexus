@@ -213,10 +213,11 @@ type
     function WaitUntilDeadlineLocked: Boolean;
     function AdmitQueuedItemLocked: Boolean;
     function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
-    procedure DrainQueue;
+    procedure DrainQueue(aEpoch: Integer; aPrior: Exception = nil);
   protected
     fQueue: TmaxProcQueue;
     fProcessing: boolean;
+    fQueueEpoch: Integer;
     fSticky: boolean;
     fPolicy: TmaxQueuePolicy;
     fPolicyExplicit: boolean;
@@ -238,8 +239,6 @@ type
     function MetricName: TmaxString; inline;
     function Enqueue(const aProc: TmaxProc): boolean;
     function EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: boolean): boolean;
-    function TryBeginDirectDispatch: boolean;
-    procedure EndDirectDispatch;
     procedure RemoveByTarget(const aTarget: TObject); virtual; abstract;
     procedure SetSticky(aEnable: boolean); virtual;
     procedure SetPolicy(const aPolicy: TmaxQueuePolicy);
@@ -413,7 +412,7 @@ type
       const aMailboxInternal: ImaxBusMailbox = nil; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t> = nil): TmaxSubscriptionToken;
     procedure RemoveByToken(aToken: TmaxSubscriptionToken);
     function Snapshot: TArray<TTypedSubscriber<t>>;
-    function SnapshotAndTryBeginDirectDispatch(out aSubs: TArray<TTypedSubscriber<t>>): boolean;
+    function SnapshotAndTryBeginDirectDispatch(out aSubs: TArray<TTypedSubscriber<t>>; out aEpoch: Integer): boolean;
     function EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
     function CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: TmaxProc): boolean;
     procedure RemoveByTarget(const aTarget: TObject); override;
@@ -1913,6 +1912,7 @@ procedure TmaxTopicBase.ResetTopic;
 begin
 	TMonitor.Enter(Self);
 	try
+		Inc(fQueueEpoch);
 		fQueue.Clear;
 		fProcessing := False;
 		fLastMetricSample := 0;
@@ -1938,82 +1938,55 @@ begin
   Result := EnqueueWithDispatchFlag(aProc, lDispatchedInline);
 end;
 
-function TmaxTopicBase.TryBeginDirectDispatch: boolean;
-var
-  lEmitTrace: boolean;
-  lTrace: TmaxDispatchTrace;
-begin
-  lEmitTrace := False;
-  TMonitor.Enter(Self);
-  try
-    Result := (fPolicy.MaxDepth = 0) and (not fProcessing) and (fQueue.Count = 0);
-    if Result then
-    begin
-      fProcessing := True;
-      if Assigned(gDispatchTrace) then
-      begin
-        lTrace.Kind := TmaxTraceKind.TraceEnqueue;
-        lTrace.Topic := fMetricName;
-        lTrace.Delivery := TmaxDelivery.Posting;
-        lTrace.QueueDepth := fCurrentQueueDepth;
-        lTrace.DurationUs := 0;
-        lTrace.SubscriberToken := 0;
-        lTrace.SubscriberIndex := -1;
-        lTrace.ExceptionClassName := '';
-        lTrace.ExceptionMessage := '';
-        lEmitTrace := True;
-      end;
-    end;
-  finally
-    TMonitor.Exit(Self);
-  end;
-  if lEmitTrace and Assigned(gDispatchTrace) then
-    gDispatchTrace(lTrace);
-end;
-
-procedure TmaxTopicBase.EndDirectDispatch;
-begin
-  DrainQueue;
-end;
-
-procedure TmaxTopicBase.DrainQueue;
+procedure TmaxTopicBase.DrainQueue(aEpoch: Integer; aPrior: Exception);
 var
   lProc: TmaxProc;
+  lFailure: Exception;
 begin
+  lFailure := aPrior;
   while True do
   begin
     TMonitor.Enter(Self);
     try
+      if fQueueEpoch <> aEpoch then
+        Break;
       if fQueue.Count = 0 then
       begin
         fProcessing := False;
         TMonitor.PulseAll(Self);
-        TouchMetrics;
-        Exit;
+        Break;
       end;
       lProc := fQueue.Dequeue();
       if fCurrentQueueDepth > 0 then
         Dec(fCurrentQueueDepth);
       CheckHighWater;
-      TouchMetrics;
       TMonitor.Pulse(Self);
     finally
       TMonitor.Exit(Self);
     end;
     try
+      TouchMetrics;
       lProc();
     except
-      TMonitor.Enter(Self);
-      try
-        fProcessing := False;
-        TMonitor.PulseAll(Self);
-        TouchMetrics;
-      finally
-        TMonitor.Exit(Self);
+      on e: Exception do
+      begin
+        // We still own the queue. Propagate the original failure after draining.
+        if lFailure = nil then
+          lFailure := Exception(AcquireExceptionObject)
+        else if (lFailure is EmaxDispatchError) and (e is EmaxDispatchError) then
+        begin
+          TmaxBus.MergeDispatchError(EmaxDispatchError(e), EmaxDispatchError(lFailure).fInner,
+            EmaxDispatchError(lFailure).fDetails);
+          lFailure.Message := Format(SAggregateOccurred, [EmaxDispatchError(lFailure).Inner.Count]);
+        end else if Assigned(gAsyncError) then
+          gAsyncError(fMetricName, e);
       end;
-      raise;
     end;
+    lProc := nil;
   end;
+  if (lFailure <> nil) and (aPrior = nil) then
+    raise lFailure;
+  TouchMetrics;
 end;
 
 function TmaxTopicBase.WaitUntilDeadlineLocked: Boolean;
@@ -2091,6 +2064,7 @@ end;
 function TmaxTopicBase.EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: Boolean): Boolean;
 var
   lEmitTrace: Boolean;
+  lEpoch: Integer;
   lTrace: TmaxDispatchTrace;
 begin
   aDispatchedInline := False;
@@ -2118,6 +2092,7 @@ begin
       lTrace.QueueDepth := fCurrentQueueDepth;
       lTrace.SubscriberIndex := -1;
     end;
+    lEpoch := fQueueEpoch;
     aDispatchedInline := not fProcessing;
     fProcessing := True;
   finally
@@ -2126,7 +2101,7 @@ begin
   if lEmitTrace and Assigned(gDispatchTrace) then
     gDispatchTrace(lTrace);
   if aDispatchedInline then
-    DrainQueue;
+    DrainQueue(lEpoch);
 end;
 
 procedure TmaxTopicBase.SetSticky(aEnable: boolean);
@@ -2549,7 +2524,7 @@ begin
   end;
 end;
 
-function TTypedTopic<t>.SnapshotAndTryBeginDirectDispatch(out aSubs: TArray<TTypedSubscriber<t>>): boolean;
+function TTypedTopic<t>.SnapshotAndTryBeginDirectDispatch(out aSubs: TArray<TTypedSubscriber<t>>; out aEpoch: Integer): boolean;
 var
   lEmitTrace: boolean;
   lTrace: TmaxDispatchTrace;
@@ -2563,6 +2538,7 @@ begin
       fSnapshotVersion := fSubsVersion;
     end;
     aSubs := fSnapshotCache;
+    aEpoch := fQueueEpoch;
     Result := (Length(aSubs) <> 0) and (fPolicy.MaxDepth = 0) and (not fProcessing) and (fQueue.Count = 0);
     if Result then
     begin
@@ -5221,7 +5197,7 @@ function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxSt
 var
   lSubs: TArray<TTypedSubscriber<t>>;
   lEpoch: Int64;
-  lWindowUs: Integer;
+  lQueueEpoch, lWindowUs: Integer;
 begin
   Result := True;
   aMailboxAccepted := False;
@@ -5238,13 +5214,18 @@ begin
         ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs, aAutoSubs, lEpoch, lWindowUs);
     end else begin
       aTopic.AddPost;
-      if aTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
+      if aTopic.SnapshotAndTryBeginDirectDispatch(lSubs, lQueueEpoch) then
       begin
         try
           DispatchTypedSubscribers<t>(aMetric, aTopic, lSubs, aAutoSubs, aEvent, True, Result, aMailboxAccepted);
-        finally
-          aTopic.EndDirectDispatch;
+        except
+          on e: Exception do
+          begin
+            aTopic.DrainQueue(lQueueEpoch, e);
+            raise;
+          end;
         end;
+        aTopic.DrainQueue(lQueueEpoch);
       end else if (Length(lSubs) <> 0) or (Length(aAutoSubs) <> 0) then
         Result := QueuePayload<t>(aTopic, aMetric, lSubs, aAutoSubs, aEvent, aMailboxAccepted);
     end;

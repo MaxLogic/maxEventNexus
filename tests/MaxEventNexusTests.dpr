@@ -31,6 +31,7 @@ uses
   MaxEventNexus.CoalesceFallback.Tests in 'src\MaxEventNexus.CoalesceFallback.Tests.pas',
   MaxEventNexus.BoundedAdmission.Tests in 'src\MaxEventNexus.BoundedAdmission.Tests.pas',
   MaxEventNexus.AutoAdmission.Tests in 'src\MaxEventNexus.AutoAdmission.Tests.pas',
+  MaxEventNexus.DrainRecovery.Tests in 'src\MaxEventNexus.DrainRecovery.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

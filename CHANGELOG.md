@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Drain accepted posts after a handler failure and prevent pre-Clear drains taking new work. (NEXUS-1176)
 - Route attributed payload handlers through topic admission, coalescing and aggregate error collection. (NEXUS-1178)
 - Report actual mailbox acceptance and queue handoff for bounded payload topics. (NEXUS-1175)
 - Honor positive coalescing windows on a fallback worker when delayed scheduling fails. (NEXUS-1182)
