@@ -1,11 +1,18 @@
 # EventNexus
 
+EventNexus is an in-process event bus for Delphi 12+. It routes typed, named and GUID events to inline handlers, schedulers and receiver-owned mailboxes.
+
 ## What's new
 
 - [Schedule recurring named posts](#recurring-posts-with-maxcron) with the optional maxCron bridge.
 - A subscription can now wait for running handlers during [receiver shutdown](#receiver-shutdown).
 - Independent buses can share a coalescing mailbox without replacing one another's events.
 - Concurrent GUID posts keep the correct topic. Clearing a bus cancels deferred work that has yet to start.
+- Queue pressure, coalescing and aggregate errors now apply to attributed payload receivers. Accepted posts keep draining after a handler fails.
+- [Named routing and metrics measurements](bench/readme.md#named-routing-measurements) cover wildcard misses and first posts to many distinct names.
+- [Diagnostics](#metrics) isolate observer failures. Invocation traces include direct and mailbox handlers.
+- [Weak receiver tracking](#object-method-lifetime-modes) now works on Delphi 12 Linux64 with supported VMT page permissions.
+- See the [change log](CHANGELOG.md) for all changes.
 
 ## Receiver shutdown
 
@@ -49,21 +56,19 @@ that an active callback needs. Rebuild consumers for the new `ImaxSubscription` 
 - Hardened delayed-posting edge coverage: zero-delay dispatch/metrics/cancel semantics and deterministic long-delay pending/cancel behavior.
 - Added optional strong object-method subscriptions (`SubscribeStrong<T>`, `SubscribeNamedOfStrong<T>`, `SubscribeGuidOfStrong<T>`) for callers that guarantee subscriber lifetime and want to skip weak-liveness tracking overhead.
 
-EventNexus is a type-safe event bus for Delphi 12+ with typed, named, and GUID topic routing, delivery-mode control, sticky cache, topic and mailbox coalescing, queue policies, and receiver-owned mailbox delivery.
-
 ## Start Here
 
 - New to the library: read `Core API shape on Delphi`, then `Delivery modes and main-thread policy`, then `Mailbox delivery`.
 - Migrating from older code: use `MIGRATION.md`.
 - Looking for runnable examples first: use `samples/readme.md`.
-- Looking for the full contract and internals: use `spec.md` and `DESIGN.md`.
+- Maintainers can find the contract and architecture in the private project notes.
 
 ## Docs Map
 
 - `README.md`: the fastest product overview, current API shape, and maintained sample map.
 - `MIGRATION.md`: "old pattern to current EventNexus pattern" guidance.
-- `spec.md`: the public contract, semantics, and testing matrix.
-- `DESIGN.md`: the architecture sketch and runtime moving parts.
+- The [test guide](tests/readme.md) describes the regression suite and local verification.
+- The [change log](CHANGELOG.md) records runtime and operations changes.
 - `samples/readme.md`: sample-by-sample guidance and suggested reading order.
 - `bench/readme.md`: benchmark entry points, profiles, and interpretation notes.
 
@@ -157,7 +162,7 @@ Keep callbacks independent of the thread releasing the last reference.
 
 ```pascal
 uses
-  maxLogic.EventNexus;
+  maxLogic.EventNexus.Core;
 
 var
   lBus: ImaxBus;
@@ -278,6 +283,12 @@ Timing note:
 
 ## Queue policies
 
+`PostResultNamed` selects the exact subscribers first, then matching wildcards by longest prefix and registration order. A miss without a sticky setting or existing topic returns `NoTopic`. A busy topic returns `Queued` when it admits the post. An accepted mailbox handoff also reports `Queued`. If every effective receiver rejects inline, the result is `Dropped`. A later mailbox rejection during deferred delivery appears in the drop counters.
+
+The queue continues to drain accepted work after a synchronous handler fails. The caller draining the queue receives the aggregate error after the drain. A positive coalescing window still waits when the scheduler rejects the timer request.
+
+### Limits and presets
+
 Per-topic policy (`TmaxQueuePolicy`) controls bounded queue behavior:
 
 - `MaxDepth = 0` means unbounded.
@@ -335,7 +346,7 @@ That means a type preset now acts as the fallback default for named-of topics wh
 
 `Clear` stays a runtime reset, not a durable-config wipe:
 
-- `Clear` drops subscriptions, queued work, sticky cached values, pending coalesce batches, and delayed posts scheduled before the clear boundary.
+- `Clear` drops subscriptions, queued work, sticky cached values, pending coalesce batches, and delayed posts scheduled before the clear boundary. It does not wait for running handlers.
 - `Clear` preserves sticky enablement, explicit per-topic queue policies, queue presets, coalescing selectors/windows, scheduler identity, and bus main-thread identity.
 
 ## Mailbox delivery
@@ -365,17 +376,19 @@ Typical patterns:
 var
   lBusObj: TmaxBus;
   lMailbox: ImaxMailbox;
+  lSub: ImaxSubscription;
 begin
   lBusObj := maxBusObj(maxBus);
   lMailbox := TmaxMailbox.Create;
-  lBusObj.SubscribeIn<Integer>(lMailbox,
+  lSub := lBusObj.SubscribeIn<Integer>(lMailbox,
     procedure(const aValue: Integer)
     begin
       Writeln(aValue);
     end);
 
   while not Terminated do
-    lMailbox.PumpOne(cMaxWaitInfinite);
+    lMailbox.PumpOne(100); // Recheck the worker stop flag periodically.
+  lSub.Unsubscribe;
 end;
 ```
 
@@ -427,7 +440,7 @@ Inject at runtime:
 
 ```pascal
 uses
-  maxLogic.EventNexus, maxLogic.EventNexus.Threading.MaxAsync;
+  maxLogic.EventNexus.Core, maxLogic.EventNexus.Threading.MaxAsync;
 
 begin
   maxSetAsyncScheduler(CreateMaxAsyncScheduler);
@@ -444,6 +457,8 @@ EventNexus dispatch paths make heavy use of closures/managed values under async 
 - Licensing: FastMM5 supports both GPL and commercial licensing.
 
 ## Metrics
+
+Use `GetStatsNamed` for one name, including its payload types, and `GetTotals` for the whole bus. A snapshot retains its topic list while counters can continue to change.
 
 Use the maxSet functions for concurrent scheduler and callback changes.
 An invocation already in progress can finish on the previous instance. Direct
@@ -501,12 +516,10 @@ Review the changes, run the tests and quality checks below, and commit the updat
 - Diagnostics policy gate: build scripts enforce `build/diagnostics-policy.regex` and fail on untriaged warnings/hints.
 - API coverage proxy: `./build/report-api-test-coverage.sh --enforce-target` (target in `build/api-test-coverage-target.txt`, report in `build/analysis/test-api-coverage.md`).
 
-The test runner is DUnitX-based and executes the active fixture suite from `tests/src`. DUnitX reports one top-level fixture because it hosts the legacy published-method suite runner.
+DUnitX reports native tests individually. One additional test, `RunLegacySuite`, runs the legacy published methods together. The WSL scripts invoke Windows tools. The separate Linux64 [lifetime probe](tests/PlatformLifetimeProbe.dpr) must be compiled and run as a Linux executable.
 
 ## Docs
 
-- `spec.md`
-- `DESIGN.md`
 - `MIGRATION.md`
 - `samples/readme.md`
 - `tests/readme.md`
