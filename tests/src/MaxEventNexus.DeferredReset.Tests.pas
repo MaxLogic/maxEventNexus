@@ -36,6 +36,8 @@ type
     procedure HeldBatchesReleaseOnClear;
     procedure OldCompletionCannotAdvanceNewQueue;
     procedure RejectedBatchReleasesBoxes;
+    procedure DeadMainCannotRejectLiveAsync;
+    procedure CancelAfterSubmission;
   end;
 
 implementation
@@ -220,6 +222,87 @@ begin
   finally
     maxSetMainThreadPolicy(DegradeToPosting);
   end;
+end;
+
+procedure TTestDeferredReset.DeadMainCannotRejectLiveAsync;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lTarget: TWeakTargetProbe;
+  lThread: TThread;
+  s1, s2: ImaxSubscription;
+  lHits: Integer;
+begin
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lTarget := TWeakTargetProbe.Create;
+  try
+    s1 := maxBusObj(lBus).Subscribe<Integer>(lTarget.OnInt, TmaxDelivery.Main);
+    s2 := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits);
+      end, TmaxDelivery.Async);
+  finally
+    lTarget.Free;
+  end;
+  maxSetMainThreadPolicy(Strict);
+  try
+    lThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        maxBusObj(lBus).Post<Integer>(1);
+      end);
+    lThread.FreeOnTerminate := False;
+    try
+      lThread.Start;
+      lThread.WaitFor;
+      Check(lThread.FatalException = nil, 'Dead receiver rejected the post');
+    finally
+      lThread.Free;
+    end;
+    lHeld.Drain;
+    CheckEquals(1, lHits);
+    Check(not s1.IsActive);
+    s2.Unsubscribe;
+  finally
+    maxSetMainThreadPolicy(DegradeToPosting);
+  end;
+end;
+
+procedure TTestDeferredReset.CancelAfterSubmission;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lTarget: TWeakTargetProbe;
+  s1, s2: ImaxSubscription;
+  lCount, lHits: Integer;
+begin
+  lCount := 0;
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  s1 := maxBusObj(lBus).Subscribe<IInterface>(
+    procedure(const aValue: IInterface)
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Async);
+  PostTracked(lBus, lCount);
+  s1.Unsubscribe;
+  TWeakTargetProbe.HitsInt := 0;
+  lTarget := TWeakTargetProbe.Create;
+  try
+    s2 := maxBusObj(lBus).Subscribe<Integer>(lTarget.OnInt, TmaxDelivery.Async);
+    maxBusObj(lBus).Post<Integer>(2);
+  finally
+    lTarget.Free;
+  end;
+  lHeld.Drain;
+  CheckEquals(0, lHits);
+  CheckEquals(1, lCount);
+  CheckEquals(0, TWeakTargetProbe.HitsInt);
+  Check(not s2.IsActive);
 end;
 
 initialization

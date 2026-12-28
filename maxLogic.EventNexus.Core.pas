@@ -3581,6 +3581,16 @@ var
   lDispatchState: Integer;
   lMode: TmaxDelivery;
 begin
+  while aIndex <= High(fItems) do
+  begin
+    if fItems[aIndex].Subscriber.State.IsActive then
+    begin
+      if fItems[aIndex].Subscriber.Target.IsAlive then
+        Break;
+      fTopic.RemoveByToken(fItems[aIndex].Subscriber.Token);
+    end;
+    Inc(aIndex);
+  end;
   if aIndex > High(fItems) then
   begin
     Finish;
@@ -4012,6 +4022,11 @@ begin
     end;
     if (aSubs[i].Mode = Posting) or not aSubs[i].State.IsActive then
       Continue;
+    if not aSubs[i].Target.IsAlive then
+    begin
+      aTopic.RemoveByToken(aSubs[i].Token);
+      Continue;
+    end;
     if lCount = Length(lItems) then
       SetLength(lItems, lCount + 16);
     lItems[lCount].Subscriber := aSubs[i];
