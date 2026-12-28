@@ -28,6 +28,7 @@ uses
   MaxEventNexus.Shutdown.Tests in 'src\MaxEventNexus.Shutdown.Tests.pas',
   MaxEventNexus.LongDelay.Tests in 'src\MaxEventNexus.LongDelay.Tests.pas',
   MaxEventNexus.CoalesceReconfigure.Tests in 'src\MaxEventNexus.CoalesceReconfigure.Tests.pas',
+  MaxEventNexus.CoalesceFallback.Tests in 'src\MaxEventNexus.CoalesceFallback.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

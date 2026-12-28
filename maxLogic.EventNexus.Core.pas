@@ -3977,36 +3977,38 @@ begin
   StartDeferredBatch<t>(aTopicName, aTopic, lItems, aDispatch);
 end;
 
+// A separate frame prevents the scheduled callback from holding a reference to itself.
+procedure StartDelayedFallback(aInvokePost: TmaxProc; aDelayMs: Cardinal);
+var
+  lThread: TThread;
+begin
+  lThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      if aDelayMs > 0 then
+        Sleep(aDelayMs);
+      aInvokePost();
+    end);
+  lThread.FreeOnTerminate := True;
+  lThread.Start;
+end;
+
 procedure TmaxBus.RunCoalesceFlush(const aScheduled: TmaxProc; aWindowUs: Integer);
 var
   lDelayUs: Integer;
-  lFallbackThread: TThread;
 begin
   lDelayUs := aWindowUs;
   if lDelayUs <= 0 then
     lDelayUs := 1;
   try
-    // Zero-window coalescing still needs one deferred scheduler turn so one burst can
-    // settle into the pending bucket before we flush the latest value.
     fAsync.RunDelayed(aScheduled, lDelayUs);
   except
-    if aWindowUs <= 0 then
-    begin
-      try
-        // Keep a deferred turn even if the scheduler rejects delayed submission.
-        lFallbackThread := TThread.CreateAnonymousThread(
-          procedure
-          begin
-            aScheduled();
-          end);
-        lFallbackThread.FreeOnTerminate := True;
-        lFallbackThread.Start;
-      except
-        // Keep progress even if the last-resort deferred worker cannot be created.
-        aScheduled();
-      end;
-    end else begin
-      // Keep progress even if delayed scheduling backend rejects the submission.
+    try
+      StartDelayedFallback(aScheduled, CeilDelayMs(lDelayUs));
+    except
+      // Only a failed worker creation may force progress on the posting thread.
+      if aWindowUs > 0 then
+        TThread.Sleep(CeilDelayMs(lDelayUs));
       aScheduled();
     end;
   end;
@@ -4526,22 +4528,6 @@ begin
 		fMainThreadId := TThread.CurrentThread.ThreadID;
 end;
 
-// A separate frame prevents the scheduled callback from holding a reference to itself.
-procedure StartDelayedPostFallback(aInvokePost: TmaxProc; aDelayMs: Cardinal);
-var
-  lThread: TThread;
-begin
-  lThread := TThread.CreateAnonymousThread(
-    procedure
-    begin
-      if aDelayMs > 0 then
-        Sleep(aDelayMs);
-      aInvokePost();
-    end);
-  lThread.FreeOnTerminate := True;
-  lThread.Start;
-end;
-
 procedure TmaxBus.ScheduleDelaySlice(aDelayMs: Cardinal; aHandle: ImaxDelayedPost; aInvoke: TmaxProc);
 const
   cMaxSliceMs = High(Integer) div 1000;
@@ -4565,7 +4551,7 @@ begin
   try
     fAsync.RunDelayed(lCallback, lSlice * 1000);
   except
-    StartDelayedPostFallback(lCallback, lSlice);
+    StartDelayedFallback(lCallback, lSlice);
   end;
 end;
 
