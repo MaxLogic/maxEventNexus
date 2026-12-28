@@ -205,6 +205,7 @@ type
     procedure TryPostNamedDropOldestDropsQueuedOldest;
     procedure TryPostNamedBlockWaits;
     procedure TryPostNamedDeadlineDrops;
+    procedure LargeDeadlinesPreserveQueuedItems;
   end;
 
   TNamedPostThread = class(TThread)
@@ -323,6 +324,7 @@ type
     procedure NamedNoArgBindsCorrectMethod;
     procedure GuidOneParamBindsAndUnsubscribes;
     procedure AutoSubscribeRebindsWithoutDuplicatingHandlers;
+    procedure DeferredHandlersKeepTheirOwnTargets;
   end;
   {$ENDIF}
 
@@ -438,11 +440,13 @@ type
       end;
       TAdmissionCheck = reference to procedure(const aProbe: TAdmissionProbe);
   private
+    procedure CheckWaitForCapacity(const aPolicy: TmaxMailboxPolicy);
     procedure CheckDelayedAdmission(const aName: TmaxString; const aPolicy: TmaxMailboxPolicy;
       const aCheck: TAdmissionCheck);
   published
     procedure MailboxDirectPostRunsOnOwnerThread;
     procedure MailboxOverflowBlockWaitsForCapacity;
+    procedure MailboxLargeDeadlineWaitsForCapacity;
     procedure MailboxOverflowEmptyCoalesceKeyStillLatestWins;
     procedure MailboxOverflowCoalescingReplacementBypassesCapacity;
     procedure MailboxOverflowDropNewestDoesNotUnsubscribe;
@@ -588,6 +592,7 @@ type
     procedure CancelNearDeadlineHasConsistentOutcome;
     procedure ClearDropsPendingDelayedPosts;
     procedure ZeroDelayDispatchesAndUpdatesMetrics;
+    procedure CompletedDelayedPostReleasesPayload;
     procedure LargeDelayRemainsPendingUntilCanceled;
     procedure TypedLargeDelayRemainsPendingUntilCanceled;
     procedure TypedDelayedFailureWithoutAsyncHookStaysSilent;
@@ -3424,6 +3429,42 @@ begin
 end;
 
 {$IFDEF max_DELPHI}
+procedure TTestAutoSubscribe.DeferredHandlersKeepTheirOwnTargets;
+var
+  lBus: ImaxBus;
+  lFirst, lSecond: TAutoSubDeferred;
+  lPrevious: IEventNexusScheduler;
+  lScheduler: TReverseScheduler;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := maxGetAsyncScheduler;
+  lFirst := TAutoSubDeferred.Create;
+  lSecond := TAutoSubDeferred.Create;
+  try
+    lScheduler := TReverseScheduler.Create;
+    maxSetAsyncScheduler(lScheduler);
+    AutoSubscribe(lFirst);
+    AutoSubscribe(lSecond);
+    maxBusObj(lBus).Post<Integer>(17);
+    CheckEquals(2, lScheduler.AsyncCount);
+    CheckEquals(0, lFirst.IntHits);
+    CheckEquals(0, lSecond.IntHits);
+    lScheduler.DrainAsyncReverse;
+    CheckEquals(1, lFirst.IntHits, 'The first handler must execute once');
+    CheckEquals(1, lSecond.IntHits, 'The second handler must execute once');
+    CheckEquals(17, lFirst.LastInt);
+    CheckEquals(17, lSecond.LastInt);
+  finally
+    AutoUnsubscribe(lSecond);
+    AutoUnsubscribe(lFirst);
+    maxSetAsyncScheduler(lPrevious);
+    lBus.Clear;
+    lSecond.Free;
+    lFirst.Free;
+  end;
+end;
+
 procedure TTestAutoSubscribe.RegistersTypedNamedAndInherited;
 var
   lTarget: TAutoSubDerived;
@@ -4625,6 +4666,68 @@ begin
     lSub := nil;
     lProbe.Free;
   end;
+end;
+
+procedure TTestNamedTopics.LargeDeadlinesPreserveQueuedItems;
+const
+  cName = 'deadline.long';
+  cBeyondCardinalUs = (Int64(High(Cardinal)) + 2) * 1000;
+
+  procedure CheckDeadline(aDeadlineUs: Int64);
+  var
+    lBus: ImaxBus;
+    lProbe: TNamedQueueBlockProbe;
+    lSub: ImaxSubscription;
+    lFirst, lWaiting: TThread;
+    lAccepted: Boolean;
+    lDone: TEvent;
+  begin
+    lBus := CreateIsolatedBus;
+    SetupNamedQueuePressure(lBus, cName, TmaxOverflow.Deadline, aDeadlineUs, lSub, lProbe);
+    lDone := TEvent.Create(nil, True, False, '');
+    lAccepted := False;
+    lWaiting := nil;
+    lFirst := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        lBus.PostNamed(cName);
+      end);
+    lFirst.FreeOnTerminate := False;
+    try
+      lFirst.Start;
+      Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
+      Check(lBus.TryPostNamed(cName));
+      // The first handler has signalled. Reuse its gate for the waiting poster.
+      lProbe.fStarted.ResetEvent;
+      lWaiting := TThread.CreateAnonymousThread(
+        procedure
+        begin
+          lProbe.fStarted.SetEvent;
+          lAccepted := lBus.TryPostNamed(cName);
+          lDone.SetEvent;
+        end);
+      lWaiting.FreeOnTerminate := False;
+      lWaiting.Start;
+      Check(lProbe.fStarted.WaitFor(2000) = wrSignaled, 'Waiting poster did not start');
+      Check(lDone.WaitFor(50) = wrTimeout, 'Long deadline expired while waiting for capacity');
+      lProbe.fRelease.SetEvent;
+      Check(lDone.WaitFor(2000) = wrSignaled, 'Waiting poster did not resume');
+      lWaiting.WaitFor;
+      lFirst.WaitFor;
+      Check(lAccepted);
+      CheckEquals(3, lProbe.fHits, 'Long deadline expired before queued delivery');
+    finally
+      lProbe.fRelease.SetEvent;
+      lWaiting.Free;
+      lFirst.Free;
+      lDone.Free;
+      lSub := nil;
+      lProbe.Free;
+    end;
+  end;
+begin
+  CheckDeadline(cBeyondCardinalUs);
+  CheckDeadline(High(Int64));
 end;
 
 procedure TTestNamedTopics.TryPostNamedDeadlineDrops;
@@ -7745,17 +7848,28 @@ begin
 end;
 
 procedure TTestMailbox.MailboxOverflowBlockWaitsForCapacity;
+begin
+  CheckWaitForCapacity(BuildMailboxPolicy(1, MailboxBlock, 0));
+end;
+
+procedure TTestMailbox.MailboxLargeDeadlineWaitsForCapacity;
+const
+  cDeadlineUs = (Int64(High(Cardinal)) + 2) * 1000;
+begin
+  CheckWaitForCapacity(BuildMailboxPolicy(1, MailboxDeadline, cDeadlineUs));
+end;
+
+procedure TTestMailbox.CheckWaitForCapacity(const aPolicy: TmaxMailboxPolicy);
 var
   lAccepted: Boolean;
-  lDone: TEvent;
+  lDone, lStarted: TEvent;
   lHits: TList<Integer>;
   lMailbox: ImaxMailbox;
-  lPolicy: TmaxMailboxPolicy;
   lThread: TThread;
 begin
-  lPolicy := BuildMailboxPolicy(1, MailboxBlock, 0);
-  lMailbox := TmaxMailbox.Create(lPolicy);
+  lMailbox := TmaxMailbox.Create(aPolicy);
   lDone := TEvent.Create(nil, True, False, '');
+  lStarted := TEvent.Create(nil, True, False, '');
   lThread := nil;
   lHits := TList<Integer>.Create;
   lAccepted := False;
@@ -7769,6 +7883,7 @@ begin
     lThread := TThread.CreateAnonymousThread(
       procedure
       begin
+        lStarted.SetEvent;
         lAccepted := lMailbox.TryPost(
           procedure
           begin
@@ -7779,7 +7894,8 @@ begin
     lThread.FreeOnTerminate := False;
     lThread.Start;
 
-    Check(lDone.WaitFor(50) = wrTimeout, 'Block overflow should wait until capacity is available');
+    Check(lStarted.WaitFor(2000) = wrSignaled, 'Poster did not start');
+    Check(lDone.WaitFor(50) = wrTimeout, 'Poster should wait until capacity is available');
     Check(lMailbox.PumpOne(0), 'Expected the first pending item to run');
     CheckEquals(1, lHits.Count);
     CheckEquals(1, lHits[0]);
@@ -7790,12 +7906,14 @@ begin
     CheckEquals(2, lHits.Count);
     CheckEquals(2, lHits[1]);
   finally
+    lMailbox.Close;
     if lThread <> nil then
     begin
       lThread.WaitFor;
       lThread.Free;
     end;
     lHits.Free;
+    lStarted.Free;
     lDone.Free;
   end;
 end;
@@ -10755,6 +10873,22 @@ begin
   finally
     lDone.Free;
   end;
+end;
+
+procedure TTestDelayedPosting.CompletedDelayedPostReleasesPayload;
+var
+  lBus: ImaxBus;
+  lPayload: TIntEvent;
+  lEvent: IIntEvent;
+  lHandle: ImaxDelayedPost;
+begin
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  lPayload := TIntEvent.Create(42);
+  lEvent := lPayload;
+  CheckEquals(1, lPayload.RefCount, 'Only the caller should own the payload before posting');
+  lHandle := maxBusObj(lBus).PostDelayedGuidOf<IIntEvent>(lEvent, 0);
+  Check(not lHandle.IsPending, 'The inline scheduler should have finished the post');
+  CheckEquals(1, lPayload.RefCount, 'A completed delayed post must release its payload');
 end;
 
 procedure TTestDelayedPosting.ZeroDelayDispatchesAndUpdatesMetrics;

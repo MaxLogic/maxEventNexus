@@ -69,7 +69,7 @@ type
     fPolicy: TmaxMailboxPolicy;
     fQueue: TQueue<TmaxMailboxQueueEntry>;
     procedure ClearPendingEntries;
-    class function DeadlineMsFromPolicy(const aPolicy: TmaxMailboxPolicy): Cardinal; static;
+    class function DeadlineMsFromPolicy(const aPolicy: TmaxMailboxPolicy): Int64; static;
     procedure DropOldestLocked;
     procedure EnsureCurrentThread;
     procedure EnqueueLocked(const aEntry: TmaxMailboxQueueEntry);
@@ -79,7 +79,7 @@ type
     function TryReplacePendingLocked(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem): Boolean;
     function TryPostWorkItem(const aItem: ImaxMailboxWorkItem; aHasCoalesceIdentity: Boolean;
       const aCoalesceIdentity: string): Boolean;
-    function TryWaitForCapacityLocked(const aStarted: TStopwatch; aDeadlineMs: Cardinal): Boolean;
+    function TryWaitForCapacityLocked(const aStarted: TStopwatch; aDeadlineMs: Int64): Boolean;
   public
     constructor Create; overload;
     constructor Create(const aPolicy: TmaxMailboxPolicy); overload;
@@ -208,15 +208,11 @@ begin
   fCoalesceIndex.Clear;
 end;
 
-class function TmaxMailbox.DeadlineMsFromPolicy(const aPolicy: TmaxMailboxPolicy): Cardinal;
+class function TmaxMailbox.DeadlineMsFromPolicy(const aPolicy: TmaxMailboxPolicy): Int64;
 begin
   Result := 0;
   if aPolicy.DeadlineUs > 0 then
-  begin
-    Result := Cardinal((aPolicy.DeadlineUs + 999) div 1000);
-    if Result = 0 then
-      Result := 1;
-  end;
+    Result := 1 + (aPolicy.DeadlineUs - 1) div 1000;
 end;
 
 procedure TmaxMailbox.DropOldestLocked;
@@ -436,7 +432,7 @@ end;
 function TmaxMailbox.TryPostWorkItem(const aItem: ImaxMailboxWorkItem; aHasCoalesceIdentity: Boolean;
   const aCoalesceIdentity: string): Boolean;
 var
-  lDeadlineMs: Cardinal;
+  lDeadlineMs: Int64;
   lStarted: TStopwatch;
 begin
   Result := False;
@@ -499,7 +495,7 @@ begin
     lEntry.WorkItem := aItem;
 end;
 
-function TmaxMailbox.TryWaitForCapacityLocked(const aStarted: TStopwatch; aDeadlineMs: Cardinal): Boolean;
+function TmaxMailbox.TryWaitForCapacityLocked(const aStarted: TStopwatch; aDeadlineMs: Int64): Boolean;
 var
   lElapsedMs: Int64;
   lRemainingMs: Int64;
@@ -515,9 +511,15 @@ begin
         if aDeadlineMs = 0 then
           Exit(False);
         lElapsedMs := aStarted.ElapsedMilliseconds;
-        lRemainingMs := Int64(aDeadlineMs) - lElapsedMs;
+        lRemainingMs := aDeadlineMs - lElapsedMs;
         if lRemainingMs <= 0 then
           Exit(False);
+        // A finite slice must never become the monitor's infinite timeout.
+        if lRemainingMs > High(Integer) then
+        begin
+          TMonitor.Wait(fLock, High(Integer));
+          Exit(True);
+        end;
         Result := TMonitor.Wait(fLock, lRemainingMs);
       end;
   else

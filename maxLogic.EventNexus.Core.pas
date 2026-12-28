@@ -1996,20 +1996,21 @@ end;
 function TmaxTopicBase.WaitUntilDeadlineLocked: Boolean;
 var
   lTimer: TMaxStopwatch;
-  lDeadlineMs: Cardinal;
+  lDeadlineMs: Int64;
   lRemainingMs: Int64;
 begin
   if fPolicy.DeadlineUs <= 0 then
     Exit(False);
-  lDeadlineMs := Cardinal((fPolicy.DeadlineUs + 999) div 1000);
-  if lDeadlineMs = 0 then
-    lDeadlineMs := 1;
+  lDeadlineMs := 1 + (fPolicy.DeadlineUs - 1) div 1000;
   lTimer := TMaxStopwatch.StartNew;
   while fQueue.Count >= fPolicy.MaxDepth do
   begin
-    lRemainingMs := Int64(lDeadlineMs) - lTimer.ElapsedMilliseconds;
+    lRemainingMs := lDeadlineMs - lTimer.ElapsedMilliseconds;
     if lRemainingMs <= 0 then
       Exit(False);
+    // Recheck long waits in finite slices, without narrowing the deadline.
+    if lRemainingMs > High(Integer) then
+      lRemainingMs := High(Integer);
     TMonitor.Wait(Self, lRemainingMs);
   end;
   Result := True;
@@ -2043,20 +2044,19 @@ begin
 end;
 
 function TmaxTopicBase.WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
+const
+  cTicksPerMicrosecond = 10; // TTimeSpan ticks are 100 ns.
 var
-  lDeadlineUs, lDeadlineTicks: Int64;
+  lDeadlineUs: Int64;
   lEnqueueTimer: TMaxStopwatch;
 begin
   lDeadlineUs := fPolicy.DeadlineUs;
-  lDeadlineTicks := (lDeadlineUs * TMaxStopwatch.Frequency) div 1000000;
-  if lDeadlineTicks <= 0 then
-    lDeadlineTicks := 1;
   lEnqueueTimer := TMaxStopwatch.StartNew;
   Result :=
     procedure
     begin
       if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs = lDeadlineUs) and
-        (lEnqueueTimer.ElapsedTicks >= lDeadlineTicks) then
+        (lEnqueueTimer.Elapsed.Ticks div cTicksPerMicrosecond >= lDeadlineUs) then
       begin
         AddDropped;
         Exit;
@@ -4756,12 +4756,26 @@ begin
   Result := integer(aDelayMs) * 1000;
 end;
 
+// A separate frame prevents the scheduled callback from holding a reference to itself.
+procedure StartDelayedPostFallback(aInvokePost: TmaxProc; aDelayMs: Cardinal);
+var
+  lThread: TThread;
+begin
+  lThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      if aDelayMs > 0 then
+        Sleep(aDelayMs);
+      aInvokePost();
+    end);
+  lThread.FreeOnTerminate := True;
+  lThread.Start;
+end;
+
 function TmaxBus.ScheduleDelayedPost(const aTopic: TmaxString; const aPostProc: TmaxProc; aDelayMs: Cardinal): ImaxDelayedPost;
 var
-  lDelayMsCopy: Cardinal;
   lDelayUs: integer;
   lEpoch: Int64;
-  lFallbackThread: TThread;
   lHandle: ImaxDelayedPost;
   lInvokePost: TmaxProc;
 begin
@@ -4793,16 +4807,7 @@ begin
     fAsync.RunDelayed(lInvokePost, lDelayUs);
   except
     // Preserve delayed-post timing semantics even when the scheduler rejects delayed submission.
-    lDelayMsCopy := aDelayMs;
-    lFallbackThread := TThread.CreateAnonymousThread(
-      procedure
-      begin
-        if lDelayMsCopy > 0 then
-          Sleep(lDelayMsCopy);
-        lInvokePost();
-      end);
-    lFallbackThread.FreeOnTerminate := True;
-    lFallbackThread.Start;
+    StartDelayedPostFallback(lInvokePost, aDelayMs);
   end;
   Result := lHandle;
 end;
@@ -5630,25 +5635,32 @@ var
   lCreated, lCacheOnly: Boolean;
 begin
   lAutoSubs := SnapshotAutoBridgeNamedTyped(aName, TypeInfo(t));
-  lSettings := NamedSettings(aName, TypeInfo(t));
-  lCreated := False;
-  if lSettings.Sticky then
+  lTopic := FindNamedTypedTopic<t>(aName);
+  lCacheOnly := False;
+  if lTopic <> nil then
   begin
-    TMonitor.Enter(fNamedTypedLock);
-    try
-      lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
-    finally
-      TMonitor.Exit(fNamedTypedLock);
+    lMetric := lTopic.MetricName;
+    if lMetric = '' then
+    begin
+      lMetric := NamedTypeMetricName(aName, TypeInfo(t));
+      lTopic.SetMetricName(lMetric);
     end;
-    if lCreated then
-      PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
   end else begin
-    lTopic := FindNamedTypedTopic<t>(aName);
+    lSettings := NamedSettings(aName, TypeInfo(t));
+    lMetric := lSettings.Metric;
+    if lSettings.Sticky then
+    begin
+      TMonitor.Enter(fNamedTypedLock);
+      try
+        lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
+      finally
+        TMonitor.Exit(fNamedTypedLock);
+      end;
+      if lCreated then
+        PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
+      lCacheOnly := aTryPost and lCreated;
+    end;
   end;
-  lCacheOnly := aTryPost and lCreated;
-  lMetric := lSettings.Metric;
-  if (lTopic <> nil) and (lTopic.MetricName = '') then
-    lTopic.SetMetricName(lMetric);
   Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
 end;
 

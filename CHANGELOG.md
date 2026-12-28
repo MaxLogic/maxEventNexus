@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Reuse the metric name when posting to an existing named typed topic.
 - Tightened zero-window topic coalescing so it still flushes on a deferred scheduler turn instead of racing an inline flush, keeps one deferred turn even when delayed submission fails, and now has native DUnitX regressions for typed, named, and GUID zero-window plus delayed-submission fallback coverage.
 - Polished the top-level docs again with a clearer "Start Here" / docs map flow, and added `MailboxWorkerIntegrationSample` as the realistic mailbox worker/control/progress sample. (T-1148)
 - Polished the mailbox docs and maintained sample suite: added a mixed topic-family mailbox sample, extended the shutdown sample to cover `Close(False)`, refreshed the README mailbox landing sections, and added clearer sample guidance in the migration/sample docs. (T-1147)
@@ -40,6 +41,9 @@
 - Scheduler benchmark project search paths now include `reference/` so iPub/EventHorizon comparison units build in CLI workflows. (T-1082)
 
 ### Fixed
+- Completed delayed posts now release their payloads even when the caller keeps the cancellation handle.
+- Deferred auto-subscribed handlers on the same topic each receive their own callback and target.
+- Long topic and mailbox deadlines no longer wrap into short waits or overflow during queued delivery.
 - Typed mailbox subscriptions now honor sticky replay like the named and GUID mailbox paths, and the regression suite now pins mailbox close, delayed-overflow, closed-mailbox `PostResult`, and raw-thread zero-window clear boundaries.
 - `Close(False)` now preserves already-queued mailbox work even when later closed-mailbox or delayed-overflow admissions fail, and the test suite now covers the close-boundary and delayed-overflow mailbox cases explicitly.
 - `TryPost<T>`, `TryPostNamedOf<T>`, and `TryPostGuidOf<T>` no longer report success when mailbox-bound direct dispatch accepts no receiver, mailbox-bound temporary overflow no longer auto-unsubscribes live subscribers, and `PostResult<T>` now classifies accepted live mailbox handoff as `Queued`. (T-1139, T-1140)
