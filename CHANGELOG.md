@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Isolate failing diagnostics from event delivery, report observer failures and run metric callbacks outside queue monitors. (NEXUS-1183)
 - Drain accepted posts after a handler failure and prevent pre-Clear drains taking new work. (NEXUS-1176)
 - Route attributed payload handlers through topic admission, coalescing and aggregate error collection. (NEXUS-1178)
 - Report actual mailbox acceptance and queue handoff for bounded payload topics. (NEXUS-1175)

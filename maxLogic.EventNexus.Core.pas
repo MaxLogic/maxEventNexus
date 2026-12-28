@@ -184,6 +184,7 @@ type
   TOnDispatchTrace = reference to procedure(const aTrace: TmaxDispatchTrace);
   TOnMetricSample = reference to procedure(const aName: string; const aStats: TmaxTopicStats);
 function maxBus: ImaxBus;
+function maxObserverFailureCount: Int64;
 procedure maxSetAsyncErrorHandler(const aHandler: TOnAsyncError);
 procedure maxSetDispatchTrace(const aHandler: TOnDispatchTrace);
 procedure maxSetMetricCallback(const aSampler: TOnMetricSample);
@@ -214,6 +215,8 @@ type
     function AdmitQueuedItemLocked: Boolean;
     function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
     procedure DrainQueue(aEpoch: Integer; aPrior: Exception = nil);
+    class procedure NotifyTrace(const aTrace: TmaxDispatchTrace); static;
+    class procedure ReportAsyncError(const aTopic: string; const aError: Exception); static;
   protected
     fQueue: TmaxProcQueue;
     fProcessing: boolean;
@@ -1222,6 +1225,66 @@ begin
 end;
 {$ENDIF}
 
+var
+  gObserverFailures: Int64;
+
+threadvar
+  gReportingError: Boolean;
+  gSampling: Boolean;
+  gTracing: Boolean;
+
+function maxObserverFailureCount: Int64;
+begin
+  Result := TInterlocked.Read(gObserverFailures);
+end;
+
+class procedure TmaxTopicBase.ReportAsyncError(const aTopic: string; const aError: Exception);
+var
+  lHandler: TOnAsyncError;
+begin
+  if gReportingError then
+    Exit;
+  lHandler := gAsyncError;
+  if not Assigned(lHandler) then
+    Exit;
+  gReportingError := True;
+  try
+    try
+      lHandler(aTopic, aError);
+    except
+      on e: Exception do
+        TInterlocked.Increment(gObserverFailures);
+    end;
+  finally
+    gReportingError := False;
+  end;
+end;
+
+class procedure TmaxTopicBase.NotifyTrace(const aTrace: TmaxDispatchTrace);
+var
+  lHandler: TOnDispatchTrace;
+begin
+  if gTracing then
+    Exit;
+  lHandler := gDispatchTrace;
+  if not Assigned(lHandler) then
+    Exit;
+  gTracing := True;
+  try
+    try
+      lHandler(aTrace);
+    except
+      on e: Exception do
+      begin
+        TInterlocked.Increment(gObserverFailures);
+        TmaxTopicBase.ReportAsyncError(aTrace.Topic, e);
+      end;
+    end;
+  finally
+    gTracing := False;
+  end;
+end;
+
 { EmaxDispatchError }
 
 constructor EmaxDispatchError.Create(const aInner: TmaxExceptionList);
@@ -1291,7 +1354,7 @@ begin
     lTrace.ExceptionClassName := '';
     lTrace.ExceptionMessage := '';
   end;
-  gDispatchTrace(lTrace);
+  TmaxTopicBase.NotifyTrace(lTrace);
 end;
 
 class procedure TmaxBus.InvokeWithTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc);
@@ -1831,17 +1894,45 @@ end;
 procedure TmaxTopicBase.TouchMetrics;
 var
   lNow: UInt64;
+  lHandler: TOnMetricSample;
+  lName: string;
+  lStats: TmaxTopicStats;
 begin
-  if (fMetricName = '') or (not Assigned(gMetricSample)) then
+  if gSampling or not Assigned(gMetricSample) then
     Exit;
-  if gMetricSampleIntervalTicks <> 0 then
-  begin
-    lNow := UInt64(TMaxStopwatch.GetTimeStamp);
-    if (fLastMetricSample <> 0) and ((lNow - fLastMetricSample) < gMetricSampleIntervalTicks) then
+  lHandler := gMetricSample;
+  if not Assigned(lHandler) then
+    Exit;
+  TMonitor.Enter(Self);
+  try
+    lName := fMetricName;
+    if lName = '' then
       Exit;
-    fLastMetricSample := lNow;
-	end;
-	gMetricSample(fMetricName, GetStats);
+    if gMetricSampleIntervalTicks <> 0 then
+    begin
+      lNow := UInt64(TMaxStopwatch.GetTimeStamp);
+      if (fLastMetricSample <> 0) and ((lNow - fLastMetricSample) < gMetricSampleIntervalTicks) then
+        Exit;
+      fLastMetricSample := lNow;
+    end;
+    lStats := GetStats;
+  finally
+    TMonitor.Exit(Self);
+  end;
+  gSampling := True;
+  try
+    try
+      lHandler(lName, lStats);
+    except
+      on e: Exception do
+      begin
+        TInterlocked.Increment(gObserverFailures);
+        TmaxTopicBase.ReportAsyncError(lName, e);
+      end;
+    end;
+  finally
+    gSampling := False;
+  end;
 end;
 
 procedure TmaxTopicBase.CheckHighWater;
@@ -1852,13 +1943,11 @@ begin
 		begin
 			fWarnedHighWater := True;
 			fLastMetricSample := 0;
-			TouchMetrics;
 		end
 		else if fWarnedHighWater and (fCurrentQueueDepth <= 5000) then
 		begin
 			fWarnedHighWater := False;
 			fLastMetricSample := 0;
-			TouchMetrics;
 		end;
 	end;
 end;
@@ -1978,8 +2067,8 @@ begin
           TmaxBus.MergeDispatchError(EmaxDispatchError(e), EmaxDispatchError(lFailure).fInner,
             EmaxDispatchError(lFailure).fDetails);
           lFailure.Message := Format(SAggregateOccurred, [EmaxDispatchError(lFailure).Inner.Count]);
-        end else if Assigned(gAsyncError) then
-          gAsyncError(fMetricName, e);
+        end else
+          TmaxTopicBase.ReportAsyncError(fMetricName, e);
       end;
     end;
     lProc := nil;
@@ -2027,7 +2116,7 @@ begin
         fQueue.Dequeue;
         if fCurrentQueueDepth > 0 then
           Dec(fCurrentQueueDepth);
-        AddDropped;
+        TInterlocked.Increment(fDroppedTotal.Value);
       end;
     Block:
       while fQueue.Count >= fPolicy.MaxDepth do
@@ -2036,7 +2125,7 @@ begin
       Result := WaitUntilDeadlineLocked;
   end;
   if not Result then
-    AddDropped;
+    TInterlocked.Increment(fDroppedTotal.Value);
 end;
 
 function TmaxTopicBase.WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
@@ -2081,7 +2170,6 @@ begin
     if fCurrentQueueDepth > fMaxQueueDepth then
       fMaxQueueDepth := fCurrentQueueDepth;
     CheckHighWater;
-    TouchMetrics;
     lEmitTrace := Assigned(gDispatchTrace);
     if lEmitTrace then
     begin
@@ -2097,9 +2185,10 @@ begin
     fProcessing := True;
   finally
     TMonitor.Exit(Self);
+    TouchMetrics;
   end;
-  if lEmitTrace and Assigned(gDispatchTrace) then
-    gDispatchTrace(lTrace);
+  if lEmitTrace then
+    TmaxTopicBase.NotifyTrace(lTrace);
   if aDispatchedInline then
     DrainQueue(lEpoch);
 end;
@@ -2560,8 +2649,8 @@ begin
   finally
     TMonitor.Exit(Self);
   end;
-  if lEmitTrace and Assigned(gDispatchTrace) then
-    gDispatchTrace(lTrace);
+  if lEmitTrace then
+    TmaxTopicBase.NotifyTrace(lTrace);
 end;
 
 function TTypedTopic<t>.EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
@@ -3448,8 +3537,7 @@ begin
       lNextBatch();
     except
       on e: Exception do
-        if Assigned(gAsyncError) then
-          gAsyncError(fTopicName, e);
+        TmaxTopicBase.ReportAsyncError(fTopicName, e);
     end;
 end;
 
@@ -4339,7 +4427,6 @@ begin
         var
           lEvtIdx: Integer;
           lEvt: t;
-          lEx: EmaxDispatchError;
         begin
           for lEvtIdx := 0 to High(lEvents) do
           begin
@@ -4348,13 +4435,7 @@ begin
               DispatchTypedSubscribers<t>(aTopicName, aTopic, lSubsCopy, aAutoSubs, lEvt, False);
             except
               on e: EmaxDispatchError do
-              begin
-                if Assigned(gAsyncError) then
-                begin
-                  lEx := e;
-                  gAsyncError(aTopicName, lEx);
-                end;
-              end;
+                TmaxTopicBase.ReportAsyncError(aTopicName, e);
             end;
           end;
         end);
@@ -4565,8 +4646,7 @@ begin
       except
         on e: Exception do
         begin
-          if Assigned(gAsyncError) then
-            gAsyncError(aTopic, e);
+          TmaxTopicBase.ReportAsyncError(aTopic, e);
         end;
       end;
     end;
@@ -4786,8 +4866,8 @@ begin
     begin
       if Assigned(aOnException) then
         aOnException();
-      if (aDelivery <> Posting) and Assigned(gAsyncError) then
-        gAsyncError(aTopic, e);
+      if aDelivery <> Posting then
+        TmaxTopicBase.ReportAsyncError(aTopic, e);
       if not aDeferred then
         raise;
     end;

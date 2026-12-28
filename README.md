@@ -422,6 +422,12 @@ EventNexus dispatch paths make heavy use of closures/managed values under async 
 
 ## Metrics
 
+Trace and metric callbacks run outside topic monitors. If either raises, the
+bus increments `maxObserverFailureCount` and calls the async error handler when
+installed. A failing error handler increments the same process-wide counter.
+Delivery continues and subscriber exceptions keep their original details.
+Each callback suppresses recursive calls to itself on the same thread.
+
 Install callback + throttle interval:
 
 ```pascal
