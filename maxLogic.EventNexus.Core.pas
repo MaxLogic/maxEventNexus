@@ -587,9 +587,6 @@ type
         fGuidHotStamp: integer;
         fGuidHotKey: TGuid;
         fGuidHotTopic: TmaxTopicBase;
-        fTypeGuidHotStamp: integer;
-        fTypeGuidHotType: PTypeInfo;
-        fTypeGuidHotGuid: TGuid;
 			    fMainThreadId: TThreadID;
     class function DispatchErrorDetail(const aTopic: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
       aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: Integer; const aException: Exception): TmaxDispatchErrorDetail; static;
@@ -1610,27 +1607,10 @@ begin
 end;
 
 function TmaxBus.GuidForType(const aTypeKey: PTypeInfo): TGuid;
-var
-  lStampBefore: integer;
-  lStampAfter: integer;
-  lCachedType: PTypeInfo;
-  lCachedGuid: TGuid;
 begin
-  lStampBefore := TInterlocked.CompareExchange(fTypeGuidHotStamp, 0, 0);
-  if (lStampBefore and 1) = 0 then
-  begin
-    lCachedType := fTypeGuidHotType;
-    lCachedGuid := fTypeGuidHotGuid;
-    lStampAfter := TInterlocked.CompareExchange(fTypeGuidHotStamp, 0, 0);
-    if (lStampAfter = lStampBefore) and (lCachedType = aTypeKey) then
-      Exit(lCachedGuid);
-  end;
-
+  if (aTypeKey = nil) or (aTypeKey.Kind <> tkInterface) then
+    Exit(cGuidNull);
   Result := GetTypeData(aTypeKey)^.Guid;
-  TInterlocked.Increment(fTypeGuidHotStamp);
-  fTypeGuidHotType := aTypeKey;
-  fTypeGuidHotGuid := Result;
-  TInterlocked.Increment(fTypeGuidHotStamp);
 end;
 
 { TmaxAutoBridgeEntry }
@@ -4739,9 +4719,6 @@ begin
   fGuidHotStamp := 0;
   fGuidHotKey := cGuidNull;
   fGuidHotTopic := nil;
-  fTypeGuidHotStamp := 0;
-  fTypeGuidHotType := nil;
-  fTypeGuidHotGuid := cGuidNull;
 		fMainThreadId := TThread.CurrentThread.ThreadID;
 end;
 
@@ -5527,10 +5504,10 @@ begin
       TMonitor.Enter(fTypedLock);
       try
         lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
+        UpdateTypedHotTopic(TypeInfo(t), lTopic);
       finally
         TMonitor.Exit(fTypedLock);
       end;
-      UpdateTypedHotTopic(TypeInfo(t), lTopic);
       if lCreated then
         PublishMetricTypedTopic(TypeInfo(t), lTopic);
       lCacheOnly := aTryPost;
@@ -5589,10 +5566,10 @@ begin
       TMonitor.Enter(fGuidLock);
       try
         lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
+        UpdateGuidHotTopic(lGuid, lTopic);
       finally
         TMonitor.Exit(fGuidLock);
       end;
-      UpdateGuidHotTopic(lGuid, lTopic);
       if lCreated then
         PublishMetricGuidTopic(lGuid, lTopic);
       lCacheOnly := aTryPost;

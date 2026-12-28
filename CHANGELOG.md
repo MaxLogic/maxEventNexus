@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Keep GUID routing and statistics coherent during concurrent posts. (NEXUS-1173)
 - Reuse the metric name when posting to an existing named typed topic.
 - Tightened zero-window topic coalescing so it still flushes on a deferred scheduler turn instead of racing an inline flush, keeps one deferred turn even when delayed submission fails, and now has native DUnitX regressions for typed, named, and GUID zero-window plus delayed-submission fallback coverage.
 - Polished the top-level docs again with a clearer "Start Here" / docs map flow, and added `MailboxWorkerIntegrationSample` as the realistic mailbox worker/control/progress sample. (T-1148)
