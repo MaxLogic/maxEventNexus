@@ -9,7 +9,7 @@ uses
   maxLogic.EventNexus.Threading.MaxAsync;
 
 type
-  TBenchmarkMode = (BenchmarkEventBus, BenchmarkMailboxDirect, BenchmarkMailboxBus, BenchmarkWildcardMiss);
+  TBenchmarkMode = (BenchmarkEventBus, BenchmarkMailboxDirect, BenchmarkMailboxBus, BenchmarkWildcardMiss, BenchmarkCardinality);
 
   TBenchmarkConfig = record
     Runs: Integer;
@@ -270,6 +270,8 @@ end;
 
 function ParseBenchmarkMode(const aValue: string): TBenchmarkMode;
 begin
+  if SameText(aValue, 'named-cardinality') then
+    Exit(BenchmarkCardinality);
   if SameText(aValue, 'wildcard-miss') then
     Exit(BenchmarkWildcardMiss);
   if SameText(aValue, 'mailbox-direct') then
@@ -669,12 +671,87 @@ begin
   MeasureMisses(256, aCfg.Events, aCfg.Runs);
 end;
 
+function CardinalityBatch(const aNames: TArray<string>; aRepeated: Boolean): Double;
+var
+  lOwner: ImaxBus;
+  lBus: TmaxBus;
+  lSub: ImaxSubscription;
+  i, lHits, lExpected: Integer;
+  lClock: TStopwatch;
+  lStats: TmaxTopicStats;
+begin
+  lOwner := TmaxBus.Create(CreateMaxAsyncScheduler);
+  lBus := maxBusObj(lOwner);
+  lHits := 0;
+  lSub := lBus.SubscribeNamedWildcard('item.*',
+    procedure
+    begin
+      Inc(lHits);
+    end);
+  lClock := TStopwatch.StartNew;
+  for i := 0 to High(aNames) do
+    lBus.PostNamed(aNames[i]);
+  lClock.Stop;
+  Result := lClock.ElapsedTicks * 1.0E6 / TStopwatch.Frequency / Length(aNames);
+  lStats := lBus.GetTotals;
+  if (lHits <> Length(aNames)) or (lStats.PostsTotal <> UInt64(lHits)) or
+    (lStats.DeliveredTotal <> UInt64(lHits)) or (lStats.DroppedTotal <> 0) then
+    raise Exception.Create('Incorrect named totals');
+  lExpected := 1;
+  if aRepeated then
+    lExpected := Length(aNames);
+  for i := 0 to High(aNames) do
+  begin
+    lStats := lBus.GetStatsNamed(aNames[i]);
+    if (lStats.PostsTotal <> UInt64(lExpected)) or (lStats.DeliveredTotal <> UInt64(lExpected)) then
+      raise Exception.Create('Incorrect metrics for ' + aNames[i]);
+  end;
+  lSub.Unsubscribe;
+end;
+
+procedure MeasureNames(aSize, aRuns: Integer);
+var
+  i: Integer;
+  lNames, lControl: TArray<string>;
+  lNew, lRepeat: TArray<Double>;
+begin
+  SetLength(lNames, aSize);
+  SetLength(lControl, aSize);
+  for i := 0 to aSize - 1 do
+  begin
+    lNames[i] := 'item.' + IntToStr(i);
+    lControl[i] := 'item.0';
+  end;
+  SetLength(lNew, aRuns);
+  SetLength(lRepeat, aRuns);
+  CardinalityBatch(lNames, False);
+  CardinalityBatch(lControl, True);
+  for i := 0 to aRuns - 1 do
+  begin
+    lNew[i] := CardinalityBatch(lNames, False);
+    lRepeat[i] := CardinalityBatch(lControl, True);
+  end;
+  ReportBatches('Distinct', aSize, lNew);
+  ReportBatches('Repeated', aSize, lRepeat);
+end;
+
+procedure RunCardinality(aRuns: Integer);
+begin
+  if aRuns < 1 then
+    raise EArgumentException.Create('Runs must be positive');
+  MeasureNames(100, aRuns);
+  MeasureNames(500, aRuns);
+  MeasureNames(1500, aRuns);
+end;
+
 var
   lCfg: TBenchmarkConfig;
 
 begin
   ParseArgs(lCfg);
   case lCfg.Mode of
+    BenchmarkCardinality:
+      RunCardinality(lCfg.Runs);
     BenchmarkWildcardMiss:
       RunWildcardMiss(lCfg);
     BenchmarkEventBus:

@@ -306,7 +306,7 @@ type
   TmaxMetricsIndex = class(TInterfacedObject, ImaxMetricsIndex)
   private
     fTyped: TArray<TmaxTypedMetricTopic>;
-    fNamed: TArray<TmaxNamedMetricTopic>;
+    fNamed: TArray<TArray<TmaxNamedMetricTopic>>;
     fNamedTyped: TArray<TmaxNamedTypedMetricTopic>;
     fGuid: TArray<TmaxGuidMetricTopic>;
   public
@@ -924,6 +924,7 @@ var
 implementation
 
 uses
+  System.Hash,
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ENDIF}
@@ -2340,30 +2341,42 @@ begin
   Result := lNew;
 end;
 
+const
+  cNamedBucketCount = 32;
+
+function NamedBucket(const aName: TmaxString): Integer;
+begin
+  Result := THashFNV1a32.GetHashValue(NamedMetricName(aName)) and (cNamedBucketCount - 1);
+end;
+
 function TmaxMetricsIndex.AddNamed(const aNameKey: TmaxString; const aTopic: TmaxTopicBase): ImaxMetricsIndex;
 var
-  lIdx: integer;
-  lLen: integer;
+  i, lBucket, lLen: Integer;
   lNew: TmaxMetricsIndex;
+  lRows: TArray<TmaxNamedMetricTopic>;
 begin
   if (aNameKey = '') or (aTopic = nil) then
     Exit(Self);
-  for lIdx := 0 to High(fNamed) do
-    if NameEquals(fNamed[lIdx].NameKey, aNameKey) then
+  lBucket := NamedBucket(aNameKey);
+  if Length(fNamed) <> 0 then
+    lRows := fNamed[lBucket];
+  for i := 0 to High(lRows) do
+    if NameEquals(lRows[i].NameKey, aNameKey) then
       Exit(Self);
 
+  // Resize a local reference so readers retain the old bucket unchanged.
+  lLen := Length(lRows);
+  SetLength(lRows, lLen + 1);
+  lRows[lLen].NameKey := aNameKey;
+  lRows[lLen].Topic := aTopic;
   lNew := TmaxMetricsIndex.CreateEmpty;
+  Result := lNew;
   lNew.fTyped := fTyped;
   lNew.fNamedTyped := fNamedTyped;
   lNew.fGuid := fGuid;
-
-  lLen := Length(fNamed);
-  SetLength(lNew.fNamed, lLen + 1);
-  for lIdx := 0 to lLen - 1 do
-    lNew.fNamed[lIdx] := fNamed[lIdx];
-  lNew.fNamed[lLen].NameKey := aNameKey;
-  lNew.fNamed[lLen].Topic := aTopic;
-  Result := lNew;
+  lNew.fNamed := fNamed;
+  SetLength(lNew.fNamed, cNamedBucketCount);
+  lNew.fNamed[lBucket] := lRows;
 end;
 
 function TmaxMetricsIndex.AddNamedTyped(const aNameKey: TmaxString; const aKey: PTypeInfo; const aTopic: TmaxTopicBase): ImaxMetricsIndex;
@@ -2443,90 +2456,54 @@ begin
       Exit(fGuid[lIdx].Topic.GetStats);
 end;
 
+procedure AccumulateStats(var aTotal: TmaxTopicStats; const aStats: TmaxTopicStats); inline;
+begin
+  Inc(aTotal.PostsTotal, aStats.PostsTotal);
+  Inc(aTotal.DeliveredTotal, aStats.DeliveredTotal);
+  Inc(aTotal.DroppedTotal, aStats.DroppedTotal);
+  Inc(aTotal.ExceptionsTotal, aStats.ExceptionsTotal);
+  if aStats.MaxQueueDepth > aTotal.MaxQueueDepth then
+    aTotal.MaxQueueDepth := aStats.MaxQueueDepth;
+  Inc(aTotal.CurrentQueueDepth, aStats.CurrentQueueDepth);
+end;
+
 function TmaxMetricsIndex.GetStatsNamed(const aNameKey: TmaxString): TmaxTopicStats;
 var
-  lIdx: integer;
-  lStats: TmaxTopicStats;
+  i: Integer;
+  lRows: TArray<TmaxNamedMetricTopic>;
 begin
-  FillChar(Result, SizeOf(Result), 0);
+  Result := Default(TmaxTopicStats);
   if aNameKey = '' then
     Exit;
-
-  for lIdx := 0 to High(fNamed) do
-    if NameEquals(fNamed[lIdx].NameKey, aNameKey) then
-    begin
-      Result := fNamed[lIdx].Topic.GetStats;
-      break;
-    end;
-
-  for lIdx := 0 to High(fNamedTyped) do
-    if NameEquals(fNamedTyped[lIdx].NameKey, aNameKey) then
-    begin
-      lStats := fNamedTyped[lIdx].Topic.GetStats;
-      Result.PostsTotal := Result.PostsTotal + lStats.PostsTotal;
-      Result.DeliveredTotal := Result.DeliveredTotal + lStats.DeliveredTotal;
-      Result.DroppedTotal := Result.DroppedTotal + lStats.DroppedTotal;
-      Result.ExceptionsTotal := Result.ExceptionsTotal + lStats.ExceptionsTotal;
-      if lStats.MaxQueueDepth > Result.MaxQueueDepth then
-        Result.MaxQueueDepth := lStats.MaxQueueDepth;
-      Result.CurrentQueueDepth := Result.CurrentQueueDepth + lStats.CurrentQueueDepth;
-    end;
+  if Length(fNamed) <> 0 then
+  begin
+    lRows := fNamed[NamedBucket(aNameKey)];
+    for i := 0 to High(lRows) do
+      if NameEquals(lRows[i].NameKey, aNameKey) then
+      begin
+        Result := lRows[i].Topic.GetStats;
+        Break;
+      end;
+  end;
+  for i := 0 to High(fNamedTyped) do
+    if NameEquals(fNamedTyped[i].NameKey, aNameKey) then
+      AccumulateStats(Result, fNamedTyped[i].Topic.GetStats);
 end;
 
 function TmaxMetricsIndex.GetTotals: TmaxTopicStats;
 var
-  lIdx: integer;
-  lStats: TmaxTopicStats;
+  i, j: Integer;
 begin
-  FillChar(Result, SizeOf(Result), 0);
-
-  for lIdx := 0 to High(fTyped) do
-  begin
-    lStats := fTyped[lIdx].Topic.GetStats;
-    Result.PostsTotal := Result.PostsTotal + lStats.PostsTotal;
-    Result.DeliveredTotal := Result.DeliveredTotal + lStats.DeliveredTotal;
-    Result.DroppedTotal := Result.DroppedTotal + lStats.DroppedTotal;
-    Result.ExceptionsTotal := Result.ExceptionsTotal + lStats.ExceptionsTotal;
-    if lStats.MaxQueueDepth > Result.MaxQueueDepth then
-      Result.MaxQueueDepth := lStats.MaxQueueDepth;
-    Result.CurrentQueueDepth := Result.CurrentQueueDepth + lStats.CurrentQueueDepth;
-  end;
-
-  for lIdx := 0 to High(fNamed) do
-  begin
-    lStats := fNamed[lIdx].Topic.GetStats;
-    Result.PostsTotal := Result.PostsTotal + lStats.PostsTotal;
-    Result.DeliveredTotal := Result.DeliveredTotal + lStats.DeliveredTotal;
-    Result.DroppedTotal := Result.DroppedTotal + lStats.DroppedTotal;
-    Result.ExceptionsTotal := Result.ExceptionsTotal + lStats.ExceptionsTotal;
-    if lStats.MaxQueueDepth > Result.MaxQueueDepth then
-      Result.MaxQueueDepth := lStats.MaxQueueDepth;
-    Result.CurrentQueueDepth := Result.CurrentQueueDepth + lStats.CurrentQueueDepth;
-  end;
-
-  for lIdx := 0 to High(fNamedTyped) do
-  begin
-    lStats := fNamedTyped[lIdx].Topic.GetStats;
-    Result.PostsTotal := Result.PostsTotal + lStats.PostsTotal;
-    Result.DeliveredTotal := Result.DeliveredTotal + lStats.DeliveredTotal;
-    Result.DroppedTotal := Result.DroppedTotal + lStats.DroppedTotal;
-    Result.ExceptionsTotal := Result.ExceptionsTotal + lStats.ExceptionsTotal;
-    if lStats.MaxQueueDepth > Result.MaxQueueDepth then
-      Result.MaxQueueDepth := lStats.MaxQueueDepth;
-    Result.CurrentQueueDepth := Result.CurrentQueueDepth + lStats.CurrentQueueDepth;
-  end;
-
-  for lIdx := 0 to High(fGuid) do
-  begin
-    lStats := fGuid[lIdx].Topic.GetStats;
-    Result.PostsTotal := Result.PostsTotal + lStats.PostsTotal;
-    Result.DeliveredTotal := Result.DeliveredTotal + lStats.DeliveredTotal;
-    Result.DroppedTotal := Result.DroppedTotal + lStats.DroppedTotal;
-    Result.ExceptionsTotal := Result.ExceptionsTotal + lStats.ExceptionsTotal;
-    if lStats.MaxQueueDepth > Result.MaxQueueDepth then
-      Result.MaxQueueDepth := lStats.MaxQueueDepth;
-    Result.CurrentQueueDepth := Result.CurrentQueueDepth + lStats.CurrentQueueDepth;
-  end;
+  Result := Default(TmaxTopicStats);
+  for i := 0 to High(fTyped) do
+    AccumulateStats(Result, fTyped[i].Topic.GetStats);
+  for i := 0 to High(fNamed) do
+    for j := 0 to High(fNamed[i]) do
+      AccumulateStats(Result, fNamed[i][j].Topic.GetStats);
+  for i := 0 to High(fNamedTyped) do
+    AccumulateStats(Result, fNamedTyped[i].Topic.GetStats);
+  for i := 0 to High(fGuid) do
+    AccumulateStats(Result, fGuid[i].Topic.GetStats);
 end;
 
 { TTypedTopic<T> }

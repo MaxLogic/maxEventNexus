@@ -31,7 +31,21 @@ On a Threadripper PRO 3975WX, the same harness against f0d6276 and the single-pa
 | 256 | PostNamed | 12.539 / 12.990 (12.440-13.417) | 3.033 / 3.050 (3.015-3.051) |
 | 256 | PostResultNamed | 24.313 / 24.644 (24.116-24.872) | 3.036 / 3.049 (3.020-3.056) |
 
-At 256 prefixes, delaying result allocation alone reduced the PostResultNamed median to 15.960. Rejecting different initial letters before copying alone reduced it to 13.582. With both changes and one routing pass a repeat measured 24.160 before and 3.049 after. This workload does not measure dense matches or lock contention.
+At 256 prefixes, delaying result allocation alone reduced the PostResultNamed median to 15.960. Rejecting different initial letters before copying alone reduced it to 13.582. With both changes and one routing pass a repeat measured 24.160 before and 3.049 after. All prefixes differ in the first letter. Shared initials still need the prefix comparison and may benefit less. Dense matches and lock contention were not measured.
+
+### First posts to distinct names
+
+Run `bench\BenchHarness.exe --mode=named-cardinality --runs=20`. Each batch uses a fresh bus with a single `item.*` receiver. The harness prepares names before timing, warms each workload once and validates all names, deliveries and totals after timing. The control repeats `item.0`. With the same machine, compiler and units as above, median / p95 batch means in microseconds per post were as follows.
+
+| Posts | Distinct at cdb9273 | Distinct with buckets | Repeated at cdb9273 | Repeated with buckets |
+| --- | --- | --- | --- | --- |
+| 100 | 3.980 / 4.194 | 3.295 / 3.744 | 1.623 / 1.823 | 1.712 / 1.776 |
+| 500 | 8.133 / 8.405 | 3.597 / 3.742 | 1.588 / 1.651 | 1.603 / 1.648 |
+| 1500 | 18.636 / 19.010 | 3.867 / 4.043 | 1.580 / 1.692 | 1.580 / 1.649 |
+
+A repeat at 1500 measured 18.781 to 3.863 for distinct names and 1.615 to 1.581 for the control. At 100 the small control difference reversed on repeat (1.752 to 1.699).
+
+In separate instrumented builds at 1500 names, time from entry into `PublishMetricNamedTopic` through index assignment fell from 15.602 to 1.190 microseconds per post (median of 20 batches). Summing the previous row count at each resize gave 1,124,250 copied rows before and 34,738 after. The new directory also copies up to 32 bucket references per insertion. The retained Win32 row data is still 12,000 bytes for 1500 two-pointer rows, plus 128 bytes for the directory and up to 32 additional array headers. These are layout costs, excluding strings and allocator overhead. No process memory measurement was made. Names are retained as before, and colliding names still share a linear scan.
 
 ## EventNexus workload (`BenchHarness.pas`)
 
