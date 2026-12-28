@@ -1,6 +1,10 @@
 # EventNexus Tests
 
-Unit tests are executed with DUnitX.
+The DUnitX suite runs on Windows. The shell scripts below call the Windows build from WSL. For the integrated checks, prepare the [benchmark dependencies](../bench/readme.md#benchmark-prerequisites) and install FixInsight and Pascal Analyzer.
+
+From the project root, run `build-tests.bat` for the test executable or `build-and-run-tests.bat` for the full suite, benchmark smoke checks, static analysis and API coverage proxy. The proxy checks API names in test source. It does not measure branch coverage.
+
+After building, run `tests\MaxEventNexusTests.exe --run:MaxEventNexus.Shutdown.Tests.TTestShutdown` to check receiver shutdown. The separate [platform probe](PlatformLifetimeProbe.dpr) exercises live and destroyed weak targets and mailbox delivery on the owner thread. Compile it for the target OS to verify native behavior.
 
 - Runner project: `tests/MaxEventNexusTests.dpr`
 - Build script: `./build-tests.sh`

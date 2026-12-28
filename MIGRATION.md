@@ -12,33 +12,41 @@ This guide maps common iPub/NX Horizon usage into current EventNexus APIs and ru
 
 ## Recommended subscription lifetime pattern
 
-`Subscribe*` returns `ImaxSubscription`.
+Rebuild consumers against the new `ImaxSubscription` IID. Custom implementations must add `WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean`.
 
-- Keep token in a field for lifecycle ownership.
-- Set token to `nil` in teardown/destructor for auto-unsubscribe.
-- Explicit `Unsubscribe` remains valid and idempotent.
-- Prefer default weak subscriptions unless we intentionally choose `SubscribeStrong*` and can guarantee subscriber lifetime until teardown.
+Keep each explicit subscription handle until shutdown. Releasing the last reference or calling `Unsubscribe` prevents new calls. A handler that already entered can still use the receiver.
+
+1. Stop sources such as maxCron and call `Unsubscribe` on all of the receiver's handles.
+2. Call `WaitAndUnsubscribe(5000)` on each handle while keeping the receiver and bus alive. A zero timeout polls. A timeout or a wait from inside the same handler returns `False`. Retry from outside the handler.
+3. Free the receiver only after every wait succeeds. Waiting never pumps main-thread or mailbox work. Avoid waiting on a thread needed by a running handler.
+
+`AutoUnsubscribe` cannot wait. Use [explicit subscriptions](README.md#receiver-shutdown) when callbacks can overlap teardown.
 
 ## iPub to EventNexus mapping
 
-| iPub concept | EventNexus equivalent |
+These mappings use the [pinned comparison sources](bench/readme.md#benchmark-prerequisites). Use the same payload type on both sides of each EventNexus route.
+
+| iPub | EventNexus |
 |---|---|
-| `Post(name, payload)` | `PostNamedOf<T>(name, payload)` on `TmaxBus` |
-| `Post(interface)` | `PostGuidOf<T>(payload)` on `TmaxBus` |
-| `Post(type)` | `Post<T>(payload)` on `TmaxBus` |
-| `Subscribe(name, handler)` | `SubscribeNamed(name, handler)` on `ImaxBus` |
-| `Subscribe(type, handler)` | `Subscribe<T>(handler)` on `TmaxBus` |
-| Auto wiring attributes | `maxSubscribeAttribute` + `AutoSubscribe`/`AutoUnsubscribe` |
+| `Post(name, text)` | `PostNamedOf<string>(name, text)` |
+| `Post<T>(name, payload)` with an interface | `PostNamedOf<T>(name, payload)` |
+| `Post<T>(payload)` with a GUID-bearing interface | `PostGuidOf<T>(payload)` |
+| `SubscribeMethod<T>` | `SubscribeNamedOf<T>` for a named payload or `SubscribeGuidOf<T>` for the GUID route |
+| `SubscribeAttribute` and `Subscribe(object)` | `maxSubscribeAttribute` and `AutoSubscribe` |
+
+For a signal with no payload, pair `PostNamed` with `SubscribeNamed`. Use `Post<T>` and `Subscribe<T>` for Delphi values routed by type.
 
 ## NX Horizon to EventNexus mapping
 
-| NX Horizon concept | EventNexus equivalent |
+| NX Horizon | EventNexus |
 |---|---|
-| `Publish<T>` / `Subscribe<T>` | `Post<T>` / `Subscribe<T>` |
-| Immediate/Main/Background | `Posting`, `Main`, `Async`, `Background` |
-| Sticky events | `EnableSticky<T>(True)` / `EnableStickyNamed(...)` |
-| Coalescing | `EnableCoalesceOf<T>(...)` |
-| Queue throttling | `SetPolicy*` and `maxSetQueuePreset*` |
+| `Post<T>(event)` | `Post<T>(event)` |
+| `Subscribe<T>(delivery, observer)` | `Subscribe<T>(observer, delivery)` |
+| `Sync` and `Async` | `Posting` and `Async` |
+| `MainAsync` and `MainSync` | Check the scheduler and main-thread policy before choosing `Main`. There is no separate blocking main-thread delivery mode. |
+| `WaitAndUnsubscribe(subscription)` | `subscription.WaitAndUnsubscribe(timeoutMs)` returns whether the receiver has finished running that subscription. |
+
+EventNexus chooses delivery when subscribing. For a call site using Horizon's `Send<T>` override, move that choice to the receiver or separate the routes. Configure sticky replay, coalescing and queue policies on the EventNexus topic as needed.
 
 ## Mailbox delivery migration
 
@@ -108,4 +116,4 @@ Explicit per-topic `SetPolicy*` overrides presets.
 - Build + run: `./build-and-run-tests.sh`
 - Runner: `tests/MaxEventNexusTests.exe`
 
-When porting older tests, we should use DUnitX fixtures/assertions and keep deterministic proof commands in `TASKS.md`.
+For focused checks and prerequisites, see the [test guide](tests/readme.md).
