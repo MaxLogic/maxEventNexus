@@ -79,6 +79,7 @@ begin
     lReader.Free;
     lReady.Free;
     lSub.Unsubscribe;
+    lOwner.Clear;
   end;
 end;
 

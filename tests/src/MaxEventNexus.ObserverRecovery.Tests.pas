@@ -21,9 +21,6 @@ type
 
 implementation
 
-uses
-  MaxEventNexus.DrainRecovery.Tests;
-
 procedure TTestObserverRecovery.ThrowingEnqueueTraceRecovers;
 var
   lBus: ImaxBus;

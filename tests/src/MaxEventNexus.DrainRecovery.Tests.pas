@@ -18,29 +18,7 @@ type
     procedure MultipleFailuresKeepOrder;
   end;
 
-function SingleSlotBlockPolicy: TmaxQueuePolicy;
-
-function BlockedPoster(const aBus: ImaxBus; aGate: TTestGate): TThread;
-
 implementation
-
-function BlockedPoster(const aBus: ImaxBus; aGate: TTestGate): TThread;
-begin
-  Result := NewTestWorker(
-    procedure
-    begin
-      aGate.Started.SetEvent;
-      maxBusObj(aBus).Post<Integer>(3);
-      aGate.Done.SetEvent;
-    end);
-end;
-
-function SingleSlotBlockPolicy: TmaxQueuePolicy;
-begin
-  Result := Default(TmaxQueuePolicy);
-  Result.MaxDepth := 1;
-  Result.Overflow := Block;
-end;
 
 procedure TTestDrainRecovery.ReentrantFailureDrainsAcceptedWork;
 var

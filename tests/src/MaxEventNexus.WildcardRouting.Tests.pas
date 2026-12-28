@@ -210,6 +210,7 @@ begin
     lWorker.Free;
     if lSub <> nil then
       lSub.Unsubscribe;
+    lOwner.Clear;
     lGate.Free;
   end;
 end;

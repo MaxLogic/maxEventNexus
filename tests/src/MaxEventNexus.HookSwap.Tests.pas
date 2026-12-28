@@ -135,13 +135,38 @@ begin
     maxSetAsyncScheduler(CreateMaxAsyncScheduler);
 end;
 
-procedure DrainSubscriptions(const aSubs: array of ImaxSubscription);
+type
+  // A timed-out callback still owns its events through the captured interface.
+  TSwapEvents = class(TInterfacedObject)
+  public
+    Gate: TTestGate;
+    Submitted: TEvent;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+constructor TSwapEvents.Create;
+begin
+  inherited Create;
+  Gate := TTestGate.Create;
+  Submitted := TEvent.Create(nil, True, False, '');
+end;
+
+destructor TSwapEvents.Destroy;
+begin
+  Submitted.Free;
+  Gate.Free;
+  inherited;
+end;
+
+function DrainSubscriptions(const aSubs: array of ImaxSubscription): Boolean;
 var
   lSub: ImaxSubscription;
 begin
+  Result := True;
   for lSub in aSubs do
     if (lSub <> nil) and not lSub.WaitAndUnsubscribe(5000) then
-      raise Exception.Create('Handler did not finish during scheduler swap');
+      Result := False;
 end;
 
 procedure TTestHookSwap.ReplaceOnWorker(aUsePool: Boolean);
@@ -149,8 +174,9 @@ var
   lBus: ImaxBus;
   lPrevious: IEventNexusScheduler;
   lSubs: array[1..2] of ImaxSubscription;
-  lSubmitted: TEvent;
-  lGate: TTestGate;
+  lState: TSwapEvents;
+  lEvents: IInterface;
+  lDrained: Boolean;
   lHits, lTimedOut: Integer;
 begin
   lHits := 0;
@@ -158,14 +184,14 @@ begin
   lBus := maxBus;
   lBus.Clear;
   lPrevious := maxGetAsyncScheduler;
-  lGate := TTestGate.Create;
-  lSubmitted := TEvent.Create(nil, True, False, '');
+  lState := TSwapEvents.Create;
+  lEvents := lState;
   try
     InstallWorker(aUsePool);
     lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
       procedure(const aValue: Integer)
       begin
-        if (aValue = 1) and (lSubmitted.WaitFor(10000) <> wrSignaled) then
+        if (aValue = 1) and ((lEvents as TSwapEvents).Submitted.WaitFor(10000) <> wrSignaled) then
           TInterlocked.Increment(lTimedOut);
         TInterlocked.Increment(lHits);
       end, Async);
@@ -175,31 +201,30 @@ begin
         TInterlocked.Increment(lHits);
         if aValue = 1 then
         begin
-          lGate.Started.SetEvent;
-          if lGate.Release.WaitFor(10000) <> wrSignaled then
+          (lEvents as TSwapEvents).Gate.Started.SetEvent;
+          if (lEvents as TSwapEvents).Gate.Release.WaitFor(10000) <> wrSignaled then
             TInterlocked.Increment(lTimedOut);
         end else begin
-          lGate.Done.SetEvent;
+          (lEvents as TSwapEvents).Gate.Done.SetEvent;
         end;
       end, Background);
     maxBusObj(lBus).Post<Integer>(1);
-    lSubmitted.SetEvent;
-    Check(lGate.Started.WaitFor(5000) = wrSignaled, 'Background handler did not start');
+    lState.Submitted.SetEvent;
+    Check(lState.Gate.Started.WaitFor(5000) = wrSignaled, 'Background handler did not start');
     maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
     maxBusObj(lBus).Post<Integer>(2);
-    lGate.Release.SetEvent;
-    Check(lGate.Done.WaitFor(5000) = wrSignaled, 'Second batch stalled during worker shutdown');
+    lState.Gate.Release.SetEvent;
+    Check(lState.Gate.Done.WaitFor(5000) = wrSignaled, 'Second batch stalled during worker shutdown');
     CheckEquals(0, lTimedOut, 'Replacement waited on the held worker');
     CheckEquals(4, lHits);
   finally
-    lGate.Release.SetEvent;
-    lSubmitted.SetEvent;
-    DrainSubscriptions(lSubs);
+    lState.Gate.Release.SetEvent;
+    lState.Submitted.SetEvent;
+    lDrained := DrainSubscriptions(lSubs);
     maxSetAsyncScheduler(lPrevious);
     lBus.Clear;
-    lGate.Free;
-    lSubmitted.Free;
   end;
+  Check(lDrained, 'Handler did not finish during scheduler swap');
 end;
 
 procedure TTestHookSwap.MaxAsyncWorkerCanReleaseScheduler;

@@ -4,7 +4,8 @@ interface
 
 uses
   System.Classes, System.Rtti, System.SyncObjs, System.SysUtils, System.TypInfo,
-  DUnitX.TestFramework;
+  DUnitX.TestFramework,
+  maxLogic.EventNexus.Core;
 
 type
   TTestGate = class
@@ -34,7 +35,29 @@ procedure RunPublishedTests(const aSuiteName: string; const aCases: array of Tma
 function NewTestWorker(const aWork: TProc): TThread;
 procedure RunTestWorker(const aWork: TProc);
 
+function SingleSlotBlockPolicy: TmaxQueuePolicy;
+
+function BlockedPoster(const aBus: ImaxBus; aGate: TTestGate): TThread;
+
 implementation
+
+function BlockedPoster(const aBus: ImaxBus; aGate: TTestGate): TThread;
+begin
+  Result := NewTestWorker(
+    procedure
+    begin
+      aGate.Started.SetEvent;
+      maxBusObj(aBus).Post<Integer>(3);
+      aGate.Done.SetEvent;
+    end);
+end;
+
+function SingleSlotBlockPolicy: TmaxQueuePolicy;
+begin
+  Result := Default(TmaxQueuePolicy);
+  Result.MaxDepth := 1;
+  Result.Overflow := Block;
+end;
 
 constructor TTestGate.Create;
 begin
