@@ -386,6 +386,20 @@ maxSetMetricCallback(
 - `TraceEnqueue` is a topic-queue signal, not a per-subscriber delivery report. Its `Delivery` value reflects topic-level queue semantics and is currently emitted as `Posting`.
 - `TraceInvoke*` events are per-invocation and carry the subscriber delivery mode actually used for that handler.
 
+## MaxLogicFoundation updates
+
+Before merging or syncing EventNexus, check that `lib/MaxLogicFoundation` points to the latest commit on MaxLogicFoundation's `main` branch. Renovate also checks this submodule for updates.
+
+To refresh the dependency from a clean checkout, run these commands from the repository root.
+
+```sh
+git submodule update --init --remote --checkout -- lib/MaxLogicFoundation
+git -C lib/MaxLogicFoundation submodule update --init --recursive
+git diff --submodule=log -- lib/MaxLogicFoundation
+```
+
+Review the changes, run the tests and quality checks below, and commit the updated submodule pointer. If validation fails, report the blocker and keep the last verified commit. For reproducible builds of an existing checkout, use `git submodule update --init --recursive`.
+
 ## Tests (DUnitX)
 
 - Build tests: `./build-tests.sh`
