@@ -1,0 +1,262 @@
+unit MaxEventNexus.StickyLifetime.Tests;
+
+interface
+
+uses
+  System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
+  DUnitX.TestFramework,
+  maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.Adapter,
+  maxLogic.EventNexus.Threading.RawThread, MaxEventNexus.Main.Tests, MaxEventNexus.Testing;
+
+type
+  [TestFixture]
+  TTestStickyLifetime = class(TmaxTestCase)
+  published
+    procedure ClearReleasesPayload;
+    procedure DisableReleasesPayload;
+    procedure FreshReplayAfterReset;
+    procedure CrossThreadFinalizer;
+    procedure CanDisableOneStickySource;
+    procedure PolicyCreationPreservesSticky;
+  end;
+
+implementation
+
+type
+  TTracked = class(TIntEvent)
+  public
+    Released: PInteger;
+    OnRelease: TmaxProc;
+    destructor Destroy; override;
+  end;
+
+destructor TTracked.Destroy;
+begin
+  if Released <> nil then
+    Inc(Released^);
+  if Assigned(OnRelease) then
+    OnRelease();
+  inherited;
+end;
+
+procedure PostTracked(const aBus: ImaxBus; var aCount: Integer; aValue: Integer);
+var
+  lItem: TTracked;
+  lValue: IIntEvent;
+begin
+  lItem := TTracked.Create(aValue);
+  lItem.Released := @aCount;
+  lValue := lItem;
+  maxBusObj(aBus).Post<IIntEvent>(lValue);
+  maxBusObj(aBus).PostNamedOf<IIntEvent>('value', lValue);
+  maxBusObj(aBus).PostGuidOf<IIntEvent>(lValue);
+end;
+
+procedure TTestStickyLifetime.ClearReleasesPayload;
+var
+  lBus: ImaxBus;
+  lCount: Integer;
+begin
+  lCount := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  maxBusObj(lBus).EnableSticky<IIntEvent>(True);
+  PostTracked(lBus, lCount, 1);
+  CheckEquals(0, lCount);
+  lBus.Clear;
+  CheckEquals(1, lCount);
+  lBus.Clear;
+  CheckEquals(1, lCount);
+end;
+
+procedure TTestStickyLifetime.DisableReleasesPayload;
+var
+  lBus: ImaxBus;
+  lCount: Integer;
+begin
+  lCount := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  maxBusObj(lBus).EnableSticky<IIntEvent>(True);
+  PostTracked(lBus, lCount, 1);
+  PostTracked(lBus, lCount, 2);
+  CheckEquals(1, lCount);
+  maxBusObj(lBus).EnableSticky<IIntEvent>(False);
+  CheckEquals(2, lCount);
+end;
+
+procedure TTestStickyLifetime.FreshReplayAfterReset;
+var
+  lBus: ImaxBus;
+  lCount, lSum: Integer;
+  s1, s2, s3: ImaxSubscription;
+  lCallback: TmaxProcOf<IIntEvent>;
+begin
+  lCount := 0;
+  lSum := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  maxBusObj(lBus).EnableSticky<IIntEvent>(True);
+  PostTracked(lBus, lCount, 1);
+  lBus.Clear;
+  lCallback :=
+    procedure(const aValue: IIntEvent)
+    begin
+      Inc(lSum, aValue.GetValue);
+    end;
+  s1 := maxBusObj(lBus).Subscribe<IIntEvent>(lCallback);
+  CheckEquals(0, lSum);
+  s1.Unsubscribe;
+  PostTracked(lBus, lCount, 7);
+  s1 := maxBusObj(lBus).Subscribe<IIntEvent>(lCallback);
+  s2 := maxBusObj(lBus).SubscribeNamedOf<IIntEvent>('value', lCallback);
+  s3 := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(lCallback);
+  CheckEquals(21, lSum);
+  s1.Unsubscribe;
+  s2.Unsubscribe;
+  s3.Unsubscribe;
+  lBus.Clear;
+  CheckEquals(2, lCount);
+end;
+
+procedure SendFinalizer(const aBus: ImaxBus; out aItem: TTracked; const aOnRelease: TmaxProc);
+var
+  lItem: TTracked;
+  lValue: IIntEvent;
+begin
+  lItem := TTracked.Create(1);
+  aItem := lItem;
+  lItem.OnRelease := aOnRelease;
+  lValue := lItem;
+  maxBusObj(aBus).PostNamedOf<IIntEvent>('probe', lValue);
+end;
+
+procedure TTestStickyLifetime.CrossThreadFinalizer;
+var
+  lBus: ImaxBus;
+  lDone: TEvent;
+  lThread: TThread;
+  lProbe: TTracked;
+  lFinished: Boolean;
+  lAction: Integer;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  for lAction := 0 to 1 do
+  begin
+    lDone := TEvent.Create(nil, True, False, '');
+    lFinished := False;
+    lThread := TThread.CreateAnonymousThread(
+      procedure
+      var
+        lSub: ImaxSubscription;
+      begin
+        lSub := maxBusObj(lBus).SubscribeNamedOf<IIntEvent>('probe',
+          procedure(const aValue: IIntEvent)
+          begin
+            raise Exception.Create('stale replay');
+          end);
+        lSub.Unsubscribe;
+        lDone.SetEvent;
+      end);
+    lThread.FreeOnTerminate := False;
+    try
+      maxBusObj(lBus).EnableStickyNamed('probe', True);
+      SendFinalizer(lBus, lProbe,
+        procedure
+        begin
+          lProbe := nil;
+          lThread.Start;
+          lFinished := lDone.WaitFor(5000) = wrSignaled;
+        end);
+      if lAction = 0 then
+        lBus.Clear
+      else
+        maxBusObj(lBus).EnableStickyNamed('probe', False);
+      Check(lFinished, 'Finalizer did not run outside topic and family locks');
+      lThread.WaitFor;
+      Check(lThread.FatalException = nil);
+    finally
+      if lProbe <> nil then
+        lProbe.OnRelease := nil;
+      lThread.Free;
+      lDone.Free;
+    end;
+  end;
+end;
+
+procedure TTestStickyLifetime.CanDisableOneStickySource;
+var
+  lBus: ImaxBus;
+  lCount, lHits, i: Integer;
+  lSub: ImaxSubscription;
+begin
+  lCount := 0;
+  lHits := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  for i := 1 to 2 do
+  begin
+    maxBusObj(lBus).EnableStickyNamed('value', True);
+    maxBusObj(lBus).EnableSticky<IIntEvent>(True);
+    PostTracked(lBus, lCount, 1);
+    if i = 1 then
+      maxBusObj(lBus).EnableSticky<IIntEvent>(False)
+    else
+      maxBusObj(lBus).EnableStickyNamed('VALUE', False);
+    CheckEquals(i - 1, lCount);
+    lSub := maxBusObj(lBus).SubscribeNamedOf<IIntEvent>('value',
+      procedure(const aValue: IIntEvent)
+      begin
+        Inc(lHits);
+      end);
+    CheckEquals(i, lHits);
+    lSub.Unsubscribe;
+    maxBusObj(lBus).EnableStickyNamed('value', False);
+    maxBusObj(lBus).EnableSticky<IIntEvent>(False);
+    CheckEquals(i, lCount);
+  end;
+end;
+
+procedure TTestStickyLifetime.PolicyCreationPreservesSticky;
+var
+  lBus: ImaxBus;
+  lPolicy: TmaxQueuePolicy;
+  lCount, lHits: Integer;
+  s1, s2, s3: ImaxSubscription;
+  lCallback: TmaxProcOf<IIntEvent>;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lCount := 0;
+  lHits := 0;
+  lPolicy := Default(TmaxQueuePolicy);
+  lPolicy.MaxDepth := 3;
+  maxBusObj(lBus).EnableSticky<IIntEvent>(True);
+  maxBusObj(lBus).EnableStickyNamed('signal', True);
+  maxBusObj(lBus).SetQueuePresetForType(TypeInfo(IIntEvent), TmaxQueuePreset.State);
+  maxBusObj(lBus).SetPolicyFor<IIntEvent>(lPolicy);
+  maxBusObj(lBus).SetPolicyGuidOf<IIntEvent>(lPolicy);
+  maxBusObj(lBus).SetPolicyNamed('signal', lPolicy);
+  lBus.Clear;
+  CheckEquals(3, maxBusObj(lBus).GetPolicyFor<IIntEvent>.MaxDepth);
+  PostTracked(lBus, lCount, 1);
+  lBus.PostNamed('signal');
+  lCallback :=
+    procedure(const aValue: IIntEvent)
+    begin
+      Inc(lHits);
+    end;
+  s1 := maxBusObj(lBus).Subscribe<IIntEvent>(lCallback);
+  s2 := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(lCallback);
+  s3 := lBus.SubscribeNamed('signal',
+    procedure
+    begin
+      Inc(lHits);
+    end);
+  CheckEquals(3, lHits);
+  s1.Unsubscribe;
+  s2.Unsubscribe;
+  s3.Unsubscribe;
+  lBus.Clear;
+  CheckEquals(1, lCount);
+end;
+
+initialization
+  TDUnitX.RegisterTestFixture(TTestStickyLifetime);
+
+end.

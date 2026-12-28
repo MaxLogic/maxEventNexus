@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Release sticky payloads outside topic and registry locks on disable and Clear, preserving active configuration. (NEXUS-1185)
 - Detach pending callbacks, subscriptions and mailbox work safely when an isolated bus is released. (NEXUS-1180)
 - Recheck weak receiver identity for sticky replay and attributed named delivery, including reused object addresses. (NEXUS-1186)
 - Remove a faulting scheduled wildcard from its own registry and preserve exact receivers. (NEXUS-1194)
