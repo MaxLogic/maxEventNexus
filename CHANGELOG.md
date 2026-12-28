@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Rearm coalescing after configuration changes. Pending keys from the previous configuration are discarded. (NEXUS-1177)
 - Preserve long delayed posts and round positive scheduler delays up without integer overflow. (NEXUS-1181)
 - Add an optional maxCron callback and a runnable interval and cron plan sample. (NEXUS-1193)
 - Add ImaxSubscription.WaitAndUnsubscribe(timeoutMs) and suppress queued callbacks after unsubscribe. Rebuild consumers for the new interface ID. (NEXUS-1192)

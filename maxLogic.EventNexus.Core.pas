@@ -424,14 +424,8 @@ type
     function HasDeferredSubscribers: boolean;
     procedure SetCoalesce(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
     function HasCoalesce: boolean;
-    function CoalesceKey(const aEvent: t): TmaxString;
-    function AddOrUpdatePending(const aKey: TmaxString; const aEvent: t): boolean;
-    function PopPending(const aKey: TmaxString; out aEvent: t): boolean;
-    function PopAllPending(out aEvents: TArray<t>): boolean;
+    function AddPending(const aEvent: t; out aEpoch: Int64; out aWindowUs: Integer): Boolean;
     function PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<t>): boolean;
-    procedure ClearPending;
-    function CoalesceWindow: integer;
-    function CoalesceEpoch: Int64;
     destructor Destroy; override;
   end;
 
@@ -708,7 +702,7 @@ type
           function ScheduleDelayedPost(const aTopic: TmaxString; const aPostProc: TmaxProc; aDelayMs: Cardinal): ImaxDelayedPost;
 			    procedure SetAsyncScheduler(const aAsync: IEventNexusScheduler);
     procedure ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
-      aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>);
+      aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>; aEpoch: Int64; aWindowUs: Integer);
 		    procedure PublishMetricTypedTopic(const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricNamedTopic(const aNameKey: TmaxString; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricNamedTypedTopic(const aNameKey: TmaxString; const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
@@ -2760,37 +2754,30 @@ begin
   Result := TInterlocked.CompareExchange(fHasDeferredFast, 0, 0) <> 0;
 end;
 
-procedure TTypedTopic<t>.SetCoalesce(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
+procedure TTypedTopic<t>.SetCoalesce(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: Integer);
+var
+  lPending: TDictionary<TmaxString, t>;
+  lOldKey: TmaxKeyFunc<t>;
 begin
   TMonitor.Enter(fPendingLock);
   try
     Inc(fCoalesceEpoch);
-    fCoalesce := assigned(aKeyOf);
-    TInterlocked.Exchange(fCoalesceFast, Ord(fCoalesce));
+    lPending := fPending;
+    fPending := nil;
+    fFlushScheduled := False;
+    lOldKey := fKeyFunc;
     fKeyFunc := aKeyOf;
+    fCoalesce := Assigned(aKeyOf);
     if aWindowUs < 0 then
-      fWindowUs := 0
-    else
-      fWindowUs := aWindowUs;
-    if fCoalesce then
-    begin
-      if fPending = nil then
-      begin
-        fPending := TDictionary<TmaxString, t>.Create;
-      end;
-    end
-    else
-    begin
-      fFlushScheduled := False;
-      if fPending <> nil then
-      begin
-        fPending.Free;
-        fPending := nil;
-      end;
-    end;
+      aWindowUs := 0;
+    fWindowUs := aWindowUs;
+    TInterlocked.Exchange(fCoalesceFast, Ord(fCoalesce));
   finally
-    TMonitor.exit(fPendingLock);
+    TMonitor.Exit(fPendingLock);
   end;
+  // Release previous payloads and selector captures outside the pending lock.
+  lPending.Free;
+  lOldKey := nil;
 end;
 
 function TTypedTopic<t>.HasCoalesce: boolean;
@@ -2798,82 +2785,35 @@ begin
   Result := TInterlocked.CompareExchange(fCoalesceFast, 0, 0) <> 0;
 end;
 
-function TTypedTopic<t>.CoalesceKey(const aEvent: t): TmaxString;
+function TTypedTopic<t>.AddPending(const aEvent: t; out aEpoch: Int64; out aWindowUs: Integer): Boolean;
 var
   lKeyFunc: TmaxKeyFunc<t>;
+  lKey: TmaxString;
 begin
-  if TInterlocked.CompareExchange(fCoalesceFast, 0, 0) = 0 then
-    Exit('');
   TMonitor.Enter(fPendingLock);
   try
     lKeyFunc := fKeyFunc;
+    aEpoch := fCoalesceEpoch;
+    aWindowUs := fWindowUs;
   finally
     TMonitor.Exit(fPendingLock);
   end;
-  if assigned(lKeyFunc) then
-    Result := lKeyFunc(aEvent)
-  else
-    Result := '';
-end;
+  if not Assigned(lKeyFunc) then
+    Exit(False);
 
-function TTypedTopic<t>.AddOrUpdatePending(const aKey: TmaxString; const aEvent: t): boolean;
-begin
+  // The selector may reconfigure this topic. Its key belongs only to its epoch.
+  lKey := lKeyFunc(aEvent);
   TMonitor.Enter(fPendingLock);
   try
+    if aEpoch <> fCoalesceEpoch then
+      Exit(False);
     if fPending = nil then
-    begin
       fPending := TDictionary<TmaxString, t>.Create;
-    end;
-    fPending.AddOrSetValue(aKey, aEvent);
+    fPending.AddOrSetValue(lKey, aEvent);
     Result := not fFlushScheduled;
     fFlushScheduled := True;
   finally
-    TMonitor.exit(fPendingLock);
-  end;
-end;
-
-function TTypedTopic<t>.PopPending(const aKey: TmaxString; out aEvent: t): boolean;
-begin
-  TMonitor.Enter(fPendingLock);
-  try
-    Result := False;
-    if fPending = nil then
-      exit;
-    if fPending.TryGetValue(aKey, aEvent) then
-    begin
-      fPending.Remove(aKey);
-      Result := True;
-    end;
-  finally
-    TMonitor.exit(fPendingLock);
-  end;
-end;
-
-function TTypedTopic<t>.PopAllPending(out aEvents: TArray<t>): boolean;
-var
-  lPair: TPair<TmaxString, t>;
-var
-  lIdx: Integer;
-begin
-  SetLength(aEvents, 0);
-  TMonitor.Enter(fPendingLock);
-  try
-    fFlushScheduled := False;
-    if (fPending = nil) or (fPending.Count = 0) then
-      exit(False);
-    SetLength(aEvents, fPending.Count);
-    lIdx := 0;
-    for lPair in fPending do
-    begin
-      aEvents[lIdx] := lPair.Value;
-      Inc(lIdx);
-    end;
-    fPending.Clear;
-    if lIdx <> Length(aEvents) then
-      SetLength(aEvents, lIdx);
-    Result := lIdx > 0;
-  finally
-    TMonitor.exit(fPendingLock);
+    TMonitor.Exit(fPendingLock);
   end;
 end;
 
@@ -2904,38 +2844,6 @@ begin
     Result := lIdx > 0;
   finally
     TMonitor.exit(fPendingLock);
-  end;
-end;
-
-procedure TTypedTopic<t>.ClearPending;
-begin
-  TMonitor.Enter(fPendingLock);
-  try
-    fFlushScheduled := False;
-    if fPending <> nil then
-      fPending.Clear;
-  finally
-    TMonitor.exit(fPendingLock);
-  end;
-end;
-
-function TTypedTopic<t>.CoalesceWindow: integer;
-begin
-  TMonitor.Enter(fPendingLock);
-  try
-    Result := fWindowUs;
-  finally
-    TMonitor.Exit(fPendingLock);
-  end;
-end;
-
-function TTypedTopic<t>.CoalesceEpoch: Int64;
-begin
-  TMonitor.Enter(fPendingLock);
-  try
-    Result := fCoalesceEpoch;
-  finally
-    TMonitor.Exit(fPendingLock);
   end;
 end;
 
@@ -4424,22 +4332,18 @@ begin
 end;
 
 procedure TmaxBus.ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
-		  aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>);
+		  aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>; aEpoch: Int64; aWindowUs: Integer);
 var
-  lEpoch: Int64;
   lSubsCopy: TArray<TTypedSubscriber<t>>;
   lScheduled: TmaxProc;
-  lWindowUs: Integer;
 begin
-  lEpoch := aTopic.CoalesceEpoch;
-  lWindowUs := aTopic.CoalesceWindow;
   lSubsCopy := Copy(aSubs);
   lScheduled :=
     procedure
     var
       lEvents: TArray<t>;
     begin
-      if not aTopic.PopAllPendingForEpoch(lEpoch, lEvents) then
+      if not aTopic.PopAllPendingForEpoch(aEpoch, lEvents) then
         exit;
 
       aTopic.Enqueue(
@@ -4467,7 +4371,7 @@ begin
           end;
         end);
     end;
-  RunCoalesceFlush(lScheduled, lWindowUs);
+  RunCoalesceFlush(lScheduled, aWindowUs);
 end;
 
 procedure TmaxBus.PublishMetricTypedTopic(const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
@@ -5311,8 +5215,9 @@ function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxSt
       const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
 var
   lSubs: TArray<TTypedSubscriber<t>>;
-  lDirectAccepted, lNeedSchedule: Boolean;
-  lKey: TmaxString;
+  lDirectAccepted: Boolean;
+  lEpoch: Int64;
+  lWindowUs: Integer;
 begin
   Result := True;
   aMailboxAccepted := False;
@@ -5324,13 +5229,9 @@ begin
     else if aTopic.HasCoalesce then
     begin
       lSubs := aTopic.Snapshot;
-      lKey := aTopic.CoalesceKey(aEvent);
-      lNeedSchedule := aTopic.AddOrUpdatePending(lKey, aEvent);
       aTopic.AddPost;
-      if Length(lSubs) = 0 then
-        aTopic.ClearPending
-      else if lNeedSchedule then
-        ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs);
+      if (Length(lSubs) <> 0) and aTopic.AddPending(aEvent, lEpoch, lWindowUs) then
+        ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs, lEpoch, lWindowUs);
     end else begin
       aTopic.AddPost;
       if aTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
