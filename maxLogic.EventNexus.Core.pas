@@ -704,7 +704,7 @@ type
             aMode: TmaxDelivery; aTrackWeakTarget: boolean): ImaxSubscription;
           function SubscribeGuidOfObjInternal<t: IInterface>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery;
             aTrackWeakTarget: boolean): ImaxSubscription;
-          class function DelayMsToUs(aDelayMs: Cardinal): integer; static;
+    procedure ScheduleDelaySlice(aDelayMs: Cardinal; aHandle: ImaxDelayedPost; aInvoke: TmaxProc);
           function ScheduleDelayedPost(const aTopic: TmaxString; const aPostProc: TmaxProc; aDelayMs: Cardinal): ImaxDelayedPost;
 			    procedure SetAsyncScheduler(const aAsync: IEventNexusScheduler);
     procedure ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
@@ -4622,17 +4622,6 @@ begin
 		fMainThreadId := TThread.CurrentThread.ThreadID;
 end;
 
-class function TmaxBus.DelayMsToUs(aDelayMs: Cardinal): integer;
-const
-  cMaxDelayMs = High(integer) div 1000;
-begin
-  if aDelayMs = 0 then
-    Exit(0);
-  if aDelayMs > cMaxDelayMs then
-    Exit(High(integer));
-  Result := integer(aDelayMs) * 1000;
-end;
-
 // A separate frame prevents the scheduled callback from holding a reference to itself.
 procedure StartDelayedPostFallback(aInvokePost: TmaxProc; aDelayMs: Cardinal);
 var
@@ -4649,14 +4638,39 @@ begin
   lThread.Start;
 end;
 
+procedure TmaxBus.ScheduleDelaySlice(aDelayMs: Cardinal; aHandle: ImaxDelayedPost; aInvoke: TmaxProc);
+const
+  cMaxSliceMs = High(Integer) div 1000;
+var
+  lSlice: Integer;
+  lCallback: TmaxProc;
+begin
+  if aDelayMs > Cardinal(cMaxSliceMs) then
+  begin
+    lSlice := cMaxSliceMs;
+    lCallback :=
+      procedure
+      begin
+        if aHandle.IsPending then
+          ScheduleDelaySlice(aDelayMs - Cardinal(cMaxSliceMs), aHandle, aInvoke);
+      end;
+  end else begin
+    lSlice := Integer(aDelayMs);
+    lCallback := aInvoke;
+  end;
+  try
+    fAsync.RunDelayed(lCallback, lSlice * 1000);
+  except
+    StartDelayedPostFallback(lCallback, lSlice);
+  end;
+end;
+
 function TmaxBus.ScheduleDelayedPost(const aTopic: TmaxString; const aPostProc: TmaxProc; aDelayMs: Cardinal): ImaxDelayedPost;
 var
-  lDelayUs: integer;
   lEpoch: Int64;
   lHandle: ImaxDelayedPost;
   lInvokePost: TmaxProc;
 begin
-  lDelayUs := DelayMsToUs(aDelayMs);
   lEpoch := TInterlocked.CompareExchange(fDelayedPostEpoch, 0, 0);
   lHandle := TmaxDelayedPostHandle.Create(Self, lEpoch);
   lInvokePost :=
@@ -4680,12 +4694,7 @@ begin
         end;
       end;
     end;
-  try
-    fAsync.RunDelayed(lInvokePost, lDelayUs);
-  except
-    // Preserve delayed-post timing semantics even when the scheduler rejects delayed submission.
-    StartDelayedPostFallback(lInvokePost, aDelayMs);
-  end;
+  ScheduleDelaySlice(aDelayMs, lHandle, lInvokePost);
   Result := lHandle;
 end;
 

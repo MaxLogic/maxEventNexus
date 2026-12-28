@@ -109,9 +109,7 @@ end;
 
 class function TmaxAsyncScheduler.DelayUsToDelayMs(aDelayUs: Integer): Integer;
 begin
-  if aDelayUs <= 0 then
-    Exit(0);
-  Result := (aDelayUs + 999) div 1000;
+  Result := CeilDelayMs(aDelayUs);
 end;
 
 procedure TmaxAsyncScheduler.SubmitDelayedWork(const aProc: TmaxProc; aDelayMs: Integer);

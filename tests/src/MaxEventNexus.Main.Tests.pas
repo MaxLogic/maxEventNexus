@@ -845,6 +845,7 @@ begin
     LastGuidValue := 0;
 end;
 
+{$IFDEF DEBUG}
 function LogsDir: string;
 begin
   Result := TPath.Combine(ExtractFilePath(ParamStr(0)), 'logs');
@@ -852,10 +853,13 @@ end;
 
 var
   glLogCs: TCriticalSection;
+{$ENDIF}
 
 procedure LogLine(const aTestName, aLine: string);
+{$IFDEF DEBUG}
 var
   lLine, lFileName: string;
+{$ENDIF}
 begin
   {$IFDEF DEBUG}
   if glLogCs = nil then

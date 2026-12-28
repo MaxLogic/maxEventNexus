@@ -60,9 +60,7 @@ end;
 
 class function TmaxRawThreadScheduler.DelayUsToDelayMs(aDelayUs: Integer): Integer;
 begin
-  if aDelayUs <= 0 then
-    Exit(0);
-  Result := (aDelayUs + 999) div 1000;
+  Result := CeilDelayMs(aDelayUs);
 end;
 
 { TmaxRawThreadScheduler }

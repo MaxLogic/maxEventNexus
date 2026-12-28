@@ -12,6 +12,7 @@ type
   THeldScheduler = class(TInterfacedObject, IEventNexusScheduler)
   public
     Queue: TQueue<TmaxProc>;
+    LastDelayUs: Integer;
     constructor Create;
     destructor Destroy; override;
     procedure RunAsync(const aProc: TmaxProc);
@@ -66,6 +67,7 @@ end;
 
 procedure THeldScheduler.RunDelayed(const aProc: TmaxProc; aDelayUs: Integer);
 begin
+  LastDelayUs := aDelayUs;
   RunAsync(aProc);
 end;
 

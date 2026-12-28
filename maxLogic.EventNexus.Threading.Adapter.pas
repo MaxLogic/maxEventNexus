@@ -19,7 +19,16 @@ type
 
 function ProcAssigned(const aProc: TmaxProc): Boolean; inline;
 
+function CeilDelayMs(aDelayUs: Integer): Integer; inline;
+
 implementation
+
+function CeilDelayMs(aDelayUs: Integer): Integer;
+begin
+  if aDelayUs <= 0 then
+    Exit(0);
+  Result := 1 + (aDelayUs - 1) div 1000;
+end;
 
 function ProcAssigned(const aProc: TmaxProc): Boolean;
 begin
