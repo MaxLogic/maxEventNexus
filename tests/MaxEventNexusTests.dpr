@@ -40,6 +40,7 @@ uses
   MaxEventNexus.BusLifetime.Tests in 'src\MaxEventNexus.BusLifetime.Tests.pas',
   MaxEventNexus.StickyLifetime.Tests in 'src\MaxEventNexus.StickyLifetime.Tests.pas',
   MaxEventNexus.PlatformLifetime.Tests in 'src\MaxEventNexus.PlatformLifetime.Tests.pas',
+  MaxEventNexus.NamedPolicy.Tests in 'src\MaxEventNexus.NamedPolicy.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

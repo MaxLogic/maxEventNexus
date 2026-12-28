@@ -546,9 +546,8 @@ type
         Key: PTypeInfo;
         Guid: TGuid;
         Name, Metric: TmaxString;
-        Sticky, HasPolicy: Boolean;
+        Sticky: Boolean;
         Family: TmaxTopicFamily;
-        Policy: TmaxQueuePolicy;
       end;
   private
     fAsync: IEventNexusScheduler;
@@ -5300,8 +5299,6 @@ begin
 end;
 
 function TmaxBus.NamedSettings(const aName: TmaxString; aKey: PTypeInfo): TTopicSettings;
-var
-  lBase: TmaxTopicBase;
 begin
   Result := Default(TTopicSettings);
   Result.Family := tfNamed;
@@ -5317,18 +5314,6 @@ begin
   finally
     fConfigLock.EndRead;
   end;
-  if aKey = nil then
-    Exit;
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(aName, lBase) and lBase.HasExplicitPolicy then
-    begin
-      Result.Policy := lBase.GetPolicy;
-      Result.HasPolicy := True;
-    end;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
 end;
 
 procedure TmaxBus.ConfigureTopic(aTopic: TmaxTopicBase; const aSettings: TTopicSettings);
@@ -5338,8 +5323,6 @@ begin
   aTopic.fTypeKey := aSettings.Key;
   aTopic.fNameKey := aSettings.Name;
   aTopic.SetMetricName(aSettings.Metric);
-  if aSettings.HasPolicy then
-    aTopic.SetPolicy(aSettings.Policy);
   // A concurrent setter may have completed before the family lock was taken.
   RefreshSettings(aTopic, True);
 end;
@@ -5469,6 +5452,7 @@ end;
 function TmaxBus.EnsureNamedTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
 var
   lObj: TmaxTopicBase;
+  lNamed: TNamedTopic;
   lTypeDict: TmaxTypeTopicDict;
 begin
   if not fNamedTyped.TryGetValue(aSettings.Name, lTypeDict) then
@@ -5482,6 +5466,11 @@ begin
     Result := TTypedTopic<t>.Create;
     try
       ConfigureTopic(Result, aSettings);
+      // SetPolicyNamed releases the exact-name lock before updating this family.
+      // Holding the payload lock here orders first insertion with that update.
+      lNamed := FindNamedTopic(aSettings.Name);
+      if (lNamed <> nil) and lNamed.HasExplicitPolicy then
+        Result.SetPolicy(lNamed.GetPolicy);
       lTypeDict.Add(aSettings.Key, Result);
     except
       Result.Free;
@@ -6996,10 +6985,9 @@ begin
   end;
   if lCreated then
     PublishMetricNamedTopic(lSettings.Name, lTopic);
-  lTopic.SetPolicy(aPolicy);
-
   TMonitor.Enter(fNamedTypedLock);
   try
+    lTopic.SetPolicy(aPolicy);
     if fNamedTyped.TryGetValue(lSettings.Name, lTypeDict) then
       for lKvInner in lTypeDict do
       begin
