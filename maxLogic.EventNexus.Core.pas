@@ -526,7 +526,7 @@ type
         Details: TArray<TmaxDispatchErrorDetail>;
       end;
       TPostStatus = record
-        HasInline, HasDeferred, HasLive, Busy, Coalesced: Boolean;
+        HasInline, HasDeferred, HasLive, Coalesced: Boolean;
       end;
       TTopicSettings = record
         Key: PTypeInfo;
@@ -637,7 +637,7 @@ type
             out aMailboxAccepted: Boolean): Boolean;
           function TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
     function QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
-      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t): Boolean;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; out aQueued: Boolean): Boolean;
     function DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
       const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
     function DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
@@ -5188,13 +5188,22 @@ begin
 end;
 
 function TmaxBus.QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
-      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t): Boolean;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; out aQueued: Boolean): Boolean;
+var
+  lInline, lAccepted, lMailbox: Boolean;
 begin
-  Result := aTopic.Enqueue(
+  Result := aTopic.EnqueueWithDispatchFlag(
     procedure
     begin
-      DispatchTypedSubscribers<t>(aMetric, aTopic, aSubs, aEvent, True);
-    end);
+      DispatchTypedSubscribers<t>(aMetric, aTopic, aSubs, aEvent, True, lAccepted, lMailbox);
+    end, lInline);
+  // A later drain owns its result. Only the inline owner may read these fields.
+  if lInline then
+  begin
+    Result := lAccepted;
+    aQueued := lMailbox;
+  end else
+    aQueued := Result;
 end;
 
 function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
@@ -5229,7 +5238,7 @@ begin
           aTopic.EndDirectDispatch;
         end;
       end else if Length(lSubs) <> 0 then
-        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aEvent);
+        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aEvent, aMailboxAccepted);
     end;
   end;
   // Post always reaches the bridge. TryPost first requires queue acceptance.
@@ -5244,9 +5253,6 @@ begin
   if aTopic = nil then
     Exit;
   Result.HasLive := HasLiveTypedSubscribers<t>(aTopic);
-  Result.Busy := aTopic.GetStats.CurrentQueueDepth > 0;
-  if aTopic.IsProcessing then
-    Result.Busy := True;
   Result.Coalesced := aTopic.HasCoalesce;
 end;
 
@@ -5256,7 +5262,7 @@ begin
     Exit(TmaxPostResult.Dropped);
   if aStatus.Coalesced then
     Exit(TmaxPostResult.Coalesced);
-  if aMailboxAccepted or aStatus.Busy then
+  if aMailboxAccepted then
     Exit(TmaxPostResult.Queued);
   if not (aStatus.HasLive or aStatus.HasInline) and aStatus.HasDeferred then
     Exit(TmaxPostResult.Queued);
