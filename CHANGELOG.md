@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Isolate mailbox coalescing by subscription even when independent buses share a receiver. (NEXUS-1174)
 - Keep GUID routing and statistics coherent during concurrent posts. (NEXUS-1173)
 - Reuse the metric name when posting to an existing named typed topic.
 - Tightened zero-window topic coalescing so it still flushes on a deferred scheduler turn instead of racing an inline flush, keeps one deferred turn even when delayed submission fails, and now has native DUnitX regressions for typed, named, and GUID zero-window plus delayed-submission fallback coverage.

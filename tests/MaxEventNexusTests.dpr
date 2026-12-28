@@ -23,6 +23,7 @@ uses
   MaxEventNexus.Main.Tests in 'src\MaxEventNexus.Main.Tests.pas',
   MaxEventNexus.Scheduler.Tests in 'src\MaxEventNexus.Scheduler.Tests.pas',
   MaxEventNexus.TopicLookup.Tests in 'src\MaxEventNexus.TopicLookup.Tests.pas',
+  MaxEventNexus.MailboxIdentity.Tests in 'src\MaxEventNexus.MailboxIdentity.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

@@ -4470,7 +4470,8 @@ begin
   if Assigned(aMailboxCoalesceKeyOf) then
   begin
     lCoalesceKey := aMailboxCoalesceKeyOf(aValue);
-    lCoalesceIdentity := aTopic.MetricName + #2 + UIntToStr(UInt64(aToken)) + #1 + lCoalesceKey;
+    // Each pending work item retains its unique subscription state until dequeue or purge.
+    lCoalesceIdentity := UIntToStr(NativeUInt(Pointer(aState))) + #1 + lCoalesceKey;
     Result := aMailbox.TryPostCoalescedItem(lCoalesceIdentity,
       TMailboxTypedDispatchItem<t>.Create(Self, lMailboxGeneration, aTopic, aHandler, aValue, aToken, aState));
   end
