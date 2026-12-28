@@ -31,9 +31,10 @@ type
   TmaxPostResult = (NoTopic, Dropped, Coalesced, Queued, DispatchedInline);
 
   ImaxSubscription = interface
-    ['{79C1B0D9-6A9E-4C6B-8E96-88A84E4F1E03}']
+    ['{28AD34BA-AEDB-4778-B7BF-3F9B981FF58A}']
     procedure Unsubscribe;
     function IsActive: boolean;
+    function WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean;
   end;
 
   ImaxDelayedPost = interface
@@ -110,9 +111,16 @@ type
     function GetSelf: TObject;
   end;
 
+  PmaxInvocation = ^TmaxInvocation;
+  TmaxInvocation = record
+    State: TObject;
+    Previous: PmaxInvocation;
+  end;
+
   ImaxSubscriptionState = interface
-    ['{6B8BCC86-7AC3-4B6F-9CF9-2F3EE0A5F913}']
-    function TryEnter: boolean;
+    ['{65479125-B2D4-44BA-A30F-5827240A4248}']
+    function TryEnter(out aFrame: TmaxInvocation): Boolean;
+    function WaitForIdle(aTimeoutMs: Cardinal): Boolean;
     procedure Leave;
     procedure Deactivate;
     function IsActive: boolean;
@@ -124,7 +132,8 @@ type
     fInFlight: integer;
   public
     constructor Create;
-    function TryEnter: boolean;
+    function TryEnter(out aFrame: TmaxInvocation): Boolean;
+    function WaitForIdle(aTimeoutMs: Cardinal): Boolean;
     procedure Leave;
     procedure Deactivate;
     function IsActive: boolean;
@@ -659,7 +668,7 @@ type
     procedure DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
       const aWildcards: TArray<TNamedWildcardSubscriber>);
     function PublishNamed(const aName: TmaxString; aTryPost: Boolean; out aMailboxAccepted: Boolean): Boolean;
-    function EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>): Boolean;
+    function EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>; out aFrame: TmaxInvocation): Boolean;
     procedure InvokeTypedPosting<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
       const aSub: TTypedSubscriber<t>; const aValue: t; aIndex: Integer; var aDispatch: TTypedDispatch);
     procedure StartDeferredBatch<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
@@ -821,12 +830,14 @@ type
 
   TmaxSubscriptionBase = class(TInterfacedObject, ImaxSubscription)
   protected
-    fActive: boolean;
+    fDetached: Integer;
     fState: ImaxSubscriptionState;
+    procedure Detach; virtual; abstract;
   public
     constructor Create(const aState: ImaxSubscriptionState);
     destructor Destroy; override;
-    procedure Unsubscribe; virtual; abstract;
+    procedure Unsubscribe;
+    function WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean;
     function IsActive: boolean;
   end;
 
@@ -836,7 +847,7 @@ type
     fToken: TmaxSubscriptionToken;
   public
     constructor Create(aTopic: TTypedTopic<t>; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
-    procedure Unsubscribe; override;
+    procedure Detach; override;
   end;
 
   TmaxNamedSubscription = class(TmaxSubscriptionBase)
@@ -845,7 +856,7 @@ type
     fToken: TmaxSubscriptionToken;
   public
     constructor Create(aTopic: TNamedTopic; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
-    procedure Unsubscribe; override;
+    procedure Detach; override;
   end;
 
   TmaxNamedWildcardSubscription = class(TmaxSubscriptionBase)
@@ -854,7 +865,7 @@ type
     fToken: TmaxSubscriptionToken;
   public
     constructor Create(const aBus: TmaxBus; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
-    procedure Unsubscribe; override;
+    procedure Detach; override;
   end;
 
   TmaxAutoBridgeSubscription = class(TmaxSubscriptionBase)
@@ -863,7 +874,7 @@ type
     fToken: TmaxSubscriptionToken;
   public
     constructor Create(const aBus: TmaxBus; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
-    procedure Unsubscribe; override;
+    procedure Detach; override;
   end;
 
   TmaxDelayedPostHandle = class(TInterfacedObject, ImaxDelayedPost)
@@ -1656,6 +1667,9 @@ begin
   Result := TDelphiWeakRegistry.Instance.IsAlive(Raw, Generation, StateRef);
 end;
 
+threadvar
+  gInvocation: PmaxInvocation;
+
 { TmaxSubscriptionState }
 
 constructor TmaxSubscriptionState.Create;
@@ -1665,23 +1679,67 @@ begin
   fInFlight := 0;
 end;
 
-function TmaxSubscriptionState.TryEnter: boolean;
+function TmaxSubscriptionState.TryEnter(out aFrame: TmaxInvocation): Boolean;
 begin
-  if TInterlocked.CompareExchange(fActive, 0, 0) = 0 then
+  if not IsActive then
     Exit(False);
   TInterlocked.Increment(fInFlight);
-  if TInterlocked.CompareExchange(fActive, 0, 0) = 0 then
-  begin
-    TInterlocked.Decrement(fInFlight);
-    Exit(False);
-  end;
-  Result := True;
+  aFrame.State := Self;
+  aFrame.Previous := gInvocation;
+  gInvocation := @aFrame;
+  Result := IsActive;
+  if not Result then
+    Leave;
 end;
 
 procedure TmaxSubscriptionState.Leave;
 begin
-  if TInterlocked.CompareExchange(fInFlight, 0, 0) > 0 then
-    TInterlocked.Decrement(fInFlight);
+  gInvocation := gInvocation.Previous;
+  if (TInterlocked.Decrement(fInFlight) = 0) and not IsActive then
+  begin
+    TMonitor.Enter(Self);
+    try
+      TMonitor.PulseAll(Self);
+    finally
+      TMonitor.Exit(Self);
+    end;
+  end;
+end;
+
+function TmaxSubscriptionState.WaitForIdle(aTimeoutMs: Cardinal): Boolean;
+var
+  lFrame: PmaxInvocation;
+  lWatch: TStopwatch;
+  lRemaining: Int64;
+begin
+  if TInterlocked.CompareExchange(fInFlight, 0, 0) = 0 then
+    Exit(True);
+  if aTimeoutMs = 0 then
+    Exit(False);
+  // A nested post can be waiting on an outer handler on the same thread.
+  lFrame := gInvocation;
+  while lFrame <> nil do
+  begin
+    if lFrame.State = Self then
+      Exit(False);
+    lFrame := lFrame.Previous;
+  end;
+  lWatch := TStopwatch.StartNew;
+  TMonitor.Enter(Self);
+  try
+    while TInterlocked.CompareExchange(fInFlight, 0, 0) <> 0 do
+    begin
+      lRemaining := Int64(aTimeoutMs) - lWatch.ElapsedMilliseconds;
+      if lRemaining <= 0 then
+        Exit(False);
+      if lRemaining > High(Integer) then
+        lRemaining := High(Integer);
+      TMonitor.Wait(Self, Cardinal(lRemaining));
+    end;
+    Result := True;
+  finally
+    TMonitor.Exit(Self);
+  end;
 end;
 
 procedure TmaxSubscriptionState.Deactivate;
@@ -3116,21 +3174,33 @@ end;
 constructor TmaxSubscriptionBase.Create(const aState: ImaxSubscriptionState);
 begin
   inherited Create;
-  fActive := True;
   fState := aState;
 end;
 
 destructor TmaxSubscriptionBase.Destroy;
 begin
-  if fActive then
-    Unsubscribe;
-  fState := nil;
+  Unsubscribe;
   inherited Destroy;
+end;
+
+procedure TmaxSubscriptionBase.Unsubscribe;
+begin
+  if fState = nil then
+    Exit;
+  fState.Deactivate;
+  if TInterlocked.Exchange(fDetached, 1) = 0 then
+    Detach;
+end;
+
+function TmaxSubscriptionBase.WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean;
+begin
+  Unsubscribe;
+  Result := fState.WaitForIdle(aTimeoutMs);
 end;
 
 function TmaxSubscriptionBase.IsActive: boolean;
 begin
-  Result := fActive and assigned(fState) and fState.IsActive;
+  Result := fState.IsActive;
 end;
 
 { TmaxTypedSubscription<T> }
@@ -3142,16 +3212,9 @@ begin
   fToken := aToken;
 end;
 
-procedure TmaxTypedSubscription<t>.Unsubscribe;
+procedure TmaxTypedSubscription<t>.Detach;
 begin
-  if fActive then
-  begin
-    if assigned(fState) then
-      fState.Deactivate;
-    fTopic.RemoveByToken(fToken);
-    fState := nil;
-    fActive := False;
-  end;
+  fTopic.RemoveByToken(fToken);
 end;
 
 { TmaxNamedSubscription }
@@ -3163,16 +3226,9 @@ begin
   fToken := aToken;
 end;
 
-procedure TmaxNamedSubscription.Unsubscribe;
+procedure TmaxNamedSubscription.Detach;
 begin
-  if fActive then
-  begin
-    if assigned(fState) then
-      fState.Deactivate;
-    fTopic.RemoveByToken(fToken);
-    fState := nil;
-    fActive := False;
-  end;
+  fTopic.RemoveByToken(fToken);
 end;
 
 { TmaxNamedWildcardSubscription }
@@ -3185,17 +3241,9 @@ begin
   fToken := aToken;
 end;
 
-procedure TmaxNamedWildcardSubscription.Unsubscribe;
+procedure TmaxNamedWildcardSubscription.Detach;
 begin
-  if fActive then
-  begin
-    if Assigned(fState) then
-      fState.Deactivate;
-    if fBus <> nil then
-      fBus.RemoveNamedWildcardByToken(fToken);
-    fState := nil;
-    fActive := False;
-  end;
+  fBus.RemoveNamedWildcardByToken(fToken);
 end;
 
 { TmaxAutoBridgeSubscription }
@@ -3208,17 +3256,9 @@ begin
   fToken := aToken;
 end;
 
-procedure TmaxAutoBridgeSubscription.Unsubscribe;
+procedure TmaxAutoBridgeSubscription.Detach;
 begin
-  if fActive then
-  begin
-    if Assigned(fState) then
-      fState.Deactivate;
-    if fBus <> nil then
-      fBus.RemoveAutoBridgeByToken(fToken);
-    fState := nil;
-    fActive := False;
-  end;
+  fBus.RemoveAutoBridgeByToken(fToken);
 end;
 
 { TmaxDelayedPostHandle }
@@ -3405,9 +3445,11 @@ begin
 end;
 
 function TMailboxTypedDispatchItem<T>.Invoke: Boolean;
+var
+  lFrame: TmaxInvocation;
 begin
   Result := False;
-  if (fState <> nil) and (not fState.TryEnter) then
+  if not fState.TryEnter(lFrame) then
     Exit;
 
   try
@@ -3453,9 +3495,11 @@ begin
 end;
 
 function TMailboxNamedDispatchItem.Invoke: Boolean;
+var
+  lFrame: TmaxInvocation;
 begin
   Result := False;
-  if (fState <> nil) and (not fState.TryEnter) then
+  if not fState.TryEnter(lFrame) then
     Exit;
 
   try
@@ -3553,9 +3597,10 @@ end;
 procedure TDeferredBatchRunner<T>.Invoke(aIndex: Integer);
 var
   lSub: TTypedSubscriber<T>;
+  lFrame: TmaxInvocation;
 begin
   lSub := fItems[aIndex].Subscriber;
-  if not fBus.EnterTypedSubscriber<T>(fTopic, lSub) then
+  if not fBus.EnterTypedSubscriber<T>(fTopic, lSub, lFrame) then
     Exit;
   try
     try
@@ -3634,49 +3679,30 @@ begin
   RunNext(0);
 end;
 
-type
-  TInvokeBoxNamed = class
-  public
-    Topic: TNamedTopic;
-    Handler: TmaxProc;
-    Token: TmaxSubscriptionToken;
-    State: ImaxSubscriptionState;
-  end;
-
-function MakeNamedHandlerProc(const aBox: TInvokeBoxNamed): TmaxProc;
+function MakeNamedHandlerProc(aTopic: TNamedTopic; aSub: TNamedSubscriber): TmaxProc;
 begin
   Result :=
     procedure
     var
-      h: TmaxProc;
-      t: TNamedTopic;
-      st: ImaxSubscriptionState;
-      tok: TmaxSubscriptionToken;
+      lFrame: TmaxInvocation;
     begin
-      h := aBox.Handler;
-      t := aBox.Topic;
-      st := aBox.State;
-      tok := aBox.Token;
+      if not aSub.State.TryEnter(lFrame) then
+        Exit;
       try
         try
-          h();
-          t.AddDelivered(1);
+          aSub.Handler();
+          aTopic.AddDelivered(1);
         except
           on e: Exception do
           begin
-            t.AddException;
-            if (e is EAccessViolation) or (e is EInvalidPointer) then
-            begin
-              t.RemoveByToken(tok);
-              Exit;
-            end;
-            raise;
+            aTopic.AddException;
+            if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
+              raise;
+            aTopic.RemoveByToken(aSub.Token);
           end;
         end;
       finally
-        if st <> nil then
-          st.Leave;
-        aBox.Free;
+        aSub.State.Leave;
       end;
     end;
 end;
@@ -3921,9 +3947,9 @@ begin
   end;
 end;
 
-function TmaxBus.EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>): Boolean;
+function TmaxBus.EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>; out aFrame: TmaxInvocation): Boolean;
 begin
-  if (aSub.StateObj <> nil) and not aSub.StateObj.TryEnter then
+  if (aSub.StateObj <> nil) and not aSub.StateObj.TryEnter(aFrame) then
     Exit(False);
   Result := aSub.Target.IsAlive;
   if not Result then
@@ -3936,8 +3962,10 @@ end;
 
 procedure TmaxBus.InvokeTypedPosting<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
       const aSub: TTypedSubscriber<t>; const aValue: t; aIndex: Integer; var aDispatch: TTypedDispatch);
+var
+  lFrame: TmaxInvocation;
 begin
-  if not EnterTypedSubscriber<t>(aTopic, aSub) then
+  if not EnterTypedSubscriber<t>(aTopic, aSub, lFrame) then
     Exit;
   try
     try
@@ -4082,39 +4110,28 @@ type
 var
   lHandler: TBridgeObjProc;
   lScheduled: TmaxProc;
-  lStarted: Boolean;
 begin
   TMethod(lHandler) := aSnapshot.MethodPtr;
-  if aSnapshot.Mode = Posting then
-  begin
-    try
-      lHandler(aEvent);
-    finally
-      if aSnapshot.StateObj <> nil then
-        aSnapshot.StateObj.Leave;
-    end;
-    Exit;
-  end;
-  // Each scheduled call retains its own handler, event and subscription state.
-  lStarted := False;
   lScheduled :=
     procedure
+    var
+      lFrame: TmaxInvocation;
     begin
-      lStarted := True;
+      if not aSnapshot.State.TryEnter(lFrame) then
+        Exit;
       try
-        lHandler(aEvent);
+        if aSnapshot.Target.IsAlive then
+          lHandler(aEvent)
+        else
+          RemoveAutoBridgeByToken(aSnapshot.Token);
       finally
-        if aSnapshot.StateObj <> nil then
-          aSnapshot.StateObj.Leave;
+        aSnapshot.State.Leave;
       end;
     end;
-  try
+  if aSnapshot.Mode = Posting then
+    lScheduled()
+  else
     Dispatch(aTopic, aSnapshot.Mode, lScheduled, nil);
-  except
-    if not lStarted and (aSnapshot.StateObj <> nil) then
-      aSnapshot.StateObj.Leave;
-    raise;
-  end;
 end;
 
 procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
@@ -4132,13 +4149,11 @@ begin
   for lIdx := 0 to High(aSnapshots) do
   begin
     lStateObj := aSnapshots[lIdx].StateObj;
-    if (lStateObj <> nil) and (not lStateObj.TryEnter) then
+    if (lStateObj <> nil) and not lStateObj.IsActive then
       Continue;
     if not aSnapshots[lIdx].Target.IsAlive then
     begin
       RemoveAutoBridgeByToken(aSnapshots[lIdx].Token);
-      if lStateObj <> nil then
-        lStateObj.Leave;
       Continue;
     end;
 
@@ -5042,12 +5057,16 @@ begin
     aTopic.Enqueue(
       procedure
       begin
-        if (lState = nil) or not lState.TryEnter then
+        if not lState.IsActive then
           Exit;
         try
           Dispatch(aMetric, aMode,
             procedure
+            var
+              lFrame: TmaxInvocation;
             begin
+              if not lState.TryEnter(lFrame) then
+                Exit;
               try
                 try
                   aHandler(lLast);
@@ -5632,12 +5651,16 @@ begin
     aTopic.Enqueue(
       procedure
       begin
-        if (lState = nil) or not lState.TryEnter then
+        if not lState.IsActive then
           exit;
         try
           Dispatch(aMetric, aMode,
             procedure
+            var
+              lFrame: TmaxInvocation;
             begin
+              if not lState.TryEnter(lFrame) then
+                Exit;
               try
                 try
                   aHandler();
@@ -5818,34 +5841,28 @@ end;
 procedure TmaxBus.DispatchNamedSubscriber(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
 var
-  lBox: TInvokeBoxNamed;
+  lFrame: TmaxInvocation;
 begin
   if aSub.MailboxInternal <> nil then
   begin
     PostNamedMailbox(aDispatch, aSub);
     Exit;
   end;
-  if (aSub.State <> nil) and not aSub.State.TryEnter then
+  if not aSub.State.IsActive then
     Exit;
   if (aKind = TmaxDispatchSubscriberKind.Exact) and not aSub.Target.IsAlive then
   begin
     aDispatch.Topic.RemoveByToken(aSub.Token);
-    if aSub.State <> nil then
-      aSub.State.Leave;
     Exit;
   end;
   try
     if aSub.Mode = Posting then
-      InvokeNamedPosting(aDispatch, aSub, aKind)
-    else
     begin
-      lBox := TInvokeBoxNamed.Create;
-      lBox.Topic := aDispatch.Topic;
-      lBox.Handler := aSub.Handler;
-      lBox.Token := aSub.Token;
-      lBox.State := aSub.State;
+      if aSub.State.TryEnter(lFrame) then
+        InvokeNamedPosting(aDispatch, aSub, aKind);
+    end else begin
       aDispatch.Accepted := True;
-      Dispatch(aDispatch.Metric, aSub.Mode, MakeNamedHandlerProc(lBox), nil);
+      Dispatch(aDispatch.Metric, aSub.Mode, MakeNamedHandlerProc(aDispatch.Topic, aSub), nil);
     end;
   except
     on e: EmaxMainThreadRequired do

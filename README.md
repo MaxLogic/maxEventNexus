@@ -1,6 +1,26 @@
 # EventNexus
 
-## What's New (2026-04-17)
+## What's new
+
+- A subscription can now wait for running handlers during [receiver shutdown](#receiver-shutdown).
+- Independent buses can share a coalescing mailbox without replacing one another's events.
+- Concurrent GUID posts keep the correct topic. Clearing a bus cancels deferred work that has yet to start.
+
+## Receiver shutdown
+
+Keep the bus and receiver alive while stopping a subscription. Call
+`if Sub.WaitAndUnsubscribe(5000) then Receiver.Free` when this is the receiver's
+only subscription. For multiple subscriptions, unsubscribe all first and wait
+for each one before freeing the receiver. A timeout leaves the subscription
+inactive. Keep the receiver alive and retry. A zero timeout only checks progress.
+
+`Unsubscribe` and releasing the handle still return without waiting for handlers.
+Queued callbacks, sticky replays and mailbox items skip inactive subscriptions.
+Waiting never pumps main-thread or mailbox work. A handler waiting for itself,
+even through a nested post, gets `False` immediately. Avoid blocking a thread
+that an active callback needs. Rebuild consumers for the new `ImaxSubscription` IID.
+
+## Earlier changes (2026-04-17)
 
 - Added and documented the full mailbox delivery family: typed `SubscribeIn<T>`, exact named `SubscribeNamedIn`, named typed `SubscribeNamedOfIn<T>`, and GUID typed `SubscribeGuidOfIn<T>`.
 - Added maintained mailbox samples for mixed topic families, mailbox coalescing, mailbox overflow, and `Clear` / `Close(True)` / `Close(False)` lifecycle boundaries.

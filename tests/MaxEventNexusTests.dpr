@@ -25,6 +25,7 @@ uses
   MaxEventNexus.TopicLookup.Tests in 'src\MaxEventNexus.TopicLookup.Tests.pas',
   MaxEventNexus.MailboxIdentity.Tests in 'src\MaxEventNexus.MailboxIdentity.Tests.pas',
   MaxEventNexus.DeferredReset.Tests in 'src\MaxEventNexus.DeferredReset.Tests.pas',
+  MaxEventNexus.Shutdown.Tests in 'src\MaxEventNexus.Shutdown.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

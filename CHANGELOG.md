@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Add ImaxSubscription.WaitAndUnsubscribe(timeoutMs) and suppress queued callbacks after unsubscribe. Rebuild consumers for the new interface ID. (NEXUS-1192)
 - Cancel unstarted deferred deliveries on Clear and isolate the next batch from old completions. (NEXUS-1179)
 - Isolate mailbox coalescing by subscription even when independent buses share a receiver. (NEXUS-1174)
 - Keep GUID routing and statistics coherent during concurrent posts. (NEXUS-1173)
