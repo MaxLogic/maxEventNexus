@@ -18,11 +18,22 @@ type
     procedure CrossThreadFinalizer;
     procedure CanDisableOneStickySource;
     procedure PolicyCreationPreservesSticky;
+    procedure ReentrantEnableWinsAfterClear;
+    procedure ConcurrentFirstCreation;
+    procedure GuidlessInterfaceDoesNotCastAnotherTopic;
   end;
 
 implementation
 
 type
+  INoGuid = interface
+    procedure Signal;
+  end;
+
+  IAnotherEvent = interface
+    function Value: Integer;
+  end;
+
   TTracked = class(TIntEvent)
   public
     Released: PInteger;
@@ -254,6 +265,96 @@ begin
   s3.Unsubscribe;
   lBus.Clear;
   CheckEquals(1, lCount);
+end;
+
+procedure PostReentrant(const aBus: ImaxBus);
+var
+  lItem: TTracked;
+  lValue: IIntEvent;
+begin
+  lItem := TTracked.Create(1);
+  lItem.OnRelease :=
+    procedure
+    begin
+      maxBusObj(aBus).EnableSticky<IIntEvent>(True);
+    end;
+  lValue := lItem;
+  maxBusObj(aBus).Post<IIntEvent>(lValue);
+end;
+
+procedure TTestStickyLifetime.ReentrantEnableWinsAfterClear;
+var
+  lBus: ImaxBus;
+  lHits: Integer;
+  lSub: ImaxSubscription;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lHits := 0;
+  maxBusObj(lBus).EnableSticky<IIntEvent>(True);
+  maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(1));
+  PostReentrant(lBus);
+  maxBusObj(lBus).EnableSticky<IIntEvent>(False);
+  lBus.Clear;
+  maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(9));
+  lSub := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+    procedure(const aValue: IIntEvent)
+    begin
+      Inc(lHits, aValue.GetValue);
+    end);
+  CheckEquals(9, lHits);
+  lSub.Unsubscribe;
+end;
+
+procedure TTestStickyLifetime.GuidlessInterfaceDoesNotCastAnotherTopic;
+var
+  lBus: ImaxBus;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  maxBusObj(lBus).SetPolicyGuidOf<IAnotherEvent>(Default(TmaxQueuePolicy));
+  maxBusObj(lBus).EnableSticky<INoGuid>(True);
+  maxBusObj(lBus).EnableSticky<INoGuid>(False);
+end;
+
+procedure TTestStickyLifetime.ConcurrentFirstCreation;
+var
+  lBus: ImaxBus;
+  lThread: TThread;
+  lReady: TEvent;
+  lSub: ImaxSubscription;
+  lHits, i: Integer;
+begin
+  lHits := 0;
+  for i := 1 to 12 do
+  begin
+    lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+    lReady := TEvent.Create(nil, True, False, '');
+    lThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        lReady.WaitFor(5000);
+        maxBusObj(lBus).EnableSticky<Integer>(True);
+      end);
+    lThread.FreeOnTerminate := False;
+    try
+      lThread.Start;
+      lReady.SetEvent;
+      maxBusObj(lBus).SetPolicyFor<Integer>(Default(TmaxQueuePolicy));
+      lThread.WaitFor;
+      Check(lThread.FatalException = nil);
+    finally
+      lThread.Free;
+      lReady.Free;
+    end;
+    lBus.Clear;
+    maxBusObj(lBus).Post<Integer>(1);
+    lSub := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits, aValue);
+      end);
+    CheckEquals(i, lHits);
+    lSub.Unsubscribe;
+  end;
 end;
 
 initialization

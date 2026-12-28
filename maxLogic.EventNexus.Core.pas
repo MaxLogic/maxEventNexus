@@ -216,8 +216,13 @@ type
     procedure Close;
   end;
 
+  TmaxTopicFamily = (tfTyped, tfNamed, tfGuid);
+
   TmaxTopicBase = class(TmaxMonitorObject)
   private
+    fFamily: TmaxTopicFamily;
+    fTypeKey: PTypeInfo;
+    fNameKey: string;
     fLifetime: ImaxBusLifetime;
     function WaitUntilDeadlineLocked: Boolean;
     function AdmitQueuedItemLocked: Boolean;
@@ -542,11 +547,12 @@ type
         Guid: TGuid;
         Name, Metric: TmaxString;
         Sticky, HasPolicy: Boolean;
-        Preset: TmaxQueuePreset;
+        Family: TmaxTopicFamily;
         Policy: TmaxQueuePolicy;
       end;
   private
     fAsync: IEventNexusScheduler;
+    fSettingsVersion: Integer;
     fLifetime: ImaxBusLifetime;
 	    fTypedLock: TmaxMonitorObject;
 	    fNamedLock: TmaxMonitorObject;
@@ -690,7 +696,7 @@ type
       aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t; aIndex: Integer);
     function SnapshotNamedTypedTopics: TArray<TmaxTopicBase>;
     procedure ResetTopics;
-    procedure RefreshNamedSticky(const aName: string; aKey: PTypeInfo; aTopic: TmaxTopicBase);
+    procedure RefreshSettings(aTopic: TmaxTopicBase; aIncludePolicy: Boolean);
     procedure ResetNamedWildcardTopics;
     function TopicSettings(aKey: PTypeInfo): TTopicSettings;
     function GuidSettings(aKey: PTypeInfo): TTopicSettings;
@@ -1875,6 +1881,8 @@ procedure TmaxTopicBase.SetPolicyImplicit(const aPolicy: TmaxQueuePolicy);
 begin
   TMonitor.Enter(Self);
   try
+    if fPolicyExplicit then
+      Exit;
     fPolicy := aPolicy;
     fPolicyExplicit := False;
     fWarnedHighWater := False;
@@ -4984,6 +4992,7 @@ begin
       fPresetTypes.Remove(aKey)
     else
       fPresetTypes.AddOrSetValue(aKey, aPreset);
+    TInterlocked.Increment(fSettingsVersion);
     for lKvPresetName in fPresetNames do
       lNamePresets.AddOrSetValue(lKvPresetName.Key, lKvPresetName.Value);
   finally
@@ -5046,6 +5055,7 @@ begin
       fPresetNames.Remove(aNameKey)
     else
       fPresetNames.AddOrSetValue(aNameKey, aPreset);
+    TInterlocked.Increment(fSettingsVersion);
     for lKvPresetType in fPresetTypes do
       lTypePresets.AddOrSetValue(lKvPresetType.Key, lKvPresetType.Value);
   finally
@@ -5091,6 +5101,7 @@ begin
       fPresetGuids.Remove(aGuid)
     else
       fPresetGuids.AddOrSetValue(aGuid, aPreset);
+    TInterlocked.Increment(fSettingsVersion);
   finally
     fConfigLock.EndWrite;
   end;
@@ -5206,7 +5217,6 @@ begin
   fConfigLock.BeginRead;
   try
     Result.Sticky := fStickyTypes.ContainsKey(aKey);
-    fPresetTypes.TryGetValue(aKey, Result.Preset);
   finally
     fConfigLock.EndRead;
   end;
@@ -5216,12 +5226,12 @@ function TmaxBus.GuidSettings(aKey: PTypeInfo): TTopicSettings;
 begin
   Result := Default(TTopicSettings);
   Result.Key := aKey;
+  Result.Family := tfGuid;
   Result.Guid := GuidForType(aKey);
   Result.Metric := GuidMetricName(Result.Guid);
   fConfigLock.BeginRead;
   try
     Result.Sticky := fStickyTypes.ContainsKey(aKey);
-    fPresetGuids.TryGetValue(Result.Guid, Result.Preset);
   finally
     fConfigLock.EndRead;
   end;
@@ -5232,6 +5242,7 @@ var
   lBase: TmaxTopicBase;
 begin
   Result := Default(TTopicSettings);
+  Result.Family := tfNamed;
   Result.Name := aName;
   Result.Key := aKey;
   if aKey = nil then
@@ -5240,14 +5251,7 @@ begin
     Result.Metric := NamedTypeMetricName(aName, aKey);
   fConfigLock.BeginRead;
   try
-    Result.Sticky := fStickyNames.ContainsKey(aName);
-    if aKey = nil then
-      fPresetNames.TryGetValue(aName, Result.Preset)
-    else
-    begin
-      Result.Sticky := Result.Sticky or fStickyTypes.ContainsKey(aKey);
-      Result.Preset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, aName, aKey);
-    end;
+    Result.Sticky := fStickyNames.ContainsKey(aName) or ((aKey <> nil) and fStickyTypes.ContainsKey(aKey));
   finally
     fConfigLock.EndRead;
   end;
@@ -5268,13 +5272,14 @@ end;
 procedure TmaxBus.ConfigureTopic(aTopic: TmaxTopicBase; const aSettings: TTopicSettings);
 begin
   aTopic.fLifetime := fLifetime;
+  aTopic.fFamily := aSettings.Family;
+  aTopic.fTypeKey := aSettings.Key;
+  aTopic.fNameKey := aSettings.Name;
   aTopic.SetMetricName(aSettings.Metric);
   if aSettings.HasPolicy then
-    aTopic.SetPolicy(aSettings.Policy)
-  else if aSettings.Preset <> TmaxQueuePreset.Unspecified then
-    aTopic.SetPolicyImplicit(PolicyForPreset(aSettings.Preset));
-  if aSettings.Sticky then
-    aTopic.SetSticky(True);
+    aTopic.SetPolicy(aSettings.Policy);
+  // A concurrent setter may have completed before the family lock was taken.
+  RefreshSettings(aTopic, True);
 end;
 
 function TmaxBus.RequireMailbox(const aMailbox: ImaxMailbox): ImaxBusMailbox;
@@ -6569,17 +6574,34 @@ begin
     raise EmaxDispatchError.Create(lErrors, lDetails);
 end;
 
-procedure TmaxBus.RefreshNamedSticky(const aName: string; aKey: PTypeInfo; aTopic: TmaxTopicBase);
+procedure TmaxBus.RefreshSettings(aTopic: TmaxTopicBase; aIncludePolicy: Boolean);
 var
-  lEnabled: Boolean;
+  lSticky: Boolean;
+  lPreset: TmaxQueuePreset;
+  lVersion: Integer;
 begin
-  fConfigLock.BeginRead;
-  try
-    lEnabled := fStickyNames.ContainsKey(aName) or fStickyTypes.ContainsKey(aKey);
-  finally
-    fConfigLock.EndRead;
-  end;
-  aTopic.SetSticky(lEnabled);
+  repeat
+    fConfigLock.BeginRead;
+    try
+      lVersion := fSettingsVersion;
+      lSticky := (aTopic.fTypeKey <> nil) and fStickyTypes.ContainsKey(aTopic.fTypeKey);
+      if aTopic.fFamily = tfNamed then
+        lSticky := lSticky or fStickyNames.ContainsKey(aTopic.fNameKey);
+      lPreset := TmaxQueuePreset.Unspecified;
+      if aIncludePolicy then
+        case aTopic.fFamily of
+          tfTyped: fPresetTypes.TryGetValue(aTopic.fTypeKey, lPreset);
+          tfGuid: fPresetGuids.TryGetValue(GuidForType(aTopic.fTypeKey), lPreset);
+          tfNamed: lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, aTopic.fNameKey, aTopic.fTypeKey);
+        end;
+    finally
+      fConfigLock.EndRead;
+    end;
+    // Releasing the old payload may itself change configuration.
+    aTopic.SetSticky(lSticky);
+    if aIncludePolicy then
+      aTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
+  until TInterlocked.CompareExchange(fSettingsVersion, 0, 0) = lVersion;
 end;
 
 procedure TmaxBus.EnableSticky<t>(aEnable: Boolean);
@@ -6587,7 +6609,7 @@ var
   lKey: PTypeInfo;
   lTopic: TmaxTopicBase;
   lPair: TPair<string, TmaxTypeTopicDict>;
-  lMatches: TArray<TPair<string, TmaxTopicBase>>;
+  lMatches: TArray<TmaxTopicBase>;
   lCount, i: Integer;
 begin
   lKey := TypeInfo(t);
@@ -6597,13 +6619,14 @@ begin
       fStickyTypes.AddOrSetValue(lKey, True)
     else
       fStickyTypes.Remove(lKey);
+    TInterlocked.Increment(fSettingsVersion);
   finally
     fConfigLock.EndWrite;
   end;
 
   lTopic := FindTypedTopic<t>(lKey, False);
   if lTopic <> nil then
-    lTopic.SetSticky(aEnable);
+    RefreshSettings(lTopic, False);
 
   TMonitor.Enter(fNamedTypedLock);
   try
@@ -6612,20 +6635,25 @@ begin
     for lPair in fNamedTyped do
       if lPair.Value.TryGetValue(lKey, lTopic) then
       begin
-        lMatches[lCount] := TPair<string, TmaxTopicBase>.Create(lPair.Key, lTopic);
+        lMatches[lCount] := lTopic;
         Inc(lCount);
       end;
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
   for i := 0 to lCount - 1 do
-    RefreshNamedSticky(lMatches[i].Key, lKey, lMatches[i].Value);
+    RefreshSettings(lMatches[i], False);
 
   if lKey.Kind = tkInterface then
   begin
-    lTopic := FindGuidTopic<t>(GuidForType(lKey), False);
-    if lTopic <> nil then
-      lTopic.SetSticky(aEnable);
+    TMonitor.Enter(fGuidLock);
+    try
+      fGuid.TryGetValue(GuidForType(lKey), lTopic);
+    finally
+      TMonitor.Exit(fGuidLock);
+    end;
+    if (lTopic <> nil) and (lTopic.fTypeKey = lKey) then
+      RefreshSettings(lTopic, False);
   end;
 end;
 
@@ -6633,8 +6661,7 @@ procedure TmaxBus.EnableStickyNamed(const aName: string; aEnable: Boolean);
 var
   lTopic: TmaxTopicBase;
   lTypeDict: TmaxTypeTopicDict;
-  lPair: TPair<PTypeInfo, TmaxTopicBase>;
-  lMatches: TArray<TPair<PTypeInfo, TmaxTopicBase>>;
+  lMatches: TArray<TmaxTopicBase>;
 begin
   fConfigLock.BeginWrite;
   try
@@ -6642,23 +6669,24 @@ begin
       fStickyNames.AddOrSetValue(aName, True)
     else
       fStickyNames.Remove(aName);
+    TInterlocked.Increment(fSettingsVersion);
   finally
     fConfigLock.EndWrite;
   end;
 
   lTopic := FindNamedTopic(aName);
   if lTopic <> nil then
-    lTopic.SetSticky(aEnable);
+    RefreshSettings(lTopic, False);
 
   TMonitor.Enter(fNamedTypedLock);
   try
     if fNamedTyped.TryGetValue(aName, lTypeDict) then
-      lMatches := lTypeDict.ToArray;
+      lMatches := lTypeDict.Values.ToArray;
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
-  for lPair in lMatches do
-    RefreshNamedSticky(aName, lPair.Key, lPair.Value);
+  for lTopic in lMatches do
+    RefreshSettings(lTopic, False);
 end;
 
 procedure TmaxBus.EnableCoalesceOf<t>(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
@@ -6740,9 +6768,20 @@ end;
 procedure TmaxBus.ResetTopics;
 var
   lTopics: TArray<TmaxTopicBase>;
-  lTopic: TmaxTopicBase;
+
+  procedure ResetSnapshot;
+  var
+    lTopic: TmaxTopicBase;
+  begin
+    for lTopic in lTopics do
+    begin
+      lTopic.ResetTopic;
+      RefreshSettings(lTopic, True);
+    end;
+  end;
+
 begin
-  // Topics remain owned by the bus. Reset preserves configuration in place.
+  // Topics remain owned by the bus.
   // Payload finalizers may reenter any family, even from a second thread.
   TMonitor.Enter(fTypedLock);
   try
@@ -6750,27 +6789,23 @@ begin
   finally
     TMonitor.Exit(fTypedLock);
   end;
-  for lTopic in lTopics do
-    lTopic.ResetTopic;
+  ResetSnapshot;
   TMonitor.Enter(fNamedLock);
   try
     lTopics := fNamed.Values.ToArray;
   finally
     TMonitor.Exit(fNamedLock);
   end;
-  for lTopic in lTopics do
-    lTopic.ResetTopic;
+  ResetSnapshot;
   lTopics := SnapshotNamedTypedTopics;
-  for lTopic in lTopics do
-    lTopic.ResetTopic;
+  ResetSnapshot;
   TMonitor.Enter(fGuidLock);
   try
     lTopics := fGuid.Values.ToArray;
   finally
     TMonitor.Exit(fGuidLock);
   end;
-  for lTopic in lTopics do
-    lTopic.ResetTopic;
+  ResetSnapshot;
 end;
 
 procedure TmaxBus.ResetNamedWildcardTopics;
