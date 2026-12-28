@@ -495,8 +495,20 @@ type
       procedure Start;
     end;
 
+  TNamedTopic = class;
+
   TmaxBus = class(TInterfacedObject, ImaxBus, ImaxBusAdvanced, ImaxBusQueues, ImaxBusMetrics, ImaxBusImpl)
 	  private
+    type
+      TTopicSettings = record
+        Key: PTypeInfo;
+        Guid: TGuid;
+        Name, Metric: TmaxString;
+        Sticky, HasPolicy: Boolean;
+        Preset: TmaxQueuePreset;
+        Policy: TmaxQueuePolicy;
+      end;
+    var
 	    fAsync: IEventNexusScheduler;
 	    fTypedLock: TmaxMonitorObject;
 	    fNamedLock: TmaxMonitorObject;
@@ -599,6 +611,20 @@ type
           function TryPostNamedOfWithMailboxOutcome<t>(const aName: TmaxString; const aEvent: t;
             out aMailboxAccepted: Boolean): Boolean;
           function TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
+    function TopicSettings(aKey: PTypeInfo): TTopicSettings;
+    function GuidSettings(aKey: PTypeInfo): TTopicSettings;
+    function NamedSettings(const aName: TmaxString; aKey: PTypeInfo): TTopicSettings;
+    procedure ConfigureTopic(aTopic: TmaxTopicBase; const aSettings: TTopicSettings);
+    function RequireMailbox(const aMailbox: ImaxMailbox): ImaxBusMailbox;
+    function SubscribeHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxProcOf<t>;
+      aMode: TmaxDelivery; aTarget: TObject; aTrackWeakTarget, aRemoveOnFault: Boolean): ImaxSubscription;
+    function SubscribeObjectHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxObjProcOf<t>;
+      aMode: TmaxDelivery; aTrackWeakTarget: Boolean): ImaxSubscription;
+    function EnsureTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
+    function EnsureGuidLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
+    function EnsureNamedTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
+    function AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery): ImaxSubscription;
+    function EnsureNamedLocked(const aSettings: TTopicSettings; out aCreated: Boolean): TNamedTopic;
           function SubscribeTypedObjInternal<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery;
             aTrackWeakTarget: boolean): ImaxSubscription;
           function SubscribeNamedOfObjInternal<t>(const aName: TmaxString; const aHandler: TmaxObjProcOf<t>;
@@ -693,8 +719,6 @@ type
     procedure Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc = nil); reintroduce;
   end;
 
-
-type
   TNamedSubscriber = record
     Handler: TmaxProc;
     Mailbox: ImaxMailbox;
@@ -4073,10 +4097,9 @@ var
 begin
   if aInstance = nil then
     Exit;
-  lList := nil;
   TMonitor.Enter(fAutoSubsLock);
   try
-    if not fAutoSubs.TryGetValue(aInstance, lList) then
+    if not fAutoSubs.TryGetValue(aInstance, lList) or (lList = nil) then
       Exit;
     lSubs := lList.ToArray;
     fAutoSubs.Remove(aInstance);
@@ -5088,100 +5111,263 @@ begin
   InvokeDelivery(aTopic, aDelivery, aHandler, aOnException, False);
 end;
 
-function TmaxBus.Subscribe<t>(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
-var
-  lKey: PTypeInfo;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lSend: boolean;
-  lLast: t;
-  lMetricName: TmaxString;
-  lState: ImaxSubscriptionState;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
+function TmaxBus.TopicSettings(aKey: PTypeInfo): TTopicSettings;
 begin
-  lKey := TypeInfo(t);
-  lMetricName := TypeMetricName(lKey);
-  fConfigLock.BeginWrite;
+  Result := Default(TTopicSettings);
+  Result.Key := aKey;
+  Result.Metric := TypeMetricName(aKey);
+  fConfigLock.BeginRead;
   try
-    lSticky := fStickyTypes.ContainsKey(lKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetTypes.TryGetValue(lKey, lPreset);
+    Result.Sticky := fStickyTypes.ContainsKey(aKey);
+    fPresetTypes.TryGetValue(aKey, Result.Preset);
   finally
-    fConfigLock.EndWrite;
+    fConfigLock.EndRead;
   end;
+end;
 
-  lCreated := False;
-  TMonitor.Enter(fTypedLock);
+function TmaxBus.GuidSettings(aKey: PTypeInfo): TTopicSettings;
+begin
+  Result := Default(TTopicSettings);
+  Result.Key := aKey;
+  Result.Guid := GuidForType(aKey);
+  Result.Metric := GuidMetricName(Result.Guid);
+  fConfigLock.BeginRead;
   try
-    if not fTyped.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetricName);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fTyped.Add(lKey, lTopic);
-      lCreated := True;
-    end
+    Result.Sticky := fStickyTypes.ContainsKey(aKey);
+    fPresetGuids.TryGetValue(Result.Guid, Result.Preset);
+  finally
+    fConfigLock.EndRead;
+  end;
+end;
+
+function TmaxBus.NamedSettings(const aName: TmaxString; aKey: PTypeInfo): TTopicSettings;
+var
+  lBase: TmaxTopicBase;
+begin
+  Result := Default(TTopicSettings);
+  Result.Name := aName;
+  Result.Key := aKey;
+  if aKey = nil then
+    Result.Metric := NamedMetricName(aName)
+  else
+    Result.Metric := NamedTypeMetricName(aName, aKey);
+  fConfigLock.BeginRead;
+  try
+    Result.Sticky := fStickyNames.ContainsKey(aName);
+    if aKey = nil then
+      fPresetNames.TryGetValue(aName, Result.Preset)
     else
-      lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetricName);
+    begin
+      Result.Sticky := Result.Sticky or fStickyTypes.ContainsKey(aKey);
+      Result.Preset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, aName, aKey);
+    end;
   finally
-    TMonitor.Exit(fTypedLock);
+    fConfigLock.EndRead;
   end;
+  if aKey = nil then
+    Exit;
+  TMonitor.Enter(fNamedLock);
+  try
+    if fNamed.TryGetValue(aName, lBase) and lBase.HasExplicitPolicy then
+    begin
+      Result.Policy := lBase.GetPolicy;
+      Result.HasPolicy := True;
+    end;
+  finally
+    TMonitor.Exit(fNamedLock);
+  end;
+end;
 
-  if lCreated then
-    PublishMetricTypedTopic(lKey, lTopic);
+procedure TmaxBus.ConfigureTopic(aTopic: TmaxTopicBase; const aSettings: TTopicSettings);
+begin
+  aTopic.SetMetricName(aSettings.Metric);
+  if aSettings.HasPolicy then
+    aTopic.SetPolicy(aSettings.Policy)
+  else if aSettings.Preset <> TmaxQueuePreset.Unspecified then
+    aTopic.SetPolicyImplicit(PolicyForPreset(aSettings.Preset));
+  if aSettings.Sticky then
+    aTopic.SetSticky(True);
+end;
 
-  lToken := lTopic.Add(aHandler, aMode, lState);
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
-    lTopic.Enqueue(
+function TmaxBus.RequireMailbox(const aMailbox: ImaxMailbox): ImaxBusMailbox;
+begin
+  if aMailbox = nil then
+    raise EmaxInvalidSubscription.Create('Mailbox subscription requires a mailbox');
+  if not Supports(aMailbox, ImaxBusMailbox, Result) then
+    raise EmaxInvalidSubscription.Create('Mailbox does not support EventNexus bus delivery');
+  RegisterMailbox(Result);
+end;
+
+function TmaxBus.SubscribeHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxProcOf<t>;
+      aMode: TmaxDelivery; aTarget: TObject; aTrackWeakTarget, aRemoveOnFault: Boolean): ImaxSubscription;
+var
+  lLast: t;
+  lState: ImaxSubscriptionState;
+  lToken: TmaxSubscriptionToken;
+begin
+  lToken := aTopic.Add(aHandler, aMode, lState, aTarget, aTrackWeakTarget);
+  if aTopic.TryGetCached(lLast) then
+  begin
+    aTopic.Enqueue(
       procedure
-      var
-        lVal: t;
       begin
-        lVal := lLast;
         if (lState = nil) or not lState.TryEnter then
-          exit;
+          Exit;
         try
-          Dispatch(lMetricName, aMode,
+          Dispatch(aMetric, aMode,
             procedure
             begin
               try
                 try
-                  aHandler(lVal);
-                  lTopic.AddDelivered(1);
+                  aHandler(lLast);
+                  aTopic.AddDelivered(1);
                 except
                   on e: Exception do
                   begin
-                    if (e is EAccessViolation) or (e is EInvalidPointer) then
-                    begin
-                      lTopic.RemoveByToken(lToken);
-                      lTopic.AddException;
-                      exit;
-                    end;
-                    raise;
+                    if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
+                      raise;
+                    aTopic.RemoveByToken(lToken);
+                    aTopic.AddException;
                   end;
                 end;
               finally
-                if lState <> nil then
-                  lState.Leave;
+                lState.Leave;
               end;
             end,
             procedure
             begin
-              lTopic.AddException;
+              aTopic.AddException;
             end);
         except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
+          on e: Exception do ; // Sticky replay reports faults through the dispatch error callback.
         end;
       end);
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+  end;
+  Result := TmaxTypedSubscription<t>.Create(aTopic, lToken, lState);
+end;
+
+function TmaxBus.SubscribeObjectHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxObjProcOf<t>;
+      aMode: TmaxDelivery; aTrackWeakTarget: Boolean): ImaxSubscription;
+var
+  lTarget: TObject;
+  lWrapper: TmaxProcOf<t>;
+begin
+  lTarget := TObject(TMethod(aHandler).Data);
+  lWrapper :=
+    procedure(const v: t)
+    begin
+      aHandler(v);
+    end;
+  Result := SubscribeHandler<t>(aTopic, aMetric, lWrapper, aMode, lTarget, aTrackWeakTarget,
+    aTrackWeakTarget and (lTarget <> nil));
+end;
+
+function TmaxBus.EnsureTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
+var
+  lObj: TmaxTopicBase;
+begin
+  aCreated := not fTyped.TryGetValue(aSettings.Key, lObj);
+  if aCreated then
+  begin
+    Result := TTypedTopic<t>.Create;
+    try
+      ConfigureTopic(Result, aSettings);
+      fTyped.Add(aSettings.Key, Result);
+    except
+      Result.Free;
+      raise;
+    end;
+  end else begin
+    Result := lObj as TTypedTopic<t>;
+    Result.SetMetricName(aSettings.Metric);
+  end;
+end;
+
+function TmaxBus.EnsureGuidLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
+var
+  lObj: TmaxTopicBase;
+begin
+  aCreated := not fGuid.TryGetValue(aSettings.Guid, lObj);
+  if aCreated then
+  begin
+    Result := TTypedTopic<t>.Create;
+    try
+      ConfigureTopic(Result, aSettings);
+      fGuid.Add(aSettings.Guid, Result);
+    except
+      Result.Free;
+      raise;
+    end;
+  end else begin
+    Result := lObj as TTypedTopic<t>;
+    Result.SetMetricName(aSettings.Metric);
+  end;
+end;
+
+function TmaxBus.EnsureNamedTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
+var
+  lObj: TmaxTopicBase;
+  lTypeDict: TmaxTypeTopicDict;
+begin
+  if not fNamedTyped.TryGetValue(aSettings.Name, lTypeDict) then
+  begin
+    lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
+    fNamedTyped.Add(aSettings.Name, lTypeDict);
+  end;
+  aCreated := not lTypeDict.TryGetValue(aSettings.Key, lObj);
+  if aCreated then
+  begin
+    Result := TTypedTopic<t>.Create;
+    try
+      ConfigureTopic(Result, aSettings);
+      lTypeDict.Add(aSettings.Key, Result);
+    except
+      Result.Free;
+      raise;
+    end;
+  end else begin
+    Result := lObj as TTypedTopic<t>;
+    Result.SetMetricName(aSettings.Metric);
+  end;
+end;
+
+function TmaxBus.EnsureNamedLocked(const aSettings: TTopicSettings; out aCreated: Boolean): TNamedTopic;
+var
+  lObj: TmaxTopicBase;
+begin
+  aCreated := not fNamed.TryGetValue(aSettings.Name, lObj);
+  if aCreated then
+  begin
+    Result := TNamedTopic.Create;
+    try
+      ConfigureTopic(Result, aSettings);
+      fNamed.Add(aSettings.Name, Result);
+    except
+      Result.Free;
+      raise;
+    end;
+  end else begin
+    Result := lObj as TNamedTopic;
+    Result.SetMetricName(aSettings.Metric);
+  end;
+end;
+
+function TmaxBus.Subscribe<t>(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
+var
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
+  lTopic: TTypedTopic<t>;
+begin
+  lSettings := TopicSettings(TypeInfo(t));
+  TMonitor.Enter(fTypedLock);
+  try
+    lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
+  finally
+    TMonitor.Exit(fTypedLock);
+  end;
+  if lCreated then
+    PublishMetricTypedTopic(lSettings.Key, lTopic);
+  Result := SubscribeHandler<t>(lTopic, lSettings.Metric, aHandler, aMode, nil, True, True);
 end;
 
 function TmaxBus.SubscribeIn<t>(const aMailbox: ImaxMailbox; const aHandler: TmaxProcOf<t>): ImaxSubscription;
@@ -5192,63 +5378,27 @@ end;
 function TmaxBus.SubscribeIn<t>(const aMailbox: ImaxMailbox; const aHandler: TmaxProcOf<t>;
   const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
 var
-  lCreated: Boolean;
   lInternalMailbox: ImaxBusMailbox;
-  lKey: PTypeInfo;
-  lLast: t;
-  lObj: TmaxTopicBase;
-  lMetricName: TmaxString;
-  lPreset: TmaxQueuePreset;
-  lSend: Boolean;
   lState: ImaxSubscriptionState;
-  lSticky: Boolean;
   lToken: TmaxSubscriptionToken;
+  lLast: t;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
 begin
-  if aMailbox = nil then
-    raise EmaxInvalidSubscription.Create('Mailbox subscription requires a mailbox');
-  if not Supports(aMailbox, ImaxBusMailbox, lInternalMailbox) then
-    raise EmaxInvalidSubscription.Create('Mailbox does not support EventNexus bus delivery');
-
-  RegisterMailbox(lInternalMailbox);
-  lKey := TypeInfo(t);
-  lMetricName := TypeMetricName(lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetTypes.TryGetValue(lKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lInternalMailbox := RequireMailbox(aMailbox);
+  lSettings := TopicSettings(TypeInfo(t));
   TMonitor.Enter(fTypedLock);
   try
-    if not fTyped.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetricName);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fTyped.Add(lKey, lTopic);
-      lCreated := True;
-      lObj := lTopic;
-    end;
-    lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetricName);
+    lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
     lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, lInternalMailbox,
       aMailboxCoalesceKeyOf);
   finally
     TMonitor.Exit(fTypedLock);
   end;
   if lCreated then
-    PublishMetricTypedTopic(lKey, lTopic);
-
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
+    PublishMetricTypedTopic(lSettings.Key, lTopic);
+  if lTopic.TryGetCached(lLast) then
   begin
     if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
       TryPostMailboxTypedDispatchItem<t>(lInternalMailbox, lTopic, aHandler, lLast, lToken, lState,
@@ -5261,109 +5411,20 @@ end;
 function TmaxBus.SubscribeTypedObjInternal<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery;
   aTrackWeakTarget: boolean): ImaxSubscription;
 var
-  lKey: PTypeInfo;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lSend: boolean;
-  lLast: t;
-  lMetricName: TmaxString;
-  lState: ImaxSubscriptionState;
-  lTarget: TObject;
-  lAutoRemoveOnFault: boolean;
-  lWrapper: TmaxProcOf<t>;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
 begin
-  lKey := TypeInfo(t);
-  lMetricName := TypeMetricName(lKey);
-  lTarget := TObject(TMethod(aHandler).Data);
-  lAutoRemoveOnFault := aTrackWeakTarget and (lTarget <> nil);
-  lWrapper :=
-    procedure(const v: t)
-  begin
-    aHandler(v);
-  end;
-
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetTypes.TryGetValue(lKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lSettings := TopicSettings(TypeInfo(t));
   TMonitor.Enter(fTypedLock);
   try
-    if not fTyped.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetricName);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fTyped.Add(lKey, lTopic);
-      lCreated := True;
-    end
-    else
-      lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetricName);
+    lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fTypedLock);
   end;
-
   if lCreated then
-    PublishMetricTypedTopic(lKey, lTopic);
-
-  lToken := lTopic.Add(lWrapper, aMode, lState, lTarget, aTrackWeakTarget);
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
-    lTopic.Enqueue(
-      procedure
-      var
-        lVal: t;
-      begin
-        lVal := lLast;
-        if (lState = nil) or not lState.TryEnter then
-          exit;
-        try
-          Dispatch(lMetricName, aMode,
-            procedure
-            begin
-              try
-                try
-                  aHandler(lVal);
-                  lTopic.AddDelivered(1);
-                except
-                  on e: Exception do
-                  begin
-                    if lAutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
-                    begin
-                      lTopic.RemoveByToken(lToken);
-                      lTopic.AddException;
-                      exit;
-                    end;
-                    raise;
-                  end;
-                end;
-              finally
-                if lState <> nil then
-                  lState.Leave;
-              end;
-            end,
-            procedure
-            begin
-              lTopic.AddException;
-            end);
-        except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
-        end;
-      end);
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+    PublishMetricTypedTopic(lSettings.Key, lTopic);
+  Result := SubscribeObjectHandler<t>(lTopic, lSettings.Metric, aHandler, aMode, aTrackWeakTarget);
 end;
 
 function TmaxBus.Subscribe<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
@@ -5797,75 +5858,49 @@ end;
 
 function TmaxBus.SubscribeNamed(const aName: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery): ImaxSubscription;
 var
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TNamedTopic;
-  lToken: TmaxSubscriptionToken;
-  lSend: boolean;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lState: ImaxSubscriptionState;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
 begin
-  lNameKey := aName;
-  lMetric := NamedMetricName(lNameKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyNames.ContainsKey(lNameKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetNames.TryGetValue(lNameKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lSettings := NamedSettings(aName, nil);
   TMonitor.Enter(fNamedLock);
   try
-    if not fNamed.TryGetValue(lNameKey, lObj) then
-    begin
-      lTopic := TNamedTopic.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fNamed.Add(lNameKey, lTopic);
-      lCreated := True;
-    end
-    else
-      lTopic := lObj as TNamedTopic;
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureNamedLocked(lSettings, lCreated);
   finally
     TMonitor.Exit(fNamedLock);
   end;
-
   if lCreated then
-    PublishMetricNamedTopic(lNameKey, lTopic);
+    PublishMetricNamedTopic(lSettings.Name, lTopic);
+  Result := AttachNamed(lTopic, lSettings.Metric, aHandler, aMode);
+end;
 
-  lToken := lTopic.Add(aHandler, aMode, lState);
-  lSend := lTopic.HasCached;
-  if lSend then
-    lTopic.Enqueue(
+function TmaxBus.AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery): ImaxSubscription;
+var
+  lState: ImaxSubscriptionState;
+  lToken: TmaxSubscriptionToken;
+begin
+  lToken := aTopic.Add(aHandler, aMode, lState);
+  if aTopic.HasCached then
+    aTopic.Enqueue(
       procedure
       begin
         if (lState = nil) or not lState.TryEnter then
           exit;
         try
-          Dispatch(lMetric, aMode,
+          Dispatch(aMetric, aMode,
             procedure
             begin
               try
                 try
                   aHandler();
-                  lTopic.AddDelivered(1);
+                  aTopic.AddDelivered(1);
                 except
                   on e: Exception do
                   begin
                     if (e is EAccessViolation) or (e is EInvalidPointer) then
                     begin
-                      lTopic.RemoveByToken(lToken);
-                      lTopic.AddException;
+                      aTopic.RemoveByToken(lToken);
+                      aTopic.AddException;
                       exit;
                     end;
                     raise;
@@ -5878,74 +5913,37 @@ begin
             end,
             procedure
             begin
-              lTopic.AddException;
+              aTopic.AddException;
             end);
         except
           on e: Exception do ; // swallow; metrics already updated via aOnException
         end;
       end);
-  Result := TmaxNamedSubscription.Create(lTopic, lToken, lState);
+  Result := TmaxNamedSubscription.Create(aTopic, lToken, lState);
 end;
 
 function TmaxBus.SubscribeNamedIn(const aName: TmaxString; const aMailbox: ImaxMailbox; const aHandler: TmaxProc): ImaxSubscription;
 var
   lInternalMailbox: ImaxBusMailbox;
-  lObj: TmaxTopicBase;
-  lTopic: TNamedTopic;
-  lToken: TmaxSubscriptionToken;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
   lState: ImaxSubscriptionState;
-  lSend: Boolean;
+  lToken: TmaxSubscriptionToken;
   lMailboxGeneration: Int64;
-  lSticky: Boolean;
-  lPreset: TmaxQueuePreset;
   lCreated: Boolean;
+  lSettings: TTopicSettings;
+  lTopic: TNamedTopic;
 begin
-  if aMailbox = nil then
-    raise EmaxInvalidSubscription.Create('Mailbox subscription requires a mailbox');
-  if not Supports(aMailbox, ImaxBusMailbox, lInternalMailbox) then
-    raise EmaxInvalidSubscription.Create('Mailbox does not support EventNexus bus delivery');
-
-  RegisterMailbox(lInternalMailbox);
-  lNameKey := aName;
-  lMetric := NamedMetricName(lNameKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyNames.ContainsKey(lNameKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetNames.TryGetValue(lNameKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lInternalMailbox := RequireMailbox(aMailbox);
+  lSettings := NamedSettings(aName, nil);
   TMonitor.Enter(fNamedLock);
   try
-    if not fNamed.TryGetValue(lNameKey, lObj) then
-    begin
-      lTopic := TNamedTopic.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fNamed.Add(lNameKey, lTopic);
-      lCreated := True;
-      lObj := lTopic;
-    end;
-    lTopic := TNamedTopic(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureNamedLocked(lSettings, lCreated);
     lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, aMailbox, lInternalMailbox);
   finally
     TMonitor.Exit(fNamedLock);
   end;
-
   if lCreated then
-    PublishMetricNamedTopic(lNameKey, lTopic);
-
-  lSend := lTopic.HasCached;
-  if lSend then
+    PublishMetricNamedTopic(lSettings.Name, lTopic);
+  if lTopic.HasCached then
   begin
     lMailboxGeneration := CurrentMailboxGeneration;
     if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
@@ -6570,130 +6568,20 @@ end;
 
 function TmaxBus.SubscribeNamedOf<t>(const aName: TmaxString; const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
 var
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lKey: PTypeInfo;
-  lSend: boolean;
-  lLast: t;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lState: ImaxSubscriptionState;
-	  lBase: TmaxTopicBase;
-	  lSticky: boolean;
-		  lPreset: TmaxQueuePreset;
-		  lBasePolicy: TmaxQueuePolicy;
-		  lHasBasePolicy: boolean;
-		  lCreated: boolean;
-		begin
-  lKey := TypeInfo(t);
-  lNameKey := aName;
-  lMetric := NamedTypeMetricName(lNameKey, lKey);
-	  fConfigLock.BeginWrite;
-	  try
-	    lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
-	    lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, lNameKey, lKey);
-	  finally
-	    fConfigLock.EndWrite;
-	  end;
-
-  lHasBasePolicy := False;
-  lBasePolicy := Default(TmaxQueuePolicy);
-	  TMonitor.Enter(fNamedLock);
-	  try
-	    if fNamed.TryGetValue(lNameKey, lBase) then
-	    begin
-	      if lBase.HasExplicitPolicy then
-	      begin
-	        lBasePolicy := lBase.GetPolicy;
-	        lHasBasePolicy := True;
-	      end;
-	    end;
-	  finally
-	    TMonitor.Exit(fNamedLock);
-	  end;
-
-  lCreated := False;
+begin
+  lSettings := NamedSettings(aName, TypeInfo(t));
   TMonitor.Enter(fNamedTypedLock);
   try
-    if not fNamedTyped.TryGetValue(lNameKey, lTypeDict) then
-    begin
-      lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
-      fNamedTyped.Add(lNameKey, lTypeDict);
-    end;
-	    if not lTypeDict.TryGetValue(lKey, lObj) then
-	    begin
-	      lTopic := TTypedTopic<t>.Create;
-	      lTopic.SetMetricName(lMetric);
-	      if lHasBasePolicy then
-	        lTopic.SetPolicy(lBasePolicy)
-	      else if lPreset <> TmaxQueuePreset.Unspecified then
-	        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-	      if lSticky then
-	        lTopic.SetSticky(True);
-	      lTypeDict.Add(lKey, lTopic);
-	      lCreated := True;
-	    end
-    else
-      lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
-
   if lCreated then
-    PublishMetricNamedTypedTopic(lNameKey, lKey, lTopic);
-
-  lToken := lTopic.Add(aHandler, aMode, lState);
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
-    lTopic.Enqueue(
-      procedure
-      var
-        lVal: t;
-      begin
-        lVal := lLast;
-        if (lState = nil) or not lState.TryEnter then
-          exit;
-        try
-          try
-            Dispatch(lMetric, aMode,
-              procedure
-              begin
-                try
-                  try
-                    aHandler(lVal);
-                    lTopic.AddDelivered(1);
-                  except
-                    on e: Exception do
-                    begin
-                      if (e is EAccessViolation) or (e is EInvalidPointer) then
-                      begin
-                        lTopic.RemoveByToken(lToken);
-                        lTopic.AddException;
-                        exit;
-                      end;
-                      raise;
-                    end;
-                  end;
-                finally
-                  if lState <> nil then
-                    lState.Leave;
-                end;
-              end,
-              procedure
-              begin
-                lTopic.AddException;
-              end);
-          except
-            on e: Exception do ; // swallow; metrics already updated via aOnException
-          end;
-        except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
-        end;
-      end);
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+    PublishMetricNamedTypedTopic(lSettings.Name, lSettings.Key, lTopic);
+  Result := SubscribeHandler<t>(lTopic, lSettings.Metric, aHandler, aMode, nil, True, True);
 end;
 
 function TmaxBus.SubscribeNamedOfIn<t>(const aName: TmaxString; const aMailbox: ImaxMailbox;
@@ -6706,91 +6594,26 @@ function TmaxBus.SubscribeNamedOfIn<t>(const aName: TmaxString; const aMailbox: 
   const aHandler: TmaxProcOf<t>; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
 var
   lInternalMailbox: ImaxBusMailbox;
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lKey: PTypeInfo;
-  lSend: Boolean;
-  lLast: t;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
   lState: ImaxSubscriptionState;
-  lBase: TmaxTopicBase;
-  lSticky: Boolean;
-  lPreset: TmaxQueuePreset;
-  lBasePolicy: TmaxQueuePolicy;
-  lHasBasePolicy: Boolean;
+  lToken: TmaxSubscriptionToken;
+  lLast: t;
   lCreated: Boolean;
+  lSettings: TTopicSettings;
+  lTopic: TTypedTopic<t>;
 begin
-  if aMailbox = nil then
-    raise EmaxInvalidSubscription.Create('Mailbox subscription requires a mailbox');
-  if not Supports(aMailbox, ImaxBusMailbox, lInternalMailbox) then
-    raise EmaxInvalidSubscription.Create('Mailbox does not support EventNexus bus delivery');
-
-  RegisterMailbox(lInternalMailbox);
-  lKey := TypeInfo(t);
-  lNameKey := aName;
-  lMetric := NamedTypeMetricName(lNameKey, lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
-    lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, lNameKey, lKey);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lHasBasePolicy := False;
-  lBasePolicy := Default(TmaxQueuePolicy);
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(lNameKey, lBase) then
-    begin
-      if lBase.HasExplicitPolicy then
-      begin
-        lBasePolicy := lBase.GetPolicy;
-        lHasBasePolicy := True;
-      end;
-    end;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-
-  lCreated := False;
+  lInternalMailbox := RequireMailbox(aMailbox);
+  lSettings := NamedSettings(aName, TypeInfo(t));
   TMonitor.Enter(fNamedTypedLock);
   try
-    if not fNamedTyped.TryGetValue(lNameKey, lTypeDict) then
-    begin
-      lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
-      fNamedTyped.Add(lNameKey, lTypeDict);
-    end;
-    if not lTypeDict.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lHasBasePolicy then
-        lTopic.SetPolicy(lBasePolicy)
-      else if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      lTypeDict.Add(lKey, lTopic);
-      lCreated := True;
-      lObj := lTopic;
-    end;
-    lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
     lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, lInternalMailbox,
       aMailboxCoalesceKeyOf);
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
-
   if lCreated then
-    PublishMetricNamedTypedTopic(lNameKey, lKey, lTopic);
-
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
+    PublishMetricNamedTypedTopic(lSettings.Name, lSettings.Key, lTopic);
+  if lTopic.TryGetCached(lLast) then
   begin
     if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
       TryPostMailboxTypedDispatchItem<t>(lInternalMailbox, lTopic, aHandler, lLast, lToken, lState,
@@ -6803,137 +6626,20 @@ end;
 function TmaxBus.SubscribeNamedOfObjInternal<t>(const aName: TmaxString; const aHandler: TmaxObjProcOf<t>;
   aMode: TmaxDelivery; aTrackWeakTarget: boolean): ImaxSubscription;
 var
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lKey: PTypeInfo;
-  lSend: boolean;
-  lLast: t;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lState: ImaxSubscriptionState;
-  lBase: TmaxTopicBase;
-  lTarget: TObject;
-  lAutoRemoveOnFault: boolean;
-	  lWrapper: TmaxProcOf<t>;
-		  lSticky: boolean;
-		  lPreset: TmaxQueuePreset;
-		  lBasePolicy: TmaxQueuePolicy;
-		  lHasBasePolicy: boolean;
-		  lCreated: boolean;
-		begin
-  lKey := TypeInfo(t);
-  lNameKey := aName;
-  lMetric := NamedTypeMetricName(lNameKey, lKey);
-  lTarget := TObject(TMethod(aHandler).Data);
-  lAutoRemoveOnFault := aTrackWeakTarget and (lTarget <> nil);
-  lWrapper :=
-    procedure(const v: t)
-  begin
-    aHandler(v);
-  end;
-
-	  fConfigLock.BeginWrite;
-	  try
-	    lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
-	    lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, lNameKey, lKey);
-	  finally
-	    fConfigLock.EndWrite;
-	  end;
-
-  lHasBasePolicy := False;
-  lBasePolicy := Default(TmaxQueuePolicy);
-	  TMonitor.Enter(fNamedLock);
-	  try
-	    if fNamed.TryGetValue(lNameKey, lBase) then
-	    begin
-	      if lBase.HasExplicitPolicy then
-	      begin
-	        lBasePolicy := lBase.GetPolicy;
-	        lHasBasePolicy := True;
-	      end;
-	    end;
-	  finally
-	    TMonitor.Exit(fNamedLock);
-	  end;
-
-  lCreated := False;
+begin
+  lSettings := NamedSettings(aName, TypeInfo(t));
   TMonitor.Enter(fNamedTypedLock);
   try
-    if not fNamedTyped.TryGetValue(lNameKey, lTypeDict) then
-    begin
-      lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
-      fNamedTyped.Add(lNameKey, lTypeDict);
-    end;
-	    if not lTypeDict.TryGetValue(lKey, lObj) then
-	    begin
-	      lTopic := TTypedTopic<t>.Create;
-	      lTopic.SetMetricName(lMetric);
-	      if lHasBasePolicy then
-	        lTopic.SetPolicy(lBasePolicy)
-	      else if lPreset <> TmaxQueuePreset.Unspecified then
-	        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-	      if lSticky then
-	        lTopic.SetSticky(True);
-	      lTypeDict.Add(lKey, lTopic);
-	      lCreated := True;
-	    end
-    else
-      lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
-
   if lCreated then
-    PublishMetricNamedTypedTopic(lNameKey, lKey, lTopic);
-
-  lToken := lTopic.Add(lWrapper, aMode, lState, lTarget, aTrackWeakTarget);
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
-    lTopic.Enqueue(
-      procedure
-      var
-        lVal: t;
-      begin
-        lVal := lLast;
-        if (lState = nil) or not lState.TryEnter then
-          exit;
-        try
-          Dispatch(lMetric, aMode,
-            procedure
-            begin
-              try
-                try
-                  aHandler(lVal);
-                  lTopic.AddDelivered(1);
-                  except
-                    on e: Exception do
-                    begin
-                      if lAutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
-                      begin
-                        lTopic.RemoveByToken(lToken);
-                        lTopic.AddException;
-                      exit;
-                    end;
-                    raise;
-                  end;
-                end;
-              finally
-                if lState <> nil then
-                  lState.Leave;
-              end;
-            end,
-            procedure
-            begin
-              lTopic.AddException;
-            end);
-        except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
-        end;
-      end);
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+    PublishMetricNamedTypedTopic(lSettings.Name, lSettings.Key, lTopic);
+  Result := SubscribeObjectHandler<t>(lTopic, lSettings.Metric, aHandler, aMode, aTrackWeakTarget);
 end;
 
 function TmaxBus.SubscribeNamedOf<t>(const aName: TmaxString; const aHandler: TmaxObjProcOf<t>;
@@ -7409,66 +7115,27 @@ end;
 function TmaxBus.SubscribeGuidOfIn<t>(const aMailbox: ImaxMailbox; const aHandler: TmaxProcOf<t>;
   const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
 var
-  lCreated: Boolean;
   lInternalMailbox: ImaxBusMailbox;
-  lKey: TGuid;
-  lLast: t;
-  lMetric: TmaxString;
-  lObj: TmaxTopicBase;
-  lPreset: TmaxQueuePreset;
-  lSend: Boolean;
   lState: ImaxSubscriptionState;
-  lSticky: Boolean;
   lToken: TmaxSubscriptionToken;
+  lLast: t;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lTypeKey: PTypeInfo;
 begin
-  if aMailbox = nil then
-    raise EmaxInvalidSubscription.Create('Mailbox subscription requires a mailbox');
-  if not Supports(aMailbox, ImaxBusMailbox, lInternalMailbox) then
-    raise EmaxInvalidSubscription.Create('Mailbox does not support EventNexus bus delivery');
-
-  RegisterMailbox(lInternalMailbox);
-  lTypeKey := TypeInfo(t);
-  lKey := GuidForType(lTypeKey);
-  lMetric := GuidMetricName(lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lTypeKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetGuids.TryGetValue(lKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lInternalMailbox := RequireMailbox(aMailbox);
+  lSettings := GuidSettings(TypeInfo(t));
   TMonitor.Enter(fGuidLock);
   try
-    if not fGuid.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fGuid.Add(lKey, lTopic);
-      lCreated := True;
-      lObj := lTopic;
-    end;
-    lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
     lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, lInternalMailbox,
       aMailboxCoalesceKeyOf);
   finally
     TMonitor.Exit(fGuidLock);
   end;
-
   if lCreated then
-    PublishMetricGuidTopic(lKey, lTopic);
-
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
+    PublishMetricGuidTopic(lSettings.Guid, lTopic);
+  if lTopic.TryGetCached(lLast) then
   begin
     if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
       TryPostMailboxTypedDispatchItem<t>(lInternalMailbox, lTopic, aHandler, lLast, lToken, lState,
@@ -7480,210 +7147,39 @@ end;
 
 function TmaxBus.SubscribeGuidOf<t>(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
 var
-  lKey: TGuid;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lSend: boolean;
-  lLast: t;
-  lMetric: TmaxString;
-  lState: ImaxSubscriptionState;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lTypeKey: PTypeInfo;
-  lCreated: boolean;
 begin
-  lTypeKey := TypeInfo(t);
-  lKey := GuidForType(lTypeKey);
-  lMetric := GuidMetricName(lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lTypeKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetGuids.TryGetValue(lKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lSettings := GuidSettings(TypeInfo(t));
   TMonitor.Enter(fGuidLock);
   try
-    if not fGuid.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fGuid.Add(lKey, lTopic);
-      lCreated := True;
-    end
-    else
-      lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fGuidLock);
   end;
-
   if lCreated then
-    PublishMetricGuidTopic(lKey, lTopic);
-
-  lToken := lTopic.Add(aHandler, aMode, lState);
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
-    lTopic.Enqueue(
-      procedure
-      var
-        lVal: t;
-      begin
-        lVal := lLast;
-        if (lState = nil) or not lState.TryEnter then
-          exit;
-        try
-          Dispatch(lMetric, aMode,
-            procedure
-            begin
-              try
-                try
-                  aHandler(lVal);
-                  lTopic.AddDelivered(1);
-                except
-                  on e: Exception do
-                  begin
-                    if (e is EAccessViolation) or (e is EInvalidPointer) then
-                    begin
-                      lTopic.RemoveByToken(lToken);
-                      lTopic.AddException;
-                      exit;
-                    end;
-                    raise;
-                  end;
-                end;
-              finally
-                if lState <> nil then
-                  lState.Leave;
-              end;
-            end,
-            procedure
-            begin
-              lTopic.AddException;
-            end);
-        except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
-        end;
-      end);
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+    PublishMetricGuidTopic(lSettings.Guid, lTopic);
+  Result := SubscribeHandler<t>(lTopic, lSettings.Metric, aHandler, aMode, nil, True, True);
 end;
 
 function TmaxBus.SubscribeGuidOfObjInternal<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery;
   aTrackWeakTarget: boolean): ImaxSubscription;
 var
-  lKey: TGuid;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lToken: TmaxSubscriptionToken;
-  lSend: boolean;
-  lLast: t;
-  lMetric: TmaxString;
-  lState: ImaxSubscriptionState;
-  lTarget: TObject;
-  lAutoRemoveOnFault: boolean;
-  lWrapper: TmaxProcOf<t>;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lTypeKey: PTypeInfo;
-  lCreated: boolean;
 begin
-  lTypeKey := TypeInfo(t);
-  lKey := GuidForType(lTypeKey);
-  lMetric := GuidMetricName(lKey);
-  lTarget := TObject(TMethod(aHandler).Data);
-  lAutoRemoveOnFault := aTrackWeakTarget and (lTarget <> nil);
-  lWrapper :=
-    procedure(const v: t)
-  begin
-    aHandler(v);
-  end;
-
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lTypeKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetGuids.TryGetValue(lKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lCreated := False;
+  lSettings := GuidSettings(TypeInfo(t));
   TMonitor.Enter(fGuidLock);
   try
-    if not fGuid.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fGuid.Add(lKey, lTopic);
-      lCreated := True;
-    end
-    else
-      lTopic := TTypedTopic<t>(lObj);
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fGuidLock);
   end;
-
   if lCreated then
-    PublishMetricGuidTopic(lKey, lTopic);
-
-  lToken := lTopic.Add(lWrapper, aMode, lState, lTarget, aTrackWeakTarget);
-  lSend := lTopic.TryGetCached(lLast);
-  if lSend then
-    lTopic.Enqueue(
-      procedure
-      var
-        lVal: t;
-      begin
-        lVal := lLast;
-        if (lState = nil) or not lState.TryEnter then
-          exit;
-        try
-          Dispatch(lMetric, aMode,
-            procedure
-            begin
-              try
-                try
-                  aHandler(lVal);
-                  lTopic.AddDelivered(1);
-                except
-                  on e: Exception do
-                  begin
-                    if lAutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
-                    begin
-                      lTopic.RemoveByToken(lToken);
-                      lTopic.AddException;
-                      exit;
-                    end;
-                    raise;
-                  end;
-                end;
-              finally
-                if lState <> nil then
-                  lState.Leave;
-              end;
-            end,
-            procedure
-            begin
-              lTopic.AddException;
-            end);
-        except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
-        end;
-      end);
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+    PublishMetricGuidTopic(lSettings.Guid, lTopic);
+  Result := SubscribeObjectHandler<t>(lTopic, lSettings.Metric, aHandler, aMode, aTrackWeakTarget);
 end;
 
 function TmaxBus.SubscribeGuidOf<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
@@ -8225,157 +7721,52 @@ end;
 
 procedure TmaxBus.EnableCoalesceOf<t>(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
 var
-  lKey: PTypeInfo;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
 begin
-  lKey := TypeInfo(t);
-  lMetric := TypeMetricName(lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetTypes.TryGetValue(lKey, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
+  lSettings := TopicSettings(TypeInfo(t));
   TMonitor.Enter(fTypedLock);
   try
-    if not fTyped.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fTyped.Add(lKey, lTopic);
-    end
-    else
-      lTopic := lObj as TTypedTopic<t>;
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fTypedLock);
   end;
-  PublishMetricTypedTopic(lKey, lTopic);
+  PublishMetricTypedTopic(lSettings.Key, lTopic);
   lTopic.SetCoalesce(aKeyOf, aWindowUs);
 end;
 
 procedure TmaxBus.EnableCoalesceNamedOf<t>(const aName: string; const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
 var
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lBase: TmaxTopicBase;
-  lKey: PTypeInfo;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lBasePolicy: TmaxQueuePolicy;
-  lHasBasePolicy: boolean;
 begin
-  lKey := TypeInfo(t);
-  lNameKey := aName;
-  lMetric := NamedTypeMetricName(lNameKey, lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
-    lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, lNameKey, lKey);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lHasBasePolicy := False;
-  lBasePolicy := Default(TmaxQueuePolicy);
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(lNameKey, lBase) then
-    begin
-      if lBase.HasExplicitPolicy then
-      begin
-        lBasePolicy := lBase.GetPolicy;
-        lHasBasePolicy := True;
-      end;
-    end;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-
+  lSettings := NamedSettings(aName, TypeInfo(t));
   TMonitor.Enter(fNamedTypedLock);
   try
-    if not fNamedTyped.TryGetValue(lNameKey, lTypeDict) then
-    begin
-      lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
-      fNamedTyped.Add(lNameKey, lTypeDict);
-    end;
-    if not lTypeDict.TryGetValue(lKey, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lHasBasePolicy then
-        lTopic.SetPolicy(lBasePolicy)
-      else if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      lTypeDict.Add(lKey, lTopic);
-    end
-    else
-      lTopic := lObj as TTypedTopic<t>;
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
-  PublishMetricNamedTypedTopic(lNameKey, lKey, lTopic);
+  PublishMetricNamedTypedTopic(lSettings.Name, lSettings.Key, lTopic);
   lTopic.SetCoalesce(aKeyOf, aWindowUs);
 end;
 
 procedure TmaxBus.EnableCoalesceGuidOf<t>(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
 var
-  lGuid: TGuid;
-  lObj: TmaxTopicBase;
+  lCreated: Boolean;
+  lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lTypeKey: PTypeInfo;
 begin
-  lTypeKey := TypeInfo(t);
-  lGuid := GuidForType(lTypeKey);
-  lMetric := GuidMetricName(lGuid);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyTypes.ContainsKey(lTypeKey);
-    lPreset := TmaxQueuePreset.Unspecified;
-    fPresetGuids.TryGetValue(lGuid, lPreset);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
+  lSettings := GuidSettings(TypeInfo(t));
   TMonitor.Enter(fGuidLock);
   try
-    if not fGuid.TryGetValue(lGuid, lObj) then
-    begin
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if lSticky then
-        lTopic.SetSticky(True);
-      fGuid.Add(lGuid, lTopic);
-    end
-    else
-      lTopic := lObj as TTypedTopic<t>;
-    lTopic.SetMetricName(lMetric);
+    lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
   finally
     TMonitor.Exit(fGuidLock);
   end;
-  PublishMetricGuidTopic(lGuid, lTopic);
+  PublishMetricGuidTopic(lSettings.Guid, lTopic);
   lTopic.SetCoalesce(aKeyOf, aWindowUs);
 end;
 
