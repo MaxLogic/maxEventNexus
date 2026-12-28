@@ -1453,32 +1453,128 @@ begin
   fDone.SetEvent;
 end;
 
-procedure StartNamedPostThread(const aBus: ImaxBus; const aName: TmaxString);
-var
-  lThread: TThread;
+type
+  TPressureResult = record
+    Accepted: Boolean;
+    ElapsedMs: UInt64;
+    Stats: TmaxTopicStats;
+    Values: TArray<Integer>;
+  end;
+
+function TryPressureValue(const aBus: ImaxBus; const aName: string; aValue: Integer): Boolean;
 begin
-  lThread := TThread.CreateAnonymousThread(
-    procedure
-    begin
-      aBus.PostNamed(aName);
-    end);
-  lThread.FreeOnTerminate := True;
-  lThread.Start;
+  if aName = '' then
+    Result := maxBusObj(aBus).TryPost<Integer>(aValue)
+  else
+    Result := aBus.TryPostNamed(aName);
 end;
 
-procedure WaitForNamedHits(const aProbe: TNamedQueueBlockProbe; aExpected: integer; aTimeoutMs: Cardinal);
+function RunQueuePressure(aOverflow: TmaxOverflow; const aName: string = ''): TPressureResult;
 var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lFirst, lWaiting: TThread;
+  lStarted, lRelease, lDone: TEvent;
+  lPolicy: TmaxQueuePolicy;
+  lValues: TArray<Integer>;
+  lAccepted: Boolean;
   lStart: UInt64;
+  lReceive: TmaxProcOf<Integer>;
 begin
-  lStart := TThread.GetTickCount64;
-  while TThread.GetTickCount64 - lStart < aTimeoutMs do
-  begin
-    if aProbe.fHits >= aExpected then
-      Exit;
-    CheckSynchronize(0);
-    Sleep(1);
+  lReceive :=
+    procedure(const aValue: Integer)
+    begin
+      SetLength(lValues, Length(lValues) + 1);
+      lValues[High(lValues)] := aValue;
+      if Length(lValues) = 1 then
+      begin
+        lStarted.SetEvent;
+        if lRelease.WaitFor(5000) <> wrSignaled then
+          raise Exception.Create('Queue pressure gate timed out');
+      end;
+    end;
+  lBus := CreateIsolatedBus;
+  lPolicy := Default(TmaxQueuePolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := aOverflow;
+  if aOverflow = Deadline then
+    lPolicy.DeadlineUs := 50000;
+  lStarted := TEvent.Create(nil, True, False, '');
+  lRelease := TEvent.Create(nil, True, False, '');
+  lDone := TEvent.Create(nil, True, False, '');
+  lFirst := nil;
+  lWaiting := nil;
+  lAccepted := False;
+  try
+    if aName = '' then
+    begin
+      maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
+      lSub := maxBusObj(lBus).Subscribe<Integer>(lReceive);
+      lFirst := TPostThread.Create(lBus, 1);
+    end else begin
+      (lBus as ImaxBusQueues).SetPolicyNamed(aName, lPolicy);
+      lSub := lBus.SubscribeNamed(aName,
+        procedure
+        begin
+          lReceive(0);
+        end);
+      lFirst := TThread.CreateAnonymousThread(
+        procedure
+        begin
+          lBus.PostNamed(aName);
+        end);
+      lFirst.FreeOnTerminate := False;
+    end;
+    lFirst.Start;
+    if lStarted.WaitFor(2000) <> wrSignaled then
+      raise Exception.Create('First handler did not start');
+    if not TryPressureValue(lBus, aName, 2) then
+      raise Exception.Create('Empty queue rejected second post');
+    lStart := TThread.GetTickCount64;
+    if aOverflow = Block then
+    begin
+      lStarted.ResetEvent;
+      lWaiting := TThread.CreateAnonymousThread(
+        procedure
+        begin
+          lStarted.SetEvent;
+          lAccepted := TryPressureValue(lBus, aName, 3);
+          lDone.SetEvent;
+        end);
+      lWaiting.FreeOnTerminate := False;
+      lWaiting.Start;
+      if lStarted.WaitFor(2000) <> wrSignaled then
+        raise Exception.Create('Third producer did not start');
+      if lDone.WaitFor(50) <> wrTimeout then
+        raise Exception.Create('Block returned before capacity was released');
+      lRelease.SetEvent;
+      if lDone.WaitFor(2000) <> wrSignaled then
+        raise Exception.Create('Blocked producer did not resume');
+      lWaiting.WaitFor;
+    end else
+      lAccepted := TryPressureValue(lBus, aName, 3);
+    Result.ElapsedMs := TThread.GetTickCount64 - lStart;
+    lRelease.SetEvent;
+    lFirst.WaitFor;
+    if lFirst.FatalException <> nil then
+      raise Exception.Create('First producer failed');
+    Result.Accepted := lAccepted;
+    Result.Values := lValues;
+    if aName = '' then
+      Result.Stats := maxBusObj(lBus).GetStatsFor<Integer>
+    else
+      Result.Stats := (lBus as ImaxBusMetrics).GetStatsNamed(aName);
+  finally
+    lRelease.SetEvent;
+    lWaiting.Free;
+    lFirst.Free;
+    if lSub <> nil then
+      lSub.Unsubscribe;
+    lReceive := nil;
+    lDone.Free;
+    lRelease.Free;
+    lStarted.Free;
   end;
-  raise Exception.CreateFmt('Timed out waiting for named hits=%d (current=%d)', [aExpected, aProbe.fHits]);
 end;
 
 procedure SetupNamedQueuePressure(const aBus: ImaxBus; const aName: TmaxString; aOverflow: TmaxOverflow;
@@ -2542,7 +2638,12 @@ begin
     lThreads[i].WaitFor;
     lThreads[i].Free;
   end;
-  Sleep(500);
+  Check(TSpinWait.SpinUntil(
+    function: Boolean
+    begin
+      CheckSynchronize(0);
+      Result := TInterlocked.CompareExchange(lDelivered, 0, 0) >= cTHREADS * POSTS_PER_THREAD * Length(lSubs);
+    end, 5000), 'Delivery did not drain');
   CheckEquals(cTHREADS * POSTS_PER_THREAD * length(lSubs), lDelivered);
 end;
 
@@ -2963,7 +3064,6 @@ begin
     end);
   {$ENDIF}
   maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(5));
-  Sleep(10);
   CheckEquals(5, lGot);
 end;
 
@@ -2998,7 +3098,6 @@ begin
       lGot := aEvt.GetValue;
     end);
   {$ENDIF}
-  Sleep(10);
   CheckEquals(7, lGot);
   {$IFDEF max_FPC}
   lBus.EnableSticky<IIntEvent>(False);
@@ -3010,6 +3109,7 @@ end;
 procedure TTestGuidTopics.CoalesceGuidDeliversLatest;
 var
   lBus: ImaxBus;
+  lSub: ImaxSubscription;
   {$IFDEF max_FPC}
   lValues: specialize TList<integer>;
   {$ELSE}
@@ -3048,7 +3148,7 @@ begin
     lCount := 0;
     {$IFDEF max_FPC}
     (lBus as ImaxBusAdvanced).EnableCoalesceGuidOf<IIntEvent>(@KeyOf, 0);
-    lBus.SubscribeGuidOf<IIntEvent>(@Handler);
+    lSub := lBus.SubscribeGuidOf<IIntEvent>(@Handler);
     {$ELSE}
     maxBusObj(lBus).EnableCoalesceGuidOf<IIntEvent>(
       function(const aEvt: IIntEvent): TmaxString
@@ -3056,7 +3156,7 @@ begin
         Result := 'k';
       end,
       10000);
-    maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+    lSub := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
       procedure(const aEvt: IIntEvent)
       begin
         lLock.Enter;
@@ -3069,7 +3169,7 @@ begin
       end);
     {$ENDIF}
     PostGuidValues(lBus, [1, 2]);
-    Sleep(25);
+    WaitForLockedIntegerCount(lLock, lValues, 1, 2000);
     AssertLockedIntegerState(lLock, lValues, 1, 2);
   finally
     {$IFDEF max_FPC}
@@ -3077,6 +3177,8 @@ begin
     {$ELSE}
     maxBusObj(lBus).EnableCoalesceGuidOf<IIntEvent>(nil);
     {$ENDIF}
+    if lSub <> nil then
+      lSub.WaitAndUnsubscribe(High(Cardinal));
     lValues.Free;
     lLock.Free;
   end;
@@ -3896,66 +3998,13 @@ end;
 
 procedure TTestMetrics.CountsDropped;
 var
-  lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lPolicy: TmaxQueuePolicy;
-  lThread: TPostThread;
-  lStats: TmaxTopicStats;
-  lCount: integer;
-
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
-  begin
-    Sleep(100);
-    Inc(lCount);
-  end;
-  {$ENDIF}
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lPolicy.MaxDepth := 1;
-  lPolicy.Overflow := DropNewest;
-  lPolicy.DeadlineUs := 0;
-  {$IFDEF max_FPC}
-  lQueues.SetPolicyFor<integer>(lPolicy);
-  {$ELSE}
-  maxBusObj(lQueues).SetPolicyFor<integer>(lPolicy);
-  {$ENDIF}
-  lCount := 0;
-  {$IFDEF max_FPC}
-  lBus.Subscribe<integer>(@Handler);
-  {$ELSE}
-  maxBusObj(lBus).Subscribe<integer>(
-    procedure(const aValue: integer)
-    begin
-      Sleep(100);
-      Inc(lCount);
-    end);
-  {$ENDIF}
-  lThread := TPostThread.Create(lBus, 1);
-  try
-    lThread.start;
-    Sleep(10);
-    {$IFDEF max_FPC}
-    Check(lBus.TryPost<integer>(2));
-    Check(not lBus.TryPost<integer>(3));
-    {$ELSE}
-    Check(maxBusObj(lBus).TryPost<integer>(2));
-    Check(not maxBusObj(lBus).TryPost<integer>(3));
-    {$ENDIF}
-    lThread.WaitFor;
-  finally
-    lThread.Free;
-  end;
-  {$IFDEF max_FPC}
-  lStats := (lBus as ImaxBusMetrics).GetStatsFor<integer>;
-  {$ELSE}
-  lStats := maxBusObj(lBus as ImaxBusMetrics).GetStatsFor<integer>;
-  {$ENDIF}
-  CheckEquals(3, lStats.PostsTotal);
-  CheckEquals(2, lStats.DeliveredTotal);
-  CheckEquals(1, lStats.DroppedTotal);
+  lRun := RunQueuePressure(DropNewest);
+  Check(not lRun.Accepted);
+  CheckEquals(3, lRun.Stats.PostsTotal);
+  CheckEquals(2, lRun.Stats.DeliveredTotal);
+  CheckEquals(1, lRun.Stats.DroppedTotal);
 end;
 
 procedure TTestMetrics.CountsExceptions;
@@ -4340,13 +4389,16 @@ end;
 procedure TTestNamedTopics.StickyAndCoalesceNamed;
 var
   lBus: ImaxBus;
-  lCount: integer;
+  lSub: ImaxSubscription;
+  lLock: TCriticalSection;
   lName: TmaxString;
-  lValues: array of integer;
+  lValues: TList<Integer>;
 begin
   lBus := maxBus;
   lBus.Clear;
   lName := 'named.sticky.coalesce';
+  lLock := TCriticalSection.Create;
+  lValues := TList<Integer>.Create;
   try
     (lBus as ImaxBusAdvanced).EnableStickyNamed(lName, True);
     maxBusObj(lBus).EnableCoalesceNamedOf<integer>(lName,
@@ -4358,23 +4410,25 @@ begin
           Result := 'odd';
       end);
     maxBusObj(lBus).PostNamedOf<integer>(lName, 10);
-    lCount := 0;
-    maxBusObj(lBus).SubscribeNamedOf<integer>(lName,
+    lSub := maxBusObj(lBus).SubscribeNamedOf<integer>(lName,
       procedure(const aValue: integer)
       begin
-        SetLength(lValues, lCount + 1);
-        lValues[lCount] := aValue;
-        Inc(lCount);
+        AddLockedIntegerValue(lLock, lValues, aValue);
       end);
     maxBusObj(lBus).PostNamedOf<integer>(lName, 1);
     maxBusObj(lBus).PostNamedOf<integer>(lName, 3);
-    Sleep(50);
-    CheckEquals(2, lCount);
+    WaitForLockedIntegerCount(lLock, lValues, 2, 2000);
+    Check(lSub.WaitAndUnsubscribe(5000));
+    CheckEquals(2, lValues.Count);
     CheckEquals(10, lValues[0]);
     CheckEquals(3, lValues[1]);
   finally
     maxBusObj(lBus).EnableCoalesceNamedOf<integer>(lName, nil);
     (lBus as ImaxBusAdvanced).EnableStickyNamed(lName, False);
+    if lSub <> nil then
+      lSub.WaitAndUnsubscribe(High(Cardinal));
+    lValues.Free;
+    lLock.Free;
   end;
 end;
 
@@ -4581,95 +4635,38 @@ end;
 
 procedure TTestNamedTopics.TryPostNamedDropNewestDrops;
 var
-  lBus: ImaxBus;
-  lSub: ImaxSubscription;
-  lProbe: TNamedQueueBlockProbe;
-  lStats: TmaxTopicStats;
-const
-  cName = 'trypost.named.dropnewest';
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lSub := nil;
-  lProbe := nil;
-  try
-    SetupNamedQueuePressure(lBus, cName, TmaxOverflow.DropNewest, 0, lSub, lProbe);
-    StartNamedPostThread(lBus, cName);
-    Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
-    Check(lBus.TryPostNamed(cName));
-    Check(not lBus.TryPostNamed(cName));
-    lProbe.fRelease.SetEvent;
-    WaitForNamedHits(lProbe, 1, 5000);
-    Sleep(150);
-    lStats := (lBus as ImaxBusMetrics).GetStatsNamed(cName);
-    Check(lStats.PostsTotal >= 3);
-    Check(lStats.DroppedTotal >= 1);
-  finally
-    lSub := nil;
-    lProbe.Free;
-  end;
+  lRun := RunQueuePressure(DropNewest, 'trypost.named.dropnewest');
+  Check(not lRun.Accepted);
+  CheckEquals(2, Length(lRun.Values));
+  CheckEquals(3, lRun.Stats.PostsTotal);
+  CheckEquals(2, lRun.Stats.DeliveredTotal);
+  CheckEquals(1, lRun.Stats.DroppedTotal);
 end;
 
 procedure TTestNamedTopics.TryPostNamedDropOldestDropsQueuedOldest;
 var
-  lBus: ImaxBus;
-  lSub: ImaxSubscription;
-  lProbe: TNamedQueueBlockProbe;
-  lStats: TmaxTopicStats;
-const
-  cName = 'trypost.named.dropoldest';
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lSub := nil;
-  lProbe := nil;
-  try
-    SetupNamedQueuePressure(lBus, cName, TmaxOverflow.DropOldest, 0, lSub, lProbe);
-    StartNamedPostThread(lBus, cName);
-    Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
-    Check(lBus.TryPostNamed(cName));
-    Check(lBus.TryPostNamed(cName));
-    lProbe.fRelease.SetEvent;
-    WaitForNamedHits(lProbe, 1, 5000);
-    Sleep(150);
-    lStats := (lBus as ImaxBusMetrics).GetStatsNamed(cName);
-    Check(lStats.PostsTotal >= 3);
-    Check(lStats.DroppedTotal >= 1);
-  finally
-    lSub := nil;
-    lProbe.Free;
-  end;
+  lRun := RunQueuePressure(DropOldest, 'trypost.named.dropoldest');
+  Check(lRun.Accepted);
+  CheckEquals(2, Length(lRun.Values));
+  CheckEquals(3, lRun.Stats.PostsTotal);
+  CheckEquals(2, lRun.Stats.DeliveredTotal);
+  CheckEquals(1, lRun.Stats.DroppedTotal);
 end;
 
 procedure TTestNamedTopics.TryPostNamedBlockWaits;
 var
-  lBus: ImaxBus;
-  lSub: ImaxSubscription;
-  lProbe: TNamedQueueBlockProbe;
-  lStats: TmaxTopicStats;
-const
-  cName = 'trypost.named.block';
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lSub := nil;
-  lProbe := nil;
-  try
-    SetupNamedQueuePressure(lBus, cName, TmaxOverflow.Block, 0, lSub, lProbe);
-    StartNamedPostThread(lBus, cName);
-    Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
-    Check(lBus.TryPostNamed(cName));
-    Check(lBus.TryPostNamed(cName));
-    lProbe.fRelease.SetEvent;
-    WaitForNamedHits(lProbe, 3, 5000);
-    lStats := (lBus as ImaxBusMetrics).GetStatsNamed(cName);
-    CheckEquals(3, lStats.PostsTotal);
-    CheckEquals(3, lStats.DeliveredTotal);
-    CheckEquals(0, lStats.DroppedTotal);
-  finally
-    lSub := nil;
-    lProbe.Free;
-  end;
+  lRun := RunQueuePressure(Block, 'trypost.named.block');
+  Check(lRun.Accepted);
+  CheckEquals(3, Length(lRun.Values));
+  CheckEquals(3, lRun.Stats.PostsTotal);
+  CheckEquals(3, lRun.Stats.DeliveredTotal);
+  CheckEquals(0, lRun.Stats.DroppedTotal);
 end;
 
 procedure TTestNamedTopics.LargeDeadlinesPreserveQueuedItems;
@@ -4736,309 +4733,61 @@ end;
 
 procedure TTestNamedTopics.TryPostNamedDeadlineDrops;
 var
-  lBus: ImaxBus;
-  lSub: ImaxSubscription;
-  lProbe: TNamedQueueBlockProbe;
-  lStats: TmaxTopicStats;
-  lStart: UInt64;
-const
-  cName = 'trypost.named.deadline';
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lSub := nil;
-  lProbe := nil;
-  try
-    SetupNamedQueuePressure(lBus, cName, TmaxOverflow.Deadline, 50000, lSub, lProbe);
-    StartNamedPostThread(lBus, cName);
-    Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
-    Check(lBus.TryPostNamed(cName));
-    lStart := TThread.GetTickCount64;
-    Check(not lBus.TryPostNamed(cName));
-    Check(TThread.GetTickCount64 - lStart >= 40, 'Deadline overflow should wait before rejecting');
-    lProbe.fRelease.SetEvent;
-    WaitForNamedHits(lProbe, 1, 5000);
-    Sleep(250);
-    lStats := (lBus as ImaxBusMetrics).GetStatsNamed(cName);
-    Check(lStats.PostsTotal >= 3);
-    Check(lStats.DroppedTotal >= 1);
-  finally
-    lSub := nil;
-    lProbe.Free;
-  end;
+  lRun := RunQueuePressure(Deadline, 'trypost.named.deadline');
+  Check(not lRun.Accepted);
+  CheckEquals(1, Length(lRun.Values));
+  CheckEquals(3, lRun.Stats.PostsTotal);
+  CheckEquals(1, lRun.Stats.DeliveredTotal);
+  CheckEquals(2, lRun.Stats.DroppedTotal);
+  Check(lRun.ElapsedMs >= 40, 'Deadline overflow should wait before rejecting');
 end;
 
 { TTestQueuePolicy }
 
 procedure TTestQueuePolicy.DropNewestDrops;
 var
-  lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lPolicy: TmaxQueuePolicy;
-  t: TPostThread;
-  ok: boolean;
-  lDelivered: array of integer;
-  lCount: integer;
-
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
-  begin
-    Sleep(100);
-    SetLength(lDelivered, lCount + 1);
-    lDelivered[lCount] := aValue;
-    Inc(lCount);
-  end;
-  {$ENDIF}
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lPolicy.MaxDepth := 1;
-  lPolicy.Overflow := DropNewest;
-  lPolicy.DeadlineUs := 0;
-  {$IFDEF max_FPC}
-  lQueues.SetPolicyFor<integer>(lPolicy);
-  {$ELSE}
-  maxBusObj(lQueues).SetPolicyFor<integer>(lPolicy);
-  {$ENDIF}
-  {$IFDEF max_FPC}
-  lBus.Subscribe<integer>(@Handler);
-  {$ELSE}
-  maxBusObj(lBus).Subscribe<integer>(
-    procedure(const aValue: integer)
-    begin
-      Sleep(100);
-      SetLength(lDelivered, lCount + 1);
-      lDelivered[lCount] := aValue;
-      Inc(lCount);
-    end);
-  {$ENDIF}
-  t := TPostThread.Create(lBus, 1);
-  t.start;
-  Sleep(10);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(2);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(2);
-  {$ENDIF}
-  Check(ok);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(3);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(3);
-  {$ENDIF}
-  Check(not ok);
-  t.WaitFor;
-  {$IFDEF max_DELPHI}
-  LogLine('TTestQueuePolicy.DropOldestRemoves', 'Delivered count=' + IntToStr(lCount));
-  if lCount > 0 then LogLine('TTestQueuePolicy.DropOldestRemoves', 'Delivered[0]=' + IntToStr(lDelivered[0]));
-  if lCount > 1 then LogLine('TTestQueuePolicy.DropOldestRemoves', 'Delivered[1]=' + IntToStr(lDelivered[1]));
-  {$ENDIF}
-  CheckEquals(2, lCount);
-  CheckEquals(1, lDelivered[0]);
-  CheckEquals(2, lDelivered[1]);
-  t.Free;
+  lRun := RunQueuePressure(DropNewest);
+  Check(not lRun.Accepted);
+  CheckEquals(2, Length(lRun.Values));
+  CheckEquals(1, lRun.Values[0]);
+  CheckEquals(2, lRun.Values[1]);
 end;
 
 procedure TTestQueuePolicy.DropOldestRemoves;
 var
-  lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lPolicy: TmaxQueuePolicy;
-  t: TPostThread;
-  ok: boolean;
-  lDelivered: array of integer;
-  lCount: integer;
-
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
-  begin
-    Sleep(100);
-    SetLength(lDelivered, lCount + 1);
-    lDelivered[lCount] := aValue;
-    Inc(lCount);
-  end;
-  {$ENDIF}
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lPolicy.MaxDepth := 1;
-  lPolicy.Overflow := DropOldest;
-  lPolicy.DeadlineUs := 0;
-  {$IFDEF max_FPC}
-  lQueues.SetPolicyFor<integer>(lPolicy);
-  {$ELSE}
-  maxBusObj(lQueues).SetPolicyFor<integer>(lPolicy);
-  {$ENDIF}
-  {$IFDEF max_FPC}
-  lBus.Subscribe<integer>(@Handler);
-  {$ELSE}
-  maxBusObj(lBus).Subscribe<integer>(
-    procedure(const aValue: integer)
-    begin
-      Sleep(100);
-      SetLength(lDelivered, lCount + 1);
-      lDelivered[lCount] := aValue;
-      Inc(lCount);
-    end);
-  {$ENDIF}
-  t := TPostThread.Create(lBus, 1);
-  t.start;
-  Sleep(10);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(2);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(2);
-  {$ENDIF}
-  Check(ok);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(3);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(3);
-  {$ENDIF}
-  Check(ok);
-  t.WaitFor;
-  CheckEquals(2, lCount);
-  CheckEquals(1, lDelivered[0]);  // Active item finished
-  CheckEquals(3, lDelivered[1]);  // Newest item (2 was dropped)
-  t.Free;
+  lRun := RunQueuePressure(DropOldest);
+  Check(lRun.Accepted);
+  CheckEquals(2, Length(lRun.Values));
+  CheckEquals(1, lRun.Values[0]);
+  CheckEquals(3, lRun.Values[1]);
 end;
 
 procedure TTestQueuePolicy.BlockWaits;
 var
-  lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lPolicy: TmaxQueuePolicy;
-  t: TPostThread;
-  ok: boolean;
-  lDelivered: array of integer;
-  lCount: integer;
-
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
-  begin
-    Sleep(100);
-    SetLength(lDelivered, lCount + 1);
-    lDelivered[lCount] := aValue;
-    Inc(lCount);
-  end;
-  {$ENDIF}
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lPolicy.MaxDepth := 1;
-  lPolicy.Overflow := Block;
-  lPolicy.DeadlineUs := 0;
-  {$IFDEF max_FPC}
-  lQueues.SetPolicyFor<integer>(lPolicy);
-  {$ELSE}
-  maxBusObj(lQueues).SetPolicyFor<integer>(lPolicy);
-  {$ENDIF}
-  {$IFDEF max_FPC}
-  lBus.Subscribe<integer>(@Handler);
-  {$ELSE}
-  maxBusObj(lBus).Subscribe<integer>(
-    procedure(const aValue: integer)
-    begin
-      Sleep(100);
-      SetLength(lDelivered, lCount + 1);
-      lDelivered[lCount] := aValue;
-      Inc(lCount);
-    end);
-  {$ENDIF}
-  t := TPostThread.Create(lBus, 1);
-  t.start;
-  Sleep(10);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(2);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(2);
-  {$ENDIF}
-  Check(ok);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(3);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(3);
-  {$ENDIF}
-  Check(ok);
-  t.WaitFor;
-  Sleep(150);
-  CheckEquals(3, lCount);
-  CheckEquals(1, lDelivered[0]);
-  CheckEquals(2, lDelivered[1]);
-  CheckEquals(3, lDelivered[2]);
-  t.Free;
+  lRun := RunQueuePressure(Block);
+  Check(lRun.Accepted);
+  CheckEquals(3, Length(lRun.Values));
+  CheckEquals(1, lRun.Values[0]);
+  CheckEquals(2, lRun.Values[1]);
+  CheckEquals(3, lRun.Values[2]);
 end;
 
 procedure TTestQueuePolicy.DeadlineDrops;
 var
-  lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lPolicy: TmaxQueuePolicy;
-  t: TPostThread;
-  ok: boolean;
-  lDelivered: array of integer;
-  lCount: integer;
-
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
-  begin
-    Sleep(200);
-    SetLength(lDelivered, lCount + 1);
-    lDelivered[lCount] := aValue;
-    Inc(lCount);
-  end;
-  {$ENDIF}
+  lRun: TPressureResult;
 begin
-  lBus := maxBus;
-  lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lPolicy.MaxDepth := 1;
-  lPolicy.Overflow := Deadline;
-  lPolicy.DeadlineUs := 50000;
-  {$IFDEF max_FPC}
-  lQueues.SetPolicyFor<integer>(lPolicy);
-  {$ELSE}
-  maxBusObj(lQueues).SetPolicyFor<integer>(lPolicy);
-  {$ENDIF}
-  {$IFDEF max_FPC}
-  lBus.Subscribe<integer>(@Handler);
-  {$ELSE}
-  maxBusObj(lBus).Subscribe<integer>(
-    procedure(const aValue: integer)
-    begin
-      Sleep(200);
-      SetLength(lDelivered, lCount + 1);
-      lDelivered[lCount] := aValue;
-      Inc(lCount);
-    end);
-  {$ENDIF}
-  t := TPostThread.Create(lBus, 1);
-  t.start;
-  Sleep(10);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(2);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(2);
-  {$ENDIF}
-  Check(ok);
-  {$IFDEF max_FPC}
-  ok := lBus.TryPost<integer>(3);
-  {$ELSE}
-  ok := maxBusObj(lBus).TryPost<integer>(3);
-  {$ENDIF}
-  Check(not ok);
-  t.WaitFor;
-  Sleep(250);
-  {$IFDEF max_DELPHI}
-  LogLine('TTestQueuePolicy.DeadlineDrops', 'Delivered count=' + IntToStr(lCount));
-  if lCount > 0 then LogLine('TTestQueuePolicy.DeadlineDrops', 'Delivered[0]=' + IntToStr(lDelivered[0]));
-  {$ENDIF}
-  CheckEquals(1, lCount);
-  CheckEquals(1, lDelivered[0]);
-  t.Free;
+  lRun := RunQueuePressure(Deadline);
+  Check(not lRun.Accepted);
+  CheckEquals(1, Length(lRun.Values));
+  CheckEquals(1, lRun.Values[0]);
 end;
 
 { TTestQueuePolicyPresets }
