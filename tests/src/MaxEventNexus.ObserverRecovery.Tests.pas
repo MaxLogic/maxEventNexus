@@ -21,6 +21,9 @@ type
 
 implementation
 
+uses
+  MaxEventNexus.DrainRecovery.Tests;
+
 procedure TTestObserverRecovery.ThrowingEnqueueTraceRecovers;
 var
   lBus: ImaxBus;
@@ -200,27 +203,15 @@ procedure TTestObserverRecovery.BlockedProducerWakes;
 var
   lBus: ImaxBus;
   lSub: ImaxSubscription;
-  lPolicy: TmaxQueuePolicy;
-  lStarted, lDone: TEvent;
+  lGate: TTestGate;
   lThread: TThread;
   lOrder: Integer;
 begin
   lOrder := 0;
   lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
-  lPolicy := Default(TmaxQueuePolicy);
-  lPolicy.MaxDepth := 1;
-  lPolicy.Overflow := Block;
-  maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
-  lStarted := TEvent.Create(nil, True, False, '');
-  lDone := TEvent.Create(nil, True, False, '');
-  lThread := TThread.CreateAnonymousThread(
-    procedure
-    begin
-      lStarted.SetEvent;
-      maxBusObj(lBus).Post<Integer>(3);
-      lDone.SetEvent;
-    end);
-  lThread.FreeOnTerminate := False;
+  maxBusObj(lBus).SetPolicyFor<Integer>(SingleSlotBlockPolicy);
+  lGate := TTestGate.Create;
+  lThread := BlockedPoster(lBus, lGate);
   lSub := maxBusObj(lBus).Subscribe<Integer>(
     procedure(const aValue: Integer)
     begin
@@ -229,7 +220,7 @@ begin
       begin
         maxBusObj(lBus).Post<Integer>(2);
         lThread.Start;
-        if (lStarted.WaitFor(5000) <> wrSignaled) or (lDone.WaitFor(30) <> wrTimeout) then
+        if (lGate.Started.WaitFor(5000) <> wrSignaled) or (lGate.Done.WaitFor(30) <> wrTimeout) then
           raise Exception.Create('producer did not block');
       end;
     end);
@@ -247,7 +238,7 @@ begin
           raise Exception.Create('enqueue failure');
       end);
     maxBusObj(lBus).Post<Integer>(1);
-    Check(lDone.WaitFor(3000) = wrSignaled, 'Blocked producer stranded');
+    Check(lGate.Done.WaitFor(3000) = wrSignaled, 'Blocked producer stranded');
     lThread.WaitFor;
     Check(lThread.FatalException = nil);
     CheckEquals(123, lOrder);
@@ -259,8 +250,7 @@ begin
     lBus.Clear;
     lThread.Free;
     lSub.Unsubscribe;
-    lStarted.Free;
-    lDone.Free;
+    lGate.Free;
   end;
 end;
 

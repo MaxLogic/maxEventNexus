@@ -176,7 +176,6 @@ var
   lBus: ImaxBus;
   s1, s2: ImaxSubscription;
   lCount, lHits, lRejected: Integer;
-  lThread: TThread;
 begin
   lCount := 0;
   lHits := 0;
@@ -195,7 +194,7 @@ begin
     end, TmaxDelivery.Async);
   maxSetMainThreadPolicy(Strict);
   try
-    lThread := TThread.CreateAnonymousThread(
+    RunTestWorker(
       procedure
       begin
         try
@@ -205,14 +204,6 @@ begin
             Inc(lRejected);
         end;
       end);
-    lThread.FreeOnTerminate := False;
-    try
-      lThread.Start;
-      lThread.WaitFor;
-      Check(lThread.FatalException = nil);
-    finally
-      lThread.Free;
-    end;
     CheckEquals(1, lRejected);
     CheckEquals(1, lCount);
     s1.Unsubscribe;

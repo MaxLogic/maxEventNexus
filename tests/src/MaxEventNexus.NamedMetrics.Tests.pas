@@ -19,60 +19,63 @@ type
 
 implementation
 
+type
+  TReaderProgress = record
+    Finished, Reads: Integer;
+  end;
+
 procedure TTestNamedMetrics.ConcurrentCreationAndReads;
 const
   cCount = 500;
 var
   lOwner: ImaxBus;
-  lBus: TmaxBus;
   lSub: ImaxSubscription;
   lReady: TEvent;
   lReader: TThread;
-  i, lFinished, lHits, lReads: Integer;
+  i, lHits: Integer;
+  lProgress: TReaderProgress;
 begin
   lOwner := TmaxBus.Create(TmaxRawThreadScheduler.Create);
-  lBus := maxBusObj(lOwner);
   lHits := 0;
-  lReads := 0;
-  lFinished := 0;
-  lSub := lBus.SubscribeNamedWildcard('item.*',
+  lProgress.Reads := 0;
+  lProgress.Finished := 0;
+  lSub := maxBusObj(lOwner).SubscribeNamedWildcard('item.*',
     procedure
     begin
       Inc(lHits);
     end);
-  lBus.PostNamed('item.0');
+  maxBusObj(lOwner).PostNamed('item.0');
   lReady := TEvent.Create(nil, True, False, '');
-  lReader := TThread.CreateAnonymousThread(
+  lReader := NewTestWorker(
     procedure
     var
       lLast, lTotal: UInt64;
     begin
       lLast := 1;
       repeat
-        lTotal := lBus.GetTotals.PostsTotal;
-        if (lTotal < lLast) or (lTotal > cCount) or (lBus.GetStatsNamed('ITEM.0').PostsTotal <> 1) then
+        lTotal := maxBusObj(lOwner).GetTotals.PostsTotal;
+        if (lTotal < lLast) or (lTotal > cCount) or (maxBusObj(lOwner).GetStatsNamed('ITEM.0').PostsTotal <> 1) then
           raise Exception.Create('Invalid snapshot during publication');
         lLast := lTotal;
-        Inc(lReads);
+        Inc(lProgress.Reads);
         lReady.SetEvent;
-      until TInterlocked.CompareExchange(lFinished, 0, 0) <> 0;
+      until TInterlocked.CompareExchange(lProgress.Finished, 0, 0) <> 0;
     end);
-  lReader.FreeOnTerminate := False;
   lReader.Start;
   try
     Check(lReady.WaitFor(5000) = wrSignaled);
     for i := 1 to cCount - 1 do
-      lBus.PostNamed('item.' + IntToStr(i));
-    TInterlocked.Exchange(lFinished, 1);
+      maxBusObj(lOwner).PostNamed('item.' + IntToStr(i));
+    TInterlocked.Exchange(lProgress.Finished, 1);
     lReader.WaitFor;
     Check(lReader.FatalException = nil);
-    Check(lReads > 0);
+    Check(lProgress.Reads > 0);
     CheckEquals(cCount, lHits);
-    CheckEquals(cCount, lBus.GetTotals.DeliveredTotal);
+    CheckEquals(cCount, maxBusObj(lOwner).GetTotals.DeliveredTotal);
     for i := 0 to cCount - 1 do
-      CheckEquals(1, lBus.GetStatsNamed('Item.' + IntToStr(i)).PostsTotal);
+      CheckEquals(1, maxBusObj(lOwner).GetStatsNamed('Item.' + IntToStr(i)).PostsTotal);
   finally
-    TInterlocked.Exchange(lFinished, 1);
+    TInterlocked.Exchange(lProgress.Finished, 1);
     lReader.Free;
     lReady.Free;
     lSub.Unsubscribe;

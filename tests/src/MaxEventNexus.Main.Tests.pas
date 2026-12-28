@@ -1469,111 +1469,128 @@ begin
     Result := aBus.TryPostNamed(aName);
 end;
 
-function RunQueuePressure(aOverflow: TmaxOverflow; const aName: string = ''): TPressureResult;
+type
+  TPressureGate = class(TTestGate)
+  public
+    Values: TArray<Integer>;
+    procedure Receive(const aValue: Integer);
+    function PostWhileBlocked(const aBus: ImaxBus; const aName: string): Boolean;
+  end;
+
+procedure TPressureGate.Receive(const aValue: Integer);
+begin
+  SetLength(Values, Length(Values) + 1);
+  Values[High(Values)] := aValue;
+  if Length(Values) = 1 then
+  begin
+    Started.SetEvent;
+    if Release.WaitFor(5000) <> wrSignaled then
+      raise Exception.Create('Queue pressure gate timed out');
+  end;
+end;
+
+function TPressureGate.PostWhileBlocked(const aBus: ImaxBus; const aName: string): Boolean;
 var
-  lBus: ImaxBus;
-  lSub: ImaxSubscription;
-  lFirst, lWaiting: TThread;
-  lStarted, lRelease, lDone: TEvent;
-  lPolicy: TmaxQueuePolicy;
-  lValues: TArray<Integer>;
+  lWaiting: TThread;
   lAccepted: Boolean;
-  lStart: UInt64;
+begin
+  Started.ResetEvent;
+  lAccepted := False;
+  lWaiting := NewTestWorker(
+    procedure
+    begin
+      Started.SetEvent;
+      lAccepted := TryPressureValue(aBus, aName, 3);
+      Done.SetEvent;
+    end);
+  try
+    lWaiting.Start;
+    if Started.WaitFor(2000) <> wrSignaled then
+      raise Exception.Create('Third producer did not start');
+    if Done.WaitFor(50) <> wrTimeout then
+      raise Exception.Create('Block returned before capacity was released');
+    Release.SetEvent;
+    if Done.WaitFor(2000) <> wrSignaled then
+      raise Exception.Create('Blocked producer did not resume');
+    lWaiting.WaitFor;
+    Result := lAccepted;
+  finally
+    Release.SetEvent;
+    lWaiting.Free;
+  end;
+end;
+
+function PreparePressure(const aBus: ImaxBus; aGate: TPressureGate; const aName: string;
+  aOverflow: TmaxOverflow; out aSub: ImaxSubscription): TThread;
+var
+  lPolicy: TmaxQueuePolicy;
   lReceive: TmaxProcOf<Integer>;
 begin
-  lReceive :=
-    procedure(const aValue: Integer)
-    begin
-      SetLength(lValues, Length(lValues) + 1);
-      lValues[High(lValues)] := aValue;
-      if Length(lValues) = 1 then
-      begin
-        lStarted.SetEvent;
-        if lRelease.WaitFor(5000) <> wrSignaled then
-          raise Exception.Create('Queue pressure gate timed out');
-      end;
-    end;
-  lBus := CreateIsolatedBus;
   lPolicy := Default(TmaxQueuePolicy);
   lPolicy.MaxDepth := 1;
   lPolicy.Overflow := aOverflow;
   if aOverflow = Deadline then
     lPolicy.DeadlineUs := 50000;
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
-  lDone := TEvent.Create(nil, True, False, '');
+  if aName = '' then
+  begin
+    maxBusObj(aBus).SetPolicyFor<Integer>(lPolicy);
+    lReceive := aGate.Receive;
+    aSub := maxBusObj(aBus).Subscribe<Integer>(lReceive);
+    Result := TPostThread.Create(aBus, 1);
+  end else begin
+    (aBus as ImaxBusQueues).SetPolicyNamed(aName, lPolicy);
+    aSub := aBus.SubscribeNamed(aName,
+      procedure
+      begin
+        aGate.Receive(0);
+      end);
+    Result := NewTestWorker(
+      procedure
+      begin
+        aBus.PostNamed(aName);
+      end);
+  end;
+end;
+
+function RunQueuePressure(aOverflow: TmaxOverflow; const aName: string = ''): TPressureResult;
+var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lFirst: TThread;
+  lGate: TPressureGate;
+  lStart: UInt64;
+begin
+  lBus := CreateIsolatedBus;
+  lGate := TPressureGate.Create;
   lFirst := nil;
-  lWaiting := nil;
-  lAccepted := False;
   try
-    if aName = '' then
-    begin
-      maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
-      lSub := maxBusObj(lBus).Subscribe<Integer>(lReceive);
-      lFirst := TPostThread.Create(lBus, 1);
-    end else begin
-      (lBus as ImaxBusQueues).SetPolicyNamed(aName, lPolicy);
-      lSub := lBus.SubscribeNamed(aName,
-        procedure
-        begin
-          lReceive(0);
-        end);
-      lFirst := TThread.CreateAnonymousThread(
-        procedure
-        begin
-          lBus.PostNamed(aName);
-        end);
-      lFirst.FreeOnTerminate := False;
-    end;
+    lFirst := PreparePressure(lBus, lGate, aName, aOverflow, lSub);
     lFirst.Start;
-    if lStarted.WaitFor(2000) <> wrSignaled then
+    if lGate.Started.WaitFor(2000) <> wrSignaled then
       raise Exception.Create('First handler did not start');
     if not TryPressureValue(lBus, aName, 2) then
       raise Exception.Create('Empty queue rejected second post');
     lStart := TThread.GetTickCount64;
     if aOverflow = Block then
-    begin
-      lStarted.ResetEvent;
-      lWaiting := TThread.CreateAnonymousThread(
-        procedure
-        begin
-          lStarted.SetEvent;
-          lAccepted := TryPressureValue(lBus, aName, 3);
-          lDone.SetEvent;
-        end);
-      lWaiting.FreeOnTerminate := False;
-      lWaiting.Start;
-      if lStarted.WaitFor(2000) <> wrSignaled then
-        raise Exception.Create('Third producer did not start');
-      if lDone.WaitFor(50) <> wrTimeout then
-        raise Exception.Create('Block returned before capacity was released');
-      lRelease.SetEvent;
-      if lDone.WaitFor(2000) <> wrSignaled then
-        raise Exception.Create('Blocked producer did not resume');
-      lWaiting.WaitFor;
-    end else
-      lAccepted := TryPressureValue(lBus, aName, 3);
+      Result.Accepted := lGate.PostWhileBlocked(lBus, aName)
+    else
+      Result.Accepted := TryPressureValue(lBus, aName, 3);
     Result.ElapsedMs := TThread.GetTickCount64 - lStart;
-    lRelease.SetEvent;
+    lGate.Release.SetEvent;
     lFirst.WaitFor;
     if lFirst.FatalException <> nil then
       raise Exception.Create('First producer failed');
-    Result.Accepted := lAccepted;
-    Result.Values := lValues;
+    Result.Values := lGate.Values;
     if aName = '' then
       Result.Stats := maxBusObj(lBus).GetStatsFor<Integer>
     else
       Result.Stats := (lBus as ImaxBusMetrics).GetStatsNamed(aName);
   finally
-    lRelease.SetEvent;
-    lWaiting.Free;
+    lGate.Release.SetEvent;
     lFirst.Free;
     if lSub <> nil then
       lSub.Unsubscribe;
-    lReceive := nil;
-    lDone.Free;
-    lRelease.Free;
-    lStarted.Free;
+    lGate.Free;
   end;
 end;
 

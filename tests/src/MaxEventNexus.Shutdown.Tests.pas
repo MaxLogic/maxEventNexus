@@ -94,7 +94,7 @@ procedure TTestShutdown.CheckActive(aMode: TmaxDelivery; aConcurrent: Boolean);
 var
   lBus: ImaxBus;
   lSub: ImaxSubscription;
-  lStarted, lRelease: TEvent;
+  lGate: TTestGate;
   lPost, lWait: TThread;
   lJoined: Boolean;
   lHits: Integer;
@@ -102,39 +102,36 @@ begin
   lHits := 0;
   lJoined := False;
   lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
+  lGate := TTestGate.Create;
   lWait := nil;
   lSub := maxBusObj(lBus).Subscribe<Integer>(
     procedure(const aValue: Integer)
     begin
       TInterlocked.Increment(lHits);
-      lStarted.SetEvent;
-      lRelease.WaitFor(15000);
+      lGate.Started.SetEvent;
+      lGate.Release.WaitFor(15000);
     end, aMode);
-  lPost := TThread.CreateAnonymousThread(
+  lPost := NewTestWorker(
     procedure
     begin
       maxBusObj(lBus).Post<Integer>(1);
     end);
-  lPost.FreeOnTerminate := False;
   try
     lPost.Start;
-    Check(lStarted.WaitFor(5000) = wrSignaled);
+    Check(lGate.Started.WaitFor(5000) = wrSignaled);
     if aConcurrent then
     begin
-      lWait := TThread.CreateAnonymousThread(
+      lWait := NewTestWorker(
         procedure
         begin
           lJoined := lSub.WaitAndUnsubscribe(5000);
         end);
-      lWait.FreeOnTerminate := False;
       lWait.Start;
     end;
     Check(not lSub.WaitAndUnsubscribe(0));
     Check(not lSub.IsActive);
     Check(not lSub.WaitAndUnsubscribe(10));
-    lRelease.SetEvent;
+    lGate.Release.SetEvent;
     Check(lSub.WaitAndUnsubscribe(5000));
     if aConcurrent then
     begin
@@ -144,12 +141,11 @@ begin
     maxBusObj(lBus).Post<Integer>(2);
     CheckEquals(1, lHits);
   finally
-    lRelease.SetEvent;
+    lGate.Release.SetEvent;
     lPost.Free;
     lWait.Free;
     lSub.WaitAndUnsubscribe(5000);
-    lRelease.Free;
-    lStarted.Free;
+    lGate.Free;
   end;
 end;
 
@@ -173,59 +169,50 @@ var
   lHeld: THeldScheduler;
   lBus: ImaxBus;
   lMailbox: ImaxMailbox;
-  s1, s2, s3, s4: ImaxSubscription;
+  lSubs: array[1..4] of ImaxSubscription;
   lHits: Integer;
-  lThread: TThread;
 begin
   lHits := 0;
   lHeld := THeldScheduler.Create;
   lBus := TmaxBus.Create(lHeld);
   lMailbox := TmaxMailbox.Create;
-  s1 := maxBusObj(lBus).Subscribe<Integer>(
+  lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
     procedure(const aValue: Integer)
     begin
       Inc(lHits);
     end, TmaxDelivery.Main);
-  s2 := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+  lSubs[2] := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
     procedure(const aValue: Integer)
     begin
       Inc(lHits);
     end);
-  s3 := lBus.SubscribeNamed('shutdown',
+  lSubs[3] := lBus.SubscribeNamed('shutdown',
     procedure
     begin
       Inc(lHits);
     end, TmaxDelivery.Async);
   maxSetMainThreadPolicy(DegradeToAsync);
   try
-    lThread := TThread.CreateAnonymousThread(
+    RunTestWorker(
       procedure
       begin
         maxBusObj(lBus).Post<Integer>(1);
         lBus.PostNamed('shutdown');
       end);
-    lThread.FreeOnTerminate := False;
-    try
-      lThread.Start;
-      lThread.WaitFor;
-      Check(lThread.FatalException = nil);
-    finally
-      lThread.Free;
-    end;
     maxBusObj(lBus).EnableSticky<string>(True);
     maxBusObj(lBus).Post<string>('cached');
-    s4 := maxBusObj(lBus).Subscribe<string>(
+    lSubs[4] := maxBusObj(lBus).Subscribe<string>(
       procedure(const aValue: string)
       begin
         Inc(lHits);
       end, TmaxDelivery.Async);
     CheckEquals(3, lHeld.Queue.Count);
     CheckEquals(1, lMailbox.PendingCount);
-    Check(s1.WaitAndUnsubscribe(0));
-    Check(s2.WaitAndUnsubscribe(0));
-    s3.Unsubscribe;
-    Check(s3.WaitAndUnsubscribe(0));
-    Check(s4.WaitAndUnsubscribe(0));
+    Check(lSubs[1].WaitAndUnsubscribe(0));
+    Check(lSubs[2].WaitAndUnsubscribe(0));
+    lSubs[3].Unsubscribe;
+    Check(lSubs[3].WaitAndUnsubscribe(0));
+    Check(lSubs[4].WaitAndUnsubscribe(0));
     lHeld.Drain;
     lMailbox.PumpAll;
     CheckEquals(0, lHits);

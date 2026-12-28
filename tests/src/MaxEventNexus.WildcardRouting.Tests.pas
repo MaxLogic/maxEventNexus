@@ -161,63 +161,56 @@ end;
 procedure TTestWildcardRouting.DrainedBeforeAdmission;
 var
   lOwner: ImaxBus;
-  lBus: TmaxBus;
   lSub: ImaxSubscription;
-  lStarted, lRelease, lDone: TEvent;
+  lGate: TTestGate;
   lWorker: TThread;
   lHits: Integer;
   lDrained: Boolean;
   lResult: TmaxPostResult;
 begin
   lOwner := TmaxBus.Create(TmaxRawThreadScheduler.Create);
-  lBus := maxBusObj(lOwner);
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
-  lDone := TEvent.Create(nil, True, False, '');
+  lGate := TTestGate.Create;
   lHits := 0;
   lDrained := False;
   lWorker := nil;
   try
-    lSub := lBus.SubscribeNamed('busy',
+    lSub := maxBusObj(lOwner).SubscribeNamed('busy',
       procedure
       begin
         if TInterlocked.Increment(lHits) = 1 then
         begin
-          lStarted.SetEvent;
-          if lRelease.WaitFor(5000) <> wrSignaled then
+          lGate.Started.SetEvent;
+          if lGate.Release.WaitFor(5000) <> wrSignaled then
             raise Exception.Create('Release timed out');
         end;
       end);
-    lWorker := TThread.CreateAnonymousThread(
+    lWorker := NewTestWorker(
       procedure
       begin
-        lBus.PostNamed('busy');
-        lDone.SetEvent;
+        maxBusObj(lOwner).PostNamed('busy');
+        lGate.Done.SetEvent;
       end);
-    lWorker.FreeOnTerminate := False;
     lWorker.Start;
-    Check(lStarted.WaitFor(5000) = wrSignaled);
+    Check(lGate.Started.WaitFor(5000) = wrSignaled);
     // Drain the first post between the second post's AddPost and admission.
     maxSetMetricCallback(
       procedure(const aName: string; const aStats: TmaxTopicStats)
       begin
         maxSetMetricCallback(nil);
-        lRelease.SetEvent;
-        lDrained := lDone.WaitFor(5000) = wrSignaled;
+        lGate.Release.SetEvent;
+        lDrained := lGate.Done.WaitFor(5000) = wrSignaled;
       end);
-    lResult := lBus.PostResultNamed('busy');
+    lResult := maxBusObj(lOwner).PostResultNamed('busy');
     Check(lDrained);
     CheckEquals(2, lHits);
     CheckEquals(Ord(DispatchedInline), Ord(lResult));
   finally
     maxSetMetricCallback(nil);
-    lRelease.SetEvent;
+    lGate.Release.SetEvent;
     lWorker.Free;
     if lSub <> nil then
       lSub.Unsubscribe;
-    lDone.Free;
-    lRelease.Free;
-    lStarted.Free;
+    lGate.Free;
   end;
 end;
 

@@ -19,33 +19,38 @@ type
 
 implementation
 
+function EmptyIntegerKey(const aValue: Integer): string;
+begin
+  Result := '';
+end;
+
+function EmptyEventKey(const aValue: IIntEvent): string;
+begin
+  Result := '';
+end;
+
 procedure TTestMailboxIdentity.SeparateBusesKeepBothSlots;
 var
   b1, b2: ImaxBus;
   s1, s2: ImaxSubscription;
   x, y: Integer;
   lMailbox: ImaxMailbox;
-  lKey: TmaxKeyFunc<Integer>;
 begin
   x := 0;
   y := 0;
   b1 := TmaxBus.Create(TmaxRawThreadScheduler.Create);
   b2 := TmaxBus.Create(TmaxRawThreadScheduler.Create);
   lMailbox := TmaxMailbox.Create;
-  lKey := function(const aValue: Integer): string
-    begin
-      Result := '';
-    end;
   s1 := maxBusObj(b1).SubscribeIn<Integer>(lMailbox,
     procedure(const aValue: Integer)
     begin
       x := aValue;
-    end, lKey);
+    end, EmptyIntegerKey);
   s2 := maxBusObj(b2).SubscribeIn<Integer>(lMailbox,
     procedure(const aValue: Integer)
     begin
       y := aValue;
-    end, lKey);
+    end, EmptyIntegerKey);
   try
     maxBusObj(b1).Post<Integer>(11);
     maxBusObj(b2).Post<Integer>(22);
@@ -65,27 +70,22 @@ var
   s1, s2: ImaxSubscription;
   x, y: Integer;
   lMailbox: ImaxMailbox;
-  lKey: TmaxKeyFunc<Integer>;
 begin
   x := 0;
   y := 0;
   b1 := TmaxBus.Create(TmaxRawThreadScheduler.Create);
   b2 := TmaxBus.Create(TmaxRawThreadScheduler.Create);
   lMailbox := TmaxMailbox.Create;
-  lKey := function(const aValue: Integer): string
-    begin
-      Result := '';
-    end;
   s1 := maxBusObj(b1).SubscribeNamedOfIn<Integer>('value', lMailbox,
     procedure(const aValue: Integer)
     begin
       x := aValue;
-    end, lKey);
+    end, EmptyIntegerKey);
   s2 := maxBusObj(b2).SubscribeNamedOfIn<Integer>('value', lMailbox,
     procedure(const aValue: Integer)
     begin
       y := aValue;
-    end, lKey);
+    end, EmptyIntegerKey);
   try
     maxBusObj(b1).PostNamedOf<Integer>('value', 11);
     maxBusObj(b2).PostNamedOf<Integer>('value', 22);
@@ -101,41 +101,40 @@ begin
   end;
 end;
 
+function SingleSlotMailbox: ImaxMailbox;
+var
+  lPolicy: TmaxMailboxPolicy;
+begin
+  lPolicy := Default(TmaxMailboxPolicy);
+  lPolicy.MaxDepth := 1;
+  Result := TmaxMailbox.Create(lPolicy);
+end;
+
 procedure TTestMailboxIdentity.ForeignSlotCannotBypassCapacity;
 var
   b1, b2: ImaxBus;
   s1, s2: ImaxSubscription;
   x, y: Integer;
   lMailbox: ImaxMailbox;
-  lKey: TmaxKeyFunc<IIntEvent>;
-  lPolicy: TmaxMailboxPolicy;
-  lAccepted: Boolean;
 begin
   x := 0;
   y := 0;
   b1 := TmaxBus.Create(TmaxRawThreadScheduler.Create);
   b2 := TmaxBus.Create(TmaxRawThreadScheduler.Create);
-  lPolicy := Default(TmaxMailboxPolicy);
-  lPolicy.MaxDepth := 1;
-  lMailbox := TmaxMailbox.Create(lPolicy);
-  lKey := function(const aValue: IIntEvent): string
-    begin
-      Result := '';
-    end;
+  lMailbox := SingleSlotMailbox;
   s1 := maxBusObj(b1).SubscribeGuidOfIn<IIntEvent>(lMailbox,
     procedure(const aValue: IIntEvent)
     begin
       x := aValue.GetValue;
-    end, lKey);
+    end, EmptyEventKey);
   s2 := maxBusObj(b2).SubscribeGuidOfIn<IIntEvent>(lMailbox,
     procedure(const aValue: IIntEvent)
     begin
       y := aValue.GetValue;
-    end, lKey);
+    end, EmptyEventKey);
   try
     maxBusObj(b1).PostGuidOf<IIntEvent>(TIntEvent.Create(11));
-    lAccepted := maxBusObj(b2).TryPostGuidOf<IIntEvent>(TIntEvent.Create(22));
-    Check(not lAccepted, 'Foreign slot reused');
+    Check(not maxBusObj(b2).TryPostGuidOf<IIntEvent>(TIntEvent.Create(22)), 'Foreign slot reused');
     CheckEquals(1, lMailbox.PumpAll);
     CheckEquals(11, x);
     CheckEquals(0, y);

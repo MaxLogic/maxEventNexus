@@ -21,55 +21,63 @@ type
 
 implementation
 
+type
+  TFallbackProbe = class
+  public
+    Done: TEvent;
+    Watch: TStopwatch;
+    Elapsed: Int64;
+    Thread: TThreadID;
+    Hits, Errors, Last: Integer;
+    Fail: Boolean;
+    procedure Receive(const aValue: Integer);
+    procedure OnError(const aTopic: string; const aError: Exception);
+  end;
+
+procedure TFallbackProbe.Receive(const aValue: Integer);
+begin
+  Thread := TThread.CurrentThread.ThreadID;
+  Elapsed := Watch.ElapsedMilliseconds;
+  TInterlocked.Increment(Hits);
+  Last := aValue;
+  if Fail then
+    raise Exception.Create('expected coalesced failure');
+  Done.SetEvent;
+end;
+
+procedure TFallbackProbe.OnError(const aTopic: string; const aError: Exception);
+begin
+  TInterlocked.Increment(Errors);
+  Done.SetEvent;
+end;
+
 procedure TTestCoalesceFallback.CheckFallback(aClear, aFail: Boolean);
 var
   lBus: ImaxBus;
-  lDone: TEvent;
   lOld, lFresh: ImaxSubscription;
-  lWatch: TStopwatch;
-  lElapsed: Int64;
-  lThread: TThreadID;
-  lHits, lErrors, lLast: Integer;
+  lProbe: TFallbackProbe;
+  lHandler: TmaxProcOf<Integer>;
   lPrevious: TOnAsyncError;
   lScheduler: IEventNexusScheduler;
-  lHandler: TmaxProcOf<Integer>;
 begin
   lScheduler := maxGetAsyncScheduler;
   lBus := maxBus;
   lBus.Clear;
-  lDone := TEvent.Create(nil, True, False, '');
-  lHits := 0;
-  lErrors := 0;
-  lLast := 0;
-  lElapsed := 0;
-  lThread := 0;
+  lProbe := TFallbackProbe.Create;
+  lProbe.Fail := aFail;
+  lProbe.Done := TEvent.Create(nil, True, False, '');
   lPrevious := gAsyncError;
   try
     maxSetAsyncScheduler(TDelayedSubmitFailsScheduler.Create);
-    maxSetAsyncErrorHandler(
-      procedure(const aTopic: string; const aError: Exception)
-      begin
-        TInterlocked.Increment(lErrors);
-        lDone.SetEvent;
-      end);
-    lHandler :=
-      procedure(const aValue: Integer)
-      begin
-        lThread := TThread.CurrentThread.ThreadID;
-        lElapsed := lWatch.ElapsedMilliseconds;
-        TInterlocked.Increment(lHits);
-        lLast := aValue;
-        if aFail then
-          raise Exception.Create('expected coalesced failure');
-        lDone.SetEvent;
-      end;
+    maxSetAsyncErrorHandler(lProbe.OnError);
+    lHandler := lProbe.Receive;
     lOld := maxBusObj(lBus).Subscribe<Integer>(lHandler);
     maxBusObj(lBus).EnableCoalesceOf<Integer>(
       function(const aValue: Integer): string
       begin
         Result := 'one';
       end, 80000);
-    lWatch := TStopwatch.StartNew;
+    lProbe.Watch := TStopwatch.StartNew;
     maxBusObj(lBus).Post<Integer>(1);
     if aClear then
     begin
@@ -77,12 +85,12 @@ begin
       lFresh := maxBusObj(lBus).Subscribe<Integer>(lHandler);
     end;
     maxBusObj(lBus).Post<Integer>(2);
-    Check(lDone.WaitFor(5000) = wrSignaled);
-    Check(lThread <> TThread.CurrentThread.ThreadID, 'Fallback ran inline');
-    Check(lElapsed >= 70, 'Positive delay was lost');
-    CheckEquals(1, lHits);
-    CheckEquals(2, lLast);
-    CheckEquals(Ord(aFail), lErrors);
+    Check(lProbe.Done.WaitFor(5000) = wrSignaled);
+    Check(lProbe.Thread <> TThread.CurrentThread.ThreadID, 'Fallback ran inline');
+    Check(lProbe.Elapsed >= 70, 'Positive delay was lost');
+    CheckEquals(1, lProbe.Hits);
+    CheckEquals(2, lProbe.Last);
+    CheckEquals(Ord(aFail), lProbe.Errors);
   finally
     if lFresh <> nil then
       lFresh.WaitAndUnsubscribe(5000);
@@ -92,7 +100,8 @@ begin
     maxSetAsyncErrorHandler(lPrevious);
     maxSetAsyncScheduler(lScheduler);
     lBus.Clear;
-    lDone.Free;
+    lProbe.Done.Free;
+    lProbe.Free;
   end;
 end;
 

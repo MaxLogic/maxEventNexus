@@ -229,7 +229,7 @@ var
   lBus: ImaxBus;
   lPolicy: TmaxQueuePolicy;
   lCount, lHits: Integer;
-  s1, s2, s3: ImaxSubscription;
+  lSubs: array[1..3] of ImaxSubscription;
   lCallback: TmaxProcOf<IIntEvent>;
 begin
   lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
@@ -252,17 +252,17 @@ begin
     begin
       Inc(lHits);
     end;
-  s1 := maxBusObj(lBus).Subscribe<IIntEvent>(lCallback);
-  s2 := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(lCallback);
-  s3 := lBus.SubscribeNamed('signal',
+  lSubs[1] := maxBusObj(lBus).Subscribe<IIntEvent>(lCallback);
+  lSubs[2] := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(lCallback);
+  lSubs[3] := lBus.SubscribeNamed('signal',
     procedure
     begin
       Inc(lHits);
     end);
   CheckEquals(3, lHits);
-  s1.Unsubscribe;
-  s2.Unsubscribe;
-  s3.Unsubscribe;
+  lSubs[1].Unsubscribe;
+  lSubs[2].Unsubscribe;
+  lSubs[3].Unsubscribe;
   lBus.Clear;
   CheckEquals(1, lCount);
 end;

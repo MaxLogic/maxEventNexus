@@ -101,11 +101,29 @@ begin
   end;
 end;
 
+procedure PostMixedTopics(const aBus: ImaxBus);
+begin
+  RunTogether(
+    procedure
+    var
+      i: Integer;
+    begin
+      for i := 1 to 500 do
+      begin
+        maxBusObj(aBus).PostGuidOf<IFirstEvent>(nil);
+        maxBusObj(aBus).Post<Integer>(42);
+        maxBusObj(aBus).PostGuidOf<ISecondEvent>(nil);
+        maxBusObj(aBus).Post<string>('event');
+        maxBusObj(aBus).PostGuidOf<ISecondEvent>(nil);
+      end;
+    end);
+end;
+
 procedure TTestTopicLookup.ConcurrentTypedAndGuidPostsStayOnTopic;
 var
   lBus: ImaxBus;
   lFirst, lSecond, lInt, lText, lWrong: Integer;
-  s1, s2, s3, s4: ImaxSubscription;
+  lSubs: array[1..4] of ImaxSubscription;
 begin
   lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
   lFirst := 0;
@@ -113,24 +131,24 @@ begin
   lInt := 0;
   lText := 0;
   lWrong := 0;
-  s1 := maxBusObj(lBus).SubscribeGuidOf<IFirstEvent>(
+  lSubs[1] := maxBusObj(lBus).SubscribeGuidOf<IFirstEvent>(
     procedure(const aValue: IFirstEvent)
     begin
       TInterlocked.Increment(lFirst);
     end);
-  s2 := maxBusObj(lBus).SubscribeGuidOf<ISecondEvent>(
+  lSubs[2] := maxBusObj(lBus).SubscribeGuidOf<ISecondEvent>(
     procedure(const aValue: ISecondEvent)
     begin
       TInterlocked.Increment(lSecond);
     end);
-  s3 := maxBusObj(lBus).Subscribe<Integer>(
+  lSubs[3] := maxBusObj(lBus).Subscribe<Integer>(
     procedure(const aValue: Integer)
     begin
       if aValue <> 42 then
         TInterlocked.Increment(lWrong);
       TInterlocked.Increment(lInt);
     end);
-  s4 := maxBusObj(lBus).Subscribe<string>(
+  lSubs[4] := maxBusObj(lBus).Subscribe<string>(
     procedure(const aValue: string)
     begin
       if aValue <> 'event' then
@@ -138,30 +156,17 @@ begin
       TInterlocked.Increment(lText);
     end);
   try
-    RunTogether(
-      procedure
-      var
-        i: Integer;
-      begin
-        for i := 1 to 500 do
-        begin
-          maxBusObj(lBus).PostGuidOf<IFirstEvent>(nil);
-          maxBusObj(lBus).Post<Integer>(42);
-          maxBusObj(lBus).PostGuidOf<ISecondEvent>(nil);
-          maxBusObj(lBus).Post<string>('event');
-          maxBusObj(lBus).PostGuidOf<ISecondEvent>(nil);
-        end;
-      end);
+    PostMixedTopics(lBus);
     CheckEquals(4000, lFirst);
     CheckEquals(8000, lSecond);
     CheckEquals(4000, lInt);
     CheckEquals(4000, lText);
     CheckEquals(0, lWrong);
   finally
-    s1.Unsubscribe;
-    s2.Unsubscribe;
-    s3.Unsubscribe;
-    s4.Unsubscribe;
+    lSubs[1].Unsubscribe;
+    lSubs[2].Unsubscribe;
+    lSubs[3].Unsubscribe;
+    lSubs[4].Unsubscribe;
   end;
 end;
 

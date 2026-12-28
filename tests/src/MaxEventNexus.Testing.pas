@@ -3,9 +3,17 @@ unit MaxEventNexus.Testing;
 interface
 
 uses
-  SysUtils, System.Rtti, System.TypInfo, DUnitX.TestFramework;
+  System.Classes, System.Rtti, System.SyncObjs, System.SysUtils, System.TypInfo,
+  DUnitX.TestFramework;
 
 type
+  TTestGate = class
+  public
+    Started, Release, Done: TEvent;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
   // The legacy runner discovers published methods on every descendant.
   {$M+}
   TmaxTestCase = class
@@ -23,7 +31,46 @@ type
 
 procedure RunPublishedTests(const aSuiteName: string; const aCases: array of TmaxTestCaseClass);
 
+function NewTestWorker(const aWork: TProc): TThread;
+procedure RunTestWorker(const aWork: TProc);
+
 implementation
+
+constructor TTestGate.Create;
+begin
+  inherited Create;
+  Started := TEvent.Create(nil, True, False, '');
+  Release := TEvent.Create(nil, True, False, '');
+  Done := TEvent.Create(nil, True, False, '');
+end;
+
+destructor TTestGate.Destroy;
+begin
+  Done.Free;
+  Release.Free;
+  Started.Free;
+  inherited;
+end;
+
+function NewTestWorker(const aWork: TProc): TThread;
+begin
+  Result := TThread.CreateAnonymousThread(aWork);
+  Result.FreeOnTerminate := False;
+end;
+
+procedure RunTestWorker(const aWork: TProc);
+var
+  lWorker: TThread;
+begin
+  lWorker := NewTestWorker(aWork);
+  try
+    lWorker.Start;
+    lWorker.WaitFor;
+    Assert.IsTrue(lWorker.FatalException = nil, 'Test worker failed');
+  finally
+    lWorker.Free;
+  end;
+end;
 
 procedure TmaxTestCase.Check(aCondition: Boolean; const aMsg: string);
 begin

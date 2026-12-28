@@ -86,15 +86,13 @@ end;
 procedure TTestBusLifetime.DelayedAndCoalescedTeardown;
 var
   lBus: ImaxBus;
-  lHeld: THeldScheduler;
   lScheduler: IEventNexusScheduler;
   lDestroyed, lHits: Integer;
   lDelay, lLong: ImaxDelayedPost;
   lSub: ImaxSubscription;
 begin
   lHits := 0;
-  lHeld := THeldScheduler.Create;
-  lScheduler := lHeld;
+  lScheduler := THeldScheduler.Create;
   CreateBus(lBus, lScheduler, lDestroyed);
   lSub := maxBusObj(lBus).Subscribe<Integer>(
     procedure(const aValue: Integer)
@@ -109,13 +107,13 @@ begin
   maxBusObj(lBus).Post<Integer>(1);
   lDelay := maxBusObj(lBus).PostDelayed<Integer>(2, 20);
   lLong := lBus.PostDelayedNamed('late', High(Cardinal));
-  CheckEquals(3, lHeld.Queue.Count);
+  CheckEquals(3, (lScheduler as THeldScheduler).Queue.Count);
   lBus := nil;
   CheckEquals(1, lDestroyed);
   Check(not lSub.IsActive);
   Check(not lDelay.IsPending);
   Check(not lLong.Cancel);
-  lHeld.Drain;
+  (lScheduler as THeldScheduler).Drain;
   Check(not lDelay.Cancel);
   Check(not lLong.IsPending);
   CheckEquals(0, lHits);
@@ -132,40 +130,38 @@ end;
 procedure TTestBusLifetime.MailboxAndScheduledTeardown;
 var
   lBus, lPeer: ImaxBus;
-  lHeld: THeldScheduler;
   lScheduler: IEventNexusScheduler;
   lMailbox: ImaxMailbox;
   lHits, lReleased, lDestroyed: Integer;
-  s1, s2, s3, s4, s5: ImaxSubscription;
+  lSubs: array[1..5] of ImaxSubscription;
 begin
   lHits := 0;
   lReleased := 0;
-  lHeld := THeldScheduler.Create;
-  lScheduler := lHeld;
+  lScheduler := THeldScheduler.Create;
   lMailbox := TmaxMailbox.Create;
   CreateBus(lBus, lScheduler, lDestroyed);
   lPeer := TmaxBus.Create(lScheduler);
-  s1 := maxBusObj(lBus).SubscribeIn<IInterface>(lMailbox,
+  lSubs[1] := maxBusObj(lBus).SubscribeIn<IInterface>(lMailbox,
     procedure(const aValue: IInterface)
     begin
       Inc(lHits, 10);
     end);
-  s2 := maxBusObj(lBus).Subscribe<IInterface>(
+  lSubs[2] := maxBusObj(lBus).Subscribe<IInterface>(
     procedure(const aValue: IInterface)
     begin
       Inc(lHits, 10);
     end, Async);
-  s3 := maxBusObj(lBus).SubscribeNamedIn('test', lMailbox,
+  lSubs[3] := maxBusObj(lBus).SubscribeNamedIn('test', lMailbox,
     procedure
     begin
       Inc(lHits, 10);
     end);
-  s4 := maxBusObj(lBus).SubscribeNamedWildcard('t*',
+  lSubs[4] := maxBusObj(lBus).SubscribeNamedWildcard('t*',
     procedure
     begin
       Inc(lHits, 10);
     end, Async);
-  s5 := maxBusObj(lPeer).SubscribeNamedIn('test', lMailbox,
+  lSubs[5] := maxBusObj(lPeer).SubscribeNamedIn('test', lMailbox,
     procedure
     begin
       Inc(lHits);
@@ -174,15 +170,15 @@ begin
   lBus.PostNamed('test');
   lPeer.PostNamed('test');
   CheckEquals(3, lMailbox.PendingCount);
-  CheckEquals(2, lHeld.Queue.Count);
+  CheckEquals(2, (lScheduler as THeldScheduler).Queue.Count);
   lBus := nil;
   CheckEquals(1, lDestroyed);
-  Check(not (s1.IsActive or s2.IsActive or s3.IsActive or s4.IsActive));
-  lHeld.Drain;
+  Check(not (lSubs[1].IsActive or lSubs[2].IsActive or lSubs[3].IsActive or lSubs[4].IsActive));
+  (lScheduler as THeldScheduler).Drain;
   CheckEquals(1, lMailbox.PumpAll);
   CheckEquals(1, lReleased);
   CheckEquals(1, lHits);
-  Check(s5.IsActive);
+  Check(lSubs[5].IsActive);
   lMailbox.Close;
 end;
 
@@ -281,63 +277,55 @@ end;
 procedure TTestBusLifetime.ManualCloseWaitsForRunningCallback;
 var
   lBus: TmaxBus;
-  lHeld: THeldScheduler;
   lScheduler: IEventNexusScheduler;
   lSub: ImaxSubscription;
-  lEntered, lRelease, lClosed: TEvent;
+  lGate: TTestGate;
   lWorker, lCloser: TThread;
   lDeadline: UInt64;
 begin
-  lHeld := THeldScheduler.Create;
-  lScheduler := lHeld;
+  lScheduler := THeldScheduler.Create;
   lBus := TmaxBus.Create(lScheduler);
-  lEntered := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
-  lClosed := TEvent.Create(nil, True, False, '');
+  lGate := TTestGate.Create;
   lCloser := nil;
   lWorker := nil;
   try
     lSub := lBus.SubscribeNamed('busy',
       procedure
       begin
-        lEntered.SetEvent;
-        lRelease.WaitFor(15000);
+        lGate.Started.SetEvent;
+        lGate.Release.WaitFor(15000);
       end, Async);
     lBus.PostNamed('busy');
-    lWorker := TThread.CreateAnonymousThread(
+    lWorker := NewTestWorker(
       procedure
       begin
-        lHeld.Drain;
+        (lScheduler as THeldScheduler).Drain;
       end);
-    lWorker.FreeOnTerminate := False;
     lWorker.Start;
-    Check(lEntered.WaitFor(5000) = wrSignaled);
-    lCloser := TThread.CreateAnonymousThread(
+    Check(lGate.Started.WaitFor(5000) = wrSignaled);
+    lCloser := NewTestWorker(
       procedure
       begin
         lBus.Free;
-        lClosed.SetEvent;
+        lGate.Done.SetEvent;
       end);
-    lCloser.FreeOnTerminate := False;
     lCloser.Start;
     lDeadline := TThread.GetTickCount64 + 5000;
     while lSub.IsActive and (TThread.GetTickCount64 < lDeadline) do
       TThread.Yield;
     Check(not lSub.IsActive);
-    Check(lClosed.WaitFor(200) = wrTimeout, 'Free returned while the worker was held');
-    lRelease.SetEvent;
-    Check(lClosed.WaitFor(5000) = wrSignaled);
+    Check(lGate.Done.WaitFor(200) = wrTimeout, 'Free returned while the worker was held');
+    lGate.Release.SetEvent;
+    Check(lGate.Done.WaitFor(5000) = wrSignaled);
     lWorker.WaitFor;
     Check(lWorker.FatalException = nil);
   finally
-    lRelease.SetEvent;
+    lGate.Release.SetEvent;
     lWorker.Free;
     if lCloser = nil then
       lBus.Free;
     lCloser.Free;
-    lEntered.Free;
-    lRelease.Free;
-    lClosed.Free;
+    lGate.Free;
   end;
 end;
 

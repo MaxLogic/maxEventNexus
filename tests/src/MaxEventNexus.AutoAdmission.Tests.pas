@@ -246,14 +246,25 @@ begin
   end;
 end;
 
+procedure BoundAutoTopics(const aBus: ImaxBus; const aName: string);
+var
+  lPolicy: TmaxQueuePolicy;
+begin
+  lPolicy := Default(TmaxQueuePolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := DropNewest;
+  maxBusObj(aBus).SetPolicyNamed(aName, lPolicy);
+  maxBusObj(aBus).SetPolicyGuidOf<IIntEvent>(lPolicy);
+end;
+
 procedure TTestAutoAdmission.OtherFamiliesRejectTogether;
 const
   cName = 'auto.admission';
 var
   lBus: ImaxBus;
   lTarget: TAutoProbe;
-  lPolicy, lOldNamed, lOldGuid: TmaxQueuePolicy;
-  s1, s2: ImaxSubscription;
+  lOldNamed, lOldGuid: TmaxQueuePolicy;
+  lSubs: array[1..2] of ImaxSubscription;
   lNamed, lGuid: Integer;
 begin
   lBus := maxBus;
@@ -265,7 +276,7 @@ begin
   lTarget := TAutoProbe.Create;
   try
     AutoSubscribe(lTarget);
-    s1 := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
+    lSubs[1] := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
       procedure(const aValue: Integer)
       begin
         lNamed := lNamed * 10 + aValue;
@@ -275,7 +286,7 @@ begin
           maxBusObj(lBus).PostNamedOf<Integer>(cName, 3);
         end;
       end);
-    s2 := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+    lSubs[2] := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
       procedure(const aValue: IIntEvent)
       begin
         lGuid := lGuid * 10 + aValue.GetValue;
@@ -285,11 +296,7 @@ begin
           maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(3));
         end;
       end);
-    lPolicy := Default(TmaxQueuePolicy);
-    lPolicy.MaxDepth := 1;
-    lPolicy.Overflow := DropNewest;
-    maxBusObj(lBus).SetPolicyNamed(cName, lPolicy);
-    maxBusObj(lBus).SetPolicyGuidOf<IIntEvent>(lPolicy);
+    BoundAutoTopics(lBus, cName);
     maxBusObj(lBus).PostNamedOf<Integer>(cName, 1);
     maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(1));
     CheckEquals(12, lNamed);
@@ -299,8 +306,8 @@ begin
     CheckEquals(2, lTarget.NamedValue);
     CheckEquals(2, lTarget.GuidValue);
   finally
-    s1 := nil;
-    s2 := nil;
+    lSubs[1] := nil;
+    lSubs[2] := nil;
     AutoUnsubscribe(lTarget);
     lTarget.Free;
     maxBusObj(lBus).SetPolicyNamed(cName, lOldNamed);

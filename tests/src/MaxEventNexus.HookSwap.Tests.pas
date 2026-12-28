@@ -85,50 +85,45 @@ var
   lBus: ImaxBus;
   lSub: ImaxSubscription;
   lPrevious: IEventNexusScheduler;
-  lStarted, lRelease, lDestroyed: TEvent;
+  lGate: TTestGate;
   lThread: TThread;
   lHits: Integer;
 begin
   lHits := 0;
   lBus := maxBus;
   lPrevious := maxGetAsyncScheduler;
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
-  lDestroyed := TEvent.Create(nil, True, False, '');
+  lGate := TTestGate.Create;
   try
-    InstallGate(lStarted, lRelease, lDestroyed);
+    InstallGate(lGate.Started, lGate.Release, lGate.Done);
     lSub := lBus.SubscribeNamed('swap',
       procedure
       begin
         TInterlocked.Increment(lHits);
       end, TmaxDelivery.Async);
-    lThread := TThread.CreateAnonymousThread(
+    lThread := NewTestWorker(
       procedure
       begin
         lBus.PostNamed('swap');
       end);
-    lThread.FreeOnTerminate := False;
     try
       lThread.Start;
-      Check(lStarted.WaitFor(5000) = wrSignaled);
+      Check(lGate.Started.WaitFor(5000) = wrSignaled);
       maxSetAsyncScheduler(TSwapScheduler.Create);
-      Check(lDestroyed.WaitFor(0) = wrTimeout, 'Scheduler released inside RunAsync');
-      lRelease.SetEvent;
+      Check(lGate.Done.WaitFor(0) = wrTimeout, 'Scheduler released inside RunAsync');
+      lGate.Release.SetEvent;
       lThread.WaitFor;
       Check(lThread.FatalException = nil);
-      Check(lDestroyed.WaitFor(5000) = wrSignaled);
+      Check(lGate.Done.WaitFor(5000) = wrSignaled);
       lBus.PostNamed('swap');
       CheckEquals(2, lHits);
     finally
-      lRelease.SetEvent;
+      lGate.Release.SetEvent;
       lThread.Free;
     end;
   finally
     lSub := nil;
     maxSetAsyncScheduler(lPrevious);
-    lStarted.Free;
-    lRelease.Free;
-    lDestroyed.Free;
+    lGate.Free;
   end;
 end;
 
@@ -140,12 +135,22 @@ begin
     maxSetAsyncScheduler(CreateMaxAsyncScheduler);
 end;
 
+procedure DrainSubscriptions(const aSubs: array of ImaxSubscription);
+var
+  lSub: ImaxSubscription;
+begin
+  for lSub in aSubs do
+    if (lSub <> nil) and not lSub.WaitAndUnsubscribe(5000) then
+      raise Exception.Create('Handler did not finish during scheduler swap');
+end;
+
 procedure TTestHookSwap.ReplaceOnWorker(aUsePool: Boolean);
 var
   lBus: ImaxBus;
   lPrevious: IEventNexusScheduler;
-  lFirst, lSecond: ImaxSubscription;
-  lSubmitted, lStarted, lRelease, lDone: TEvent;
+  lSubs: array[1..2] of ImaxSubscription;
+  lSubmitted: TEvent;
+  lGate: TTestGate;
   lHits, lTimedOut: Integer;
 begin
   lHits := 0;
@@ -153,54 +158,47 @@ begin
   lBus := maxBus;
   lBus.Clear;
   lPrevious := maxGetAsyncScheduler;
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
+  lGate := TTestGate.Create;
   lSubmitted := TEvent.Create(nil, True, False, '');
-  lDone := TEvent.Create(nil, True, False, '');
   try
     InstallWorker(aUsePool);
-    lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
       procedure(const aValue: Integer)
       begin
         if (aValue = 1) and (lSubmitted.WaitFor(10000) <> wrSignaled) then
           TInterlocked.Increment(lTimedOut);
         TInterlocked.Increment(lHits);
       end, Async);
-    lSecond := maxBusObj(lBus).Subscribe<Integer>(
+    lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
       procedure(const aValue: Integer)
       begin
         TInterlocked.Increment(lHits);
         if aValue = 1 then
         begin
-          lStarted.SetEvent;
-          if lRelease.WaitFor(10000) <> wrSignaled then
+          lGate.Started.SetEvent;
+          if lGate.Release.WaitFor(10000) <> wrSignaled then
             TInterlocked.Increment(lTimedOut);
         end else begin
-          lDone.SetEvent;
+          lGate.Done.SetEvent;
         end;
       end, Background);
     maxBusObj(lBus).Post<Integer>(1);
     lSubmitted.SetEvent;
-    Check(lStarted.WaitFor(5000) = wrSignaled, 'Background handler did not start');
+    Check(lGate.Started.WaitFor(5000) = wrSignaled, 'Background handler did not start');
     maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
     maxBusObj(lBus).Post<Integer>(2);
-    lRelease.SetEvent;
-    Check(lDone.WaitFor(5000) = wrSignaled, 'Second batch stalled during worker shutdown');
+    lGate.Release.SetEvent;
+    Check(lGate.Done.WaitFor(5000) = wrSignaled, 'Second batch stalled during worker shutdown');
     CheckEquals(0, lTimedOut, 'Replacement waited on the held worker');
     CheckEquals(4, lHits);
   finally
-    lRelease.SetEvent;
+    lGate.Release.SetEvent;
     lSubmitted.SetEvent;
-    if lFirst <> nil then
-      lFirst.WaitAndUnsubscribe(5000);
-    if lSecond <> nil then
-      lSecond.WaitAndUnsubscribe(5000);
+    DrainSubscriptions(lSubs);
     maxSetAsyncScheduler(lPrevious);
     lBus.Clear;
-    lStarted.Free;
-    lRelease.Free;
+    lGate.Free;
     lSubmitted.Free;
-    lDone.Free;
   end;
 end;
 
