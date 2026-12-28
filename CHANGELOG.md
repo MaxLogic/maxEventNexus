@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Add an optional maxCron callback and a runnable interval and cron plan sample. (NEXUS-1193)
 - Add ImaxSubscription.WaitAndUnsubscribe(timeoutMs) and suppress queued callbacks after unsubscribe. Rebuild consumers for the new interface ID. (NEXUS-1192)
 - Cancel unstarted deferred deliveries on Clear and isolate the next batch from old completions. (NEXUS-1179)
 - Isolate mailbox coalescing by subscription even when independent buses share a receiver. (NEXUS-1174)

@@ -2,6 +2,7 @@
 
 ## What's new
 
+- [Schedule recurring named posts](#recurring-posts-with-maxcron) with the optional maxCron bridge.
 - A subscription can now wait for running handlers during [receiver shutdown](#receiver-shutdown).
 - Independent buses can share a coalescing mailbox without replacing one another's events.
 - Concurrent GUID posts keep the correct topic. Clearing a bus cancels deferred work that has yet to start.
@@ -208,6 +209,32 @@ Policy behavior:
 - `Strict`: raises `EmaxMainThreadRequired`.
 - `DegradeToAsync`: reroutes `Main` delivery to scheduler async path.
 - `DegradeToPosting`: runs handler on posting thread.
+
+## Recurring posts with maxCron
+
+The optional [CronSample](samples/CronSample.dpr) uses maxCron 2.3 (tested
+with 9f71611). Set the environment variable `MaxCronRoot` to the directory
+containing `maxCron.pas`. The sample defaults to `..\..\maxCron\maxCron`
+relative to its project file. Ordinary EventNexus projects need no maxCron units.
+
+```bat
+build-delphi.bat samples\CronSample.dproj -config Release -platform Win32
+samples\CronSample.exe
+```
+
+Add `maxLogic.EventNexus.Cron` to your project, then bind the schedule to a bus.
+
+```pascal
+lCron.AddInterval('poll', 500, CronPost(lBus, 'jobs.poll')).Run;
+lCron.Add('nightly', '0 2 * * *', CronPost(lBus, 'jobs.nightly')).Run;
+```
+
+The callback retains the supplied bus and posts on the maxCron callback thread.
+Subscribers choose their normal EventNexus delivery mode. Use a mailbox or Main
+for thread-affine work. Keep subscription handles alive. Stop individual events
+with `Stop`. From outside callbacks, check that `Shutdown(5000, spWait)` succeeds
+before freeing the scheduler. Then drain or discard pending bus work and stop
+receivers. Scheduler shutdown alone does not drain EventNexus queues.
 
 ## Delayed posting
 
