@@ -428,6 +428,18 @@ type
   end;
 
   TTestMailbox = class(TmaxTestCase)
+  private
+    type
+      TAdmissionProbe = record
+        Bus: ImaxBus;
+        Delivered: TEvent;
+        PrimaryMailbox: ImaxMailbox;
+        PrimaryValues: TList<Integer>;
+      end;
+      TAdmissionCheck = reference to procedure(const aProbe: TAdmissionProbe);
+  private
+    procedure CheckDelayedAdmission(const aName: TmaxString; const aPolicy: TmaxMailboxPolicy;
+      const aCheck: TAdmissionCheck);
   published
     procedure MailboxDirectPostRunsOnOwnerThread;
     procedure MailboxOverflowBlockWaitsForCapacity;
@@ -2261,87 +2273,71 @@ end;
 
 { TTestMetricsConcurrent }
 
-procedure TTestMetricsConcurrent.TotalsReadWhilePostingAndCreatingTopics; //FI:C103 Test scenario keeps thread handles/events explicit for teardown safety.
+procedure TTestMetricsConcurrent.TotalsReadWhilePostingAndCreatingTopics;
 const
   cPostThreads = 4;
   cPostsPerThread = 25000;
   cCreateNamedTopics = 250;
   cReadIterations = 3000;
+type
+  TMetricEvents = record
+    Start, ReaderDone, CreateDone: TEvent;
+    PostDone: TArray<TEvent>;
+  end;
 var
   lBus: ImaxBus;
-  lStart, lReaderDone, lCreateDone: TEvent;
-  lPostDone: array of TEvent;
+  lEvents: TMetricEvents;
   lPostThreads: array of TMetricPostThread;
   lReader: TMetricReadThread;
   lCreator: TMetricNamedTopicCreateThread;
   lSub: ImaxSubscription;
-  lExpected: UInt64;
-  lTotals: TmaxTopicStats;
-  lTypedStats: TmaxTopicStats;
   i: integer;
-begin
-  lBus := maxBus;
-  lBus.Clear;
-  lReader := nil;
-  lCreator := nil;
 
-  {$IFDEF max_FPC}
-  lSub := lBus.Subscribe<TMetricEvent>(
-    procedure(const aValue: TMetricEvent)
-    begin
-    end,
-    TmaxDelivery.Posting);
-  {$ELSE}
-  lSub := maxBusObj(lBus).Subscribe<TMetricEvent>(
-    procedure(const aValue: TMetricEvent)
-    begin
-    end,
-    TmaxDelivery.Posting);
-  {$ENDIF}
-
-  lStart := TEvent.Create(nil, True, False, '');
-  lReaderDone := TEvent.Create(nil, True, False, '');
-  lCreateDone := TEvent.Create(nil, True, False, '');
-  try
-    SetLength(lPostDone, cPostThreads);
-    SetLength(lPostThreads, cPostThreads);
-    for i := 0 to cPostThreads - 1 do
-    begin
-      lPostDone[i] := TEvent.Create(nil, True, False, '');
-      lPostThreads[i] := TMetricPostThread.Create(lBus, lStart, lPostDone[i], cPostsPerThread);
-      lPostThreads[i].Start;
-    end;
-
-    lReader := TMetricReadThread.Create(lBus, lStart, lReaderDone, cReadIterations);
-    lReader.Start;
-
-    lCreator := TMetricNamedTopicCreateThread.Create(lBus, lStart, lCreateDone, cCreateNamedTopics);
-    lCreator.Start;
-
-    lStart.SetEvent;
-
-    for i := 0 to High(lPostDone) do
-      Check(lPostDone[i].WaitFor(10000) = wrSignaled, 'post thread timed out');
-    Check(lCreateDone.WaitFor(10000) = wrSignaled, 'creator thread timed out');
-    Check(lReaderDone.WaitFor(10000) = wrSignaled, 'reader thread timed out');
-
+  procedure VerifyTotals;
+  var
+    lExpected: UInt64;
+    lTotals: TmaxTopicStats;
+    lTypedStats: TmaxTopicStats;
+  begin
     lExpected := UInt64(cPostThreads) * UInt64(cPostsPerThread);
-    {$IFDEF max_FPC}
-    lTypedStats := (lBus as ImaxBusMetrics).GetStatsFor<TMetricEvent>;
-    lTotals := (lBus as ImaxBusMetrics).GetTotals;
-    {$ELSE}
     lTypedStats := maxBusObj(lBus).GetStatsFor<TMetricEvent>;
     lTotals := maxBusObj(lBus).GetTotals;
-    {$ENDIF}
 
     Check(lTypedStats.PostsTotal >= lExpected, 'typed PostsTotal mismatch');
     Check(lTypedStats.DeliveredTotal >= lExpected, 'typed DeliveredTotal mismatch');
     Check(lTypedStats.ExceptionsTotal = 0, 'typed ExceptionsTotal mismatch');
     Check(lTotals.PostsTotal >= lExpected, 'totals PostsTotal mismatch');
     Check(lTotals.DeliveredTotal >= lExpected, 'totals DeliveredTotal mismatch');
-  finally
-    if lStart <> nil then
-      lStart.SetEvent; // fail-safe: unblock worker threads on early failures
+  end;
+
+  procedure StartWorkers;
+  var
+    i: Integer;
+  begin
+    SetLength(lEvents.PostDone, cPostThreads);
+    SetLength(lPostThreads, cPostThreads);
+    for i := 0 to cPostThreads - 1 do
+    begin
+      lEvents.PostDone[i] := TEvent.Create(nil, True, False, '');
+      lPostThreads[i] := TMetricPostThread.Create(lBus, lEvents.Start, lEvents.PostDone[i], cPostsPerThread);
+      lPostThreads[i].Start;
+    end;
+
+    lReader := TMetricReadThread.Create(lBus, lEvents.Start, lEvents.ReaderDone, cReadIterations);
+    lReader.Start;
+
+    lCreator := TMetricNamedTopicCreateThread.Create(lBus, lEvents.Start, lEvents.CreateDone, cCreateNamedTopics);
+    lCreator.Start;
+
+    lEvents.Start.SetEvent;
+  end;
+
+  procedure JoinAndRelease;
+  var
+    i: Integer;
+  begin
+    if lEvents.Start <> nil then
+      lEvents.Start.SetEvent; // fail-safe: unblock worker threads on early failures
     if lCreator <> nil then
       lCreator.WaitFor;
     if lReader <> nil then
@@ -2357,44 +2353,58 @@ begin
     for i := 0 to High(lPostThreads) do
       if lPostThreads[i] <> nil then
         lPostThreads[i].Free;
-    for i := 0 to High(lPostDone) do
-      if lPostDone[i] <> nil then
-        lPostDone[i].Free;
+    for i := 0 to High(lEvents.PostDone) do
+      if lEvents.PostDone[i] <> nil then
+        lEvents.PostDone[i].Free;
+  end;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lReader := nil;
+  lCreator := nil;
+
+  lSub := maxBusObj(lBus).Subscribe<TMetricEvent>(
+    procedure(const aValue: TMetricEvent)
+    begin
+    end,
+    TmaxDelivery.Posting);
+
+  lEvents.Start := TEvent.Create(nil, True, False, '');
+  lEvents.ReaderDone := TEvent.Create(nil, True, False, '');
+  lEvents.CreateDone := TEvent.Create(nil, True, False, '');
+  try
+    StartWorkers;
+    for i := 0 to High(lEvents.PostDone) do
+      Check(lEvents.PostDone[i].WaitFor(10000) = wrSignaled, 'post thread timed out');
+    Check(lEvents.CreateDone.WaitFor(10000) = wrSignaled, 'creator thread timed out');
+    Check(lEvents.ReaderDone.WaitFor(10000) = wrSignaled, 'reader thread timed out');
+
+    VerifyTotals;
+
+  finally
+    JoinAndRelease;
     lSub := nil;
-    lCreateDone.Free;
-    lReaderDone.Free;
-    lStart.Free;
+    lEvents.CreateDone.Free;
+    lEvents.ReaderDone.Free;
+    lEvents.Start.Free;
   end;
 end;
 
-procedure TTestMetricsConcurrent.StatsReadsAreSafeDuringTopicPublish; //FI:C103 Test scenario keeps queue, metrics, and thread state explicit for race coverage.
+procedure TTestMetricsConcurrent.StatsReadsAreSafeDuringTopicPublish;
 const
   cTopicCount = 300;
   cReadIterations = 4000;
 var
   lBus: ImaxBus;
-  lBusObj: TmaxBus;
   lQueues: ImaxBusQueues;
   lMetrics: ImaxBusMetrics;
   lPolicy: TmaxQueuePolicy;
   lStart: TEvent;
   lWriter: TThread;
   lReader: TThread;
-begin
-  lBus := maxBus;
-  lBus.Clear;
-  lBusObj := maxBusObj(lBus);
-  lQueues := lBus as ImaxBusQueues;
-  lMetrics := lBus as ImaxBusMetrics;
 
-  lPolicy.MaxDepth := 8;
-  lPolicy.Overflow := TmaxOverflow.DropNewest;
-  lPolicy.DeadlineUs := 0;
-
-  lStart := TEvent.Create(nil, True, False, '');
-  lWriter := nil;
-  lReader := nil;
-  try
+  procedure CreateWriter;
+  begin
     lWriter := TThread.CreateAnonymousThread(
       procedure
       var
@@ -2407,11 +2417,14 @@ begin
         begin
           lName := 'metrics_race_' + IntToStr(i);
           lQueues.SetPolicyNamed(lName, lPolicy);
-          lBusObj.PostNamed(lName);
+          maxBusObj(lBus).PostNamed(lName);
         end;
       end);
     lWriter.FreeOnTerminate := False;
+  end;
 
+  procedure CreateReader;
+  begin
     lReader := TThread.CreateAnonymousThread(
       procedure
       var
@@ -2423,32 +2436,46 @@ begin
         begin
           lMetrics.GetTotals;
           lMetrics.GetStatsNamed('metrics_race_' + IntToStr((i mod cTopicCount) + 1));
-          lBusObj.GetStatsFor<TMetricEvent>;
+          maxBusObj(lBus).GetStatsFor<TMetricEvent>;
         end;
       end);
     lReader.FreeOnTerminate := False;
+  end;
 
+  procedure CheckWorker(aWorker: TThread; const aRole: string);
+  var
+    lError: Exception;
+  begin
+    if aWorker.FatalException = nil then
+      Exit;
+    Check(aWorker.FatalException is Exception, aRole + ' failed with non-Exception fatal error');
+    lError := aWorker.FatalException as Exception;
+    Check(False, aRole + ' failed: ' + lError.ClassName + ': ' + lError.Message);
+  end;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lQueues := lBus as ImaxBusQueues;
+  lMetrics := lBus as ImaxBusMetrics;
+
+  lPolicy.MaxDepth := 8;
+  lPolicy.Overflow := TmaxOverflow.DropNewest;
+  lPolicy.DeadlineUs := 0;
+
+  lStart := TEvent.Create(nil, True, False, '');
+  lWriter := nil;
+  lReader := nil;
+  try
+    CreateWriter;
+    CreateReader;
     lWriter.Start;
     lReader.Start;
     lStart.SetEvent;
     lWriter.WaitFor;
     lReader.WaitFor;
 
-    if lWriter.FatalException <> nil then
-    begin
-      if lWriter.FatalException is Exception then
-        Check(False, 'Writer failed: ' + Exception(lWriter.FatalException).ClassName + ': ' + Exception(lWriter.FatalException).Message)
-      else
-        Check(False, 'Writer failed with non-Exception fatal error');
-    end;
-
-    if lReader.FatalException <> nil then
-    begin
-      if lReader.FatalException is Exception then
-        Check(False, 'Reader failed: ' + Exception(lReader.FatalException).ClassName + ': ' + Exception(lReader.FatalException).Message)
-      else
-        Check(False, 'Reader failed with non-Exception fatal error');
-    end;
+    CheckWorker(lWriter, 'Writer');
+    CheckWorker(lReader, 'Reader');
   finally
     lStart.SetEvent;
     if lWriter <> nil then
@@ -3239,172 +3266,135 @@ begin
 end;
 
 procedure TTestMainThreadPolicy.ClearDoesNotRebindMainThreadIdentity;
+type
+  TClearProbe = record
+    Cleared, GoPost: TEvent;
+    BeforeClear, AfterClear: string;
+    GoSignaled, Handled: Boolean;
+  end;
 var
   lBus: ImaxBus;
-  lSubBeforeClear: ImaxSubscription;
-  lSubAfterClear: ImaxSubscription;
-  lCleared: TEvent;
-  lGoPost: TEvent;
+  lSub: ImaxSubscription;
   lWorker: TThread;
-  lRaisedBefore: boolean;
-  lRaisedAfter: boolean;
-  lRaisedClassBefore: string;
-  lRaisedClassAfter: string;
-  lGoSignaled: boolean;
-  lHandled: boolean;
+  lProbe: TClearProbe;
+
+  function SubscribeMain: ImaxSubscription;
+  begin
+    Result := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lProbe.Handled := True;
+      end,
+      TmaxDelivery.Main);
+  end;
+
+  function CreateWorker: TThread;
+  begin
+    Result := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        try
+          maxBusObj(lBus).Post<Integer>(1);
+        except
+          on e: Exception do
+            lProbe.BeforeClear := e.ClassName;
+        end;
+        lBus.Clear;
+        lProbe.Cleared.SetEvent;
+        lProbe.GoSignaled := lProbe.GoPost.WaitFor(5000) = wrSignaled;
+        try
+          maxBusObj(lBus).Post<Integer>(2);
+        except
+          on e: Exception do
+            lProbe.AfterClear := e.ClassName;
+        end;
+      end);
+    Result.FreeOnTerminate := False;
+  end;
 begin
   lBus := maxBus;
   lBus.Clear;
   maxSetMainThreadPolicy(TmaxMainThreadPolicy.Strict);
-  lSubBeforeClear := nil;
-  lSubAfterClear := nil;
+  lProbe := Default(TClearProbe);
   lWorker := nil;
-  lRaisedBefore := False;
-  lRaisedAfter := False;
-  lRaisedClassBefore := '';
-  lRaisedClassAfter := '';
-  lGoSignaled := False;
-  lHandled := False;
-  lCleared := TEvent.Create(nil, True, False, '');
-  lGoPost := TEvent.Create(nil, True, False, '');
+  lProbe.Cleared := TEvent.Create(nil, True, False, '');
+  lProbe.GoPost := TEvent.Create(nil, True, False, '');
   try
-    lWorker := TThread.CreateAnonymousThread(
-      procedure
-      begin
-        try
-          maxBusObj(lBus).Post<integer>(1);
-        except
-          on lException: Exception do
-          begin
-            lRaisedBefore := True;
-            lRaisedClassBefore := lException.ClassName;
-          end;
-        end;
-
-        lBus.Clear;
-        lCleared.SetEvent;
-        lGoSignaled := lGoPost.WaitFor(5000) = wrSignaled;
-        try
-          maxBusObj(lBus).Post<integer>(2);
-        except
-          on lException: Exception do
-          begin
-            lRaisedAfter := True;
-            lRaisedClassAfter := lException.ClassName;
-          end;
-        end;
-      end);
-    lWorker.FreeOnTerminate := False;
-
-    lSubBeforeClear := maxBusObj(lBus).Subscribe<integer>(
-      procedure(const aValue: integer)
-      begin
-        lHandled := True;
-      end,
-      TmaxDelivery.Main);
-
+    lWorker := CreateWorker;
+    lSub := SubscribeMain;
+    Check(lSub.IsActive, 'Expected active Main subscription before worker Clear');
     lWorker.Start;
-    Check(lCleared.WaitFor(5000) = wrSignaled, 'worker clear timed out');
-
-    // Re-subscribe after worker Clear so posting still needs Main dispatch validation.
-    lSubBeforeClear := nil;
-    lSubAfterClear := maxBusObj(lBus).Subscribe<integer>(
-      procedure(const aValue: integer)
-      begin
-        lHandled := True;
-      end,
-      TmaxDelivery.Main);
-
-    // Verify we really have an active Main subscription after Clear.
-    lHandled := False;
-    maxBusObj(lBus).Post<integer>(99);
-    Check(lHandled, 'Expected active Main subscription after worker Clear');
-    lHandled := False;
-
-    lGoPost.SetEvent;
+    Check(lProbe.Cleared.WaitFor(5000) = wrSignaled, 'worker clear timed out');
+    lSub := SubscribeMain;
+    lProbe.Handled := False;
+    maxBusObj(lBus).Post<Integer>(99);
+    Check(lProbe.Handled, 'Expected active Main subscription after worker Clear');
+    lProbe.Handled := False;
+    lProbe.GoPost.SetEvent;
     lWorker.WaitFor;
-
-    Check(lGoSignaled, 'Worker did not receive post-go signal');
-    CheckEquals(Ord(lRaisedBefore), Ord(lRaisedAfter), 'Clear must not change worker/main-thread classification');
-    if lRaisedBefore then
+    Check(lWorker.FatalException = nil, 'Worker failed during Clear');
+    Check(lProbe.GoSignaled, 'Worker did not receive post-go signal');
+    CheckEquals(lProbe.BeforeClear, lProbe.AfterClear, 'Clear must not change worker/main-thread classification');
+    if lProbe.BeforeClear <> '' then
     begin
-      CheckEquals('EmaxMainThreadRequired', lRaisedClassBefore);
-      CheckEquals('EmaxMainThreadRequired', lRaisedClassAfter);
+      CheckEquals('EmaxMainThreadRequired', lProbe.BeforeClear);
+      CheckEquals('EmaxMainThreadRequired', lProbe.AfterClear);
+      Check(not lProbe.Handled, 'Main handler must not execute on worker thread in Strict mode');
     end;
-    if lRaisedAfter then
-      Check(not lHandled, 'Main handler must not execute on worker thread in Strict mode');
   finally
-    if lWorker <> nil then
-      lWorker.Free;
-    lSubAfterClear := nil;
-    lSubBeforeClear := nil;
+    lProbe.GoPost.SetEvent;
+    lWorker.Free;
+    lSub := nil;
     maxSetMainThreadPolicy(TmaxMainThreadPolicy.DegradeToPosting);
-    lGoPost.Free;
-    lCleared.Free;
+    lProbe.GoPost.Free;
+    lProbe.Cleared.Free;
   end;
 end;
 
 procedure TTestHighWaterReset.ResetsAfterDraining;
+const
+  cName = 'highwater';
+  cMetricPrefix = 'HIGHWATER:';
 var
   lBus: ImaxBus;
-  lName: TmaxString;
-  lStarted: TEvent;
-  lRelease: TEvent;
-  lHighEvent: TEvent;
-  lResetEvent: TEvent;
-  lSeenHigh: integer;
-  lSeenReset: integer;
+  lProbe: TNamedQueueBlockProbe;
+  lHighEvent, lResetEvent: TEvent;
+  lSeenHigh, lSeenReset: Integer;
   lSub: ImaxSubscription;
-  t: TNamedPostThread;
-  lMetricPrefix: string;
-  i: integer;
 
-  {$IFDEF max_FPC}
-  procedure Sample(const aName: string; const aStats: TmaxTopicStats);
+  procedure FillAndDrain;
+  var
+    i: Integer;
+    lThread: TNamedPostThread;
   begin
-    if Copy(aName, 1, Length(lMetricPrefix)) <> lMetricPrefix then
-      Exit;
-    if (lSeenHigh = 0) and (aStats.CurrentQueueDepth > 10000) then
-    begin
-      TInterlocked.Exchange(lSeenHigh, 1);
-      lHighEvent.SetEvent;
-    end;
-    if (lSeenHigh <> 0) and (lSeenReset = 0) and (aStats.CurrentQueueDepth <= 5000) then
-    begin
-      TInterlocked.Exchange(lSeenReset, 1);
-      lResetEvent.SetEvent;
+    lThread := TNamedPostThread.Create(lBus, cName, 1);
+    try
+      lThread.Start;
+      Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
+      for i := 2 to 12050 do
+        maxBusObj(lBus).TryPostNamedOf<Integer>(cName, i);
+      Check(lHighEvent.WaitFor(2000) = wrSignaled);
+      lProbe.fRelease.SetEvent;
+      Check(lResetEvent.WaitFor(5000) = wrSignaled);
+      lThread.WaitFor;
+    finally
+      lProbe.fRelease.SetEvent;
+      lThread.Free;
     end;
   end;
-
-  procedure Handler(const aValue: integer);
-  begin
-    if aValue = 1 then
-    begin
-      lStarted.SetEvent;
-      lRelease.WaitFor(5000);
-      Exit;
-    end;
-  end;
-  {$ENDIF}
 begin
   lBus := maxBus;
   lBus.Clear;
-  lName := 'highwater';
-  lMetricPrefix := 'HIGHWATER:';
   lSeenHigh := 0;
   lSeenReset := 0;
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
+  lProbe := TNamedQueueBlockProbe.Create;
   lHighEvent := TEvent.Create(nil, True, False, '');
   lResetEvent := TEvent.Create(nil, True, False, '');
   try
-    {$IFDEF max_FPC}
-    maxSetMetricCallback(@Sample);
-    {$ELSE}
     maxSetMetricCallback(
       procedure(const aName: string; const aStats: TmaxTopicStats)
       begin
-        if Copy(aName, 1, Length(lMetricPrefix)) <> lMetricPrefix then
+        if Copy(aName, 1, Length(cMetricPrefix)) <> cMetricPrefix then
           Exit;
         if (lSeenHigh = 0) and (aStats.CurrentQueueDepth > 10000) then
         begin
@@ -3417,51 +3407,19 @@ begin
           lResetEvent.SetEvent;
         end;
       end);
-    {$ENDIF}
 
-    {$IFDEF max_FPC}
-    lSub := lBus.SubscribeNamedOf<integer>(lName, @Handler, TmaxDelivery.Posting);
-    {$ELSE}
-    lSub := maxBusObj(lBus).SubscribeNamedOf<integer>(lName,
-      procedure(const aValue: integer)
+    lSub := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
+      procedure(const aValue: Integer)
       begin
-        if aValue = 1 then
-        begin
-          lStarted.SetEvent;
-          lRelease.WaitFor(5000);
-          Exit;
-        end;
-      end,
-      TmaxDelivery.Posting);
-    {$ENDIF}
-
-    t := TNamedPostThread.Create(lBus, lName, 1);
-    try
-      t.start;
-      Check(lStarted.WaitFor(2000) = wrSignaled);
-
-      for i := 2 to 12050 do
-        {$IFDEF max_FPC}
-        lBus.TryPostNamedOf<integer>(lName, i);
-        {$ELSE}
-        maxBusObj(lBus).TryPostNamedOf<integer>(lName, i);
-        {$ENDIF}
-
-      Check(lHighEvent.WaitFor(2000) = wrSignaled);
-      lRelease.SetEvent;
-      Check(lResetEvent.WaitFor(5000) = wrSignaled);
-
-      t.WaitFor;
-    finally
-      t.Free;
-    end;
+        lProbe.OnNamed;
+      end, TmaxDelivery.Posting);
+    FillAndDrain;
   finally
     maxSetMetricCallback(nil);
     lSub := nil;
     lResetEvent.Free;
     lHighEvent.Free;
-    lRelease.Free;
-    lStarted.Free;
+    lProbe.Free;
   end;
 end;
 
@@ -3574,87 +3532,40 @@ end;
 procedure TTestAutoSubscribe.InvalidAttributedFormsRaise;
 var
   lAbstract: TAbstractAutoSub;
-  lInvalid: TObject;
-  lRaised: boolean;
+  lRaised: Boolean;
+
+  procedure ExpectInvalid(aTarget: TObject; const aMessage: string);
+  var
+    lRejected: Boolean;
+  begin
+    try
+      lRejected := False;
+      try
+        AutoSubscribe(aTarget);
+      except
+        on EmaxInvalidSubscription do
+          lRejected := True;
+      end;
+      Check(lRejected, aMessage);
+    finally
+      AutoUnsubscribe(aTarget);
+      aTarget.Free;
+    end;
+  end;
 begin
   lAbstract := nil;
   try
     maxBus.Clear;
-
-    lInvalid := TBadAutoSub.Create;
-    try
-      lRaised := False;
-      try
-        AutoSubscribe(lInvalid);
-      except
-        on E: EmaxInvalidSubscription do
-          lRaised := True;
-      end;
-      Check(lRaised, 'Expected multi-parameter attributed method to raise EmaxInvalidSubscription');
-    finally
-      AutoUnsubscribe(lInvalid);
-      lInvalid.Free;
-    end;
-
-    lInvalid := TBadAutoSubClassMethod.Create;
-    try
-      lRaised := False;
-      try
-        AutoSubscribe(lInvalid);
-      except
-        on E: EmaxInvalidSubscription do
-          lRaised := True;
-      end;
-      Check(lRaised, 'Expected attributed class method to raise EmaxInvalidSubscription');
-    finally
-      AutoUnsubscribe(lInvalid);
-      lInvalid.Free;
-    end;
-
-    lInvalid := TBadAutoSubCtor.Create;
-    try
-      lRaised := False;
-      try
-        AutoSubscribe(lInvalid);
-      except
-        on E: EmaxInvalidSubscription do
-          lRaised := True;
-      end;
-      Check(lRaised, 'Expected attributed constructor to raise EmaxInvalidSubscription');
-    finally
-      AutoUnsubscribe(lInvalid);
-      lInvalid.Free;
-    end;
-
-    lInvalid := TBadAutoSubDtor.Create;
-    try
-      lRaised := False;
-      try
-        AutoSubscribe(lInvalid);
-      except
-        on E: EmaxInvalidSubscription do
-          lRaised := True;
-      end;
-      Check(lRaised, 'Expected attributed destructor to raise EmaxInvalidSubscription');
-    finally
-      AutoUnsubscribe(lInvalid);
-      lInvalid.Free;
-    end;
-
-    lInvalid := TRepeatedAutoSub.Create;
-    try
-      lRaised := False;
-      try
-        AutoSubscribe(lInvalid);
-      except
-        on E: EmaxInvalidSubscription do
-          lRaised := True;
-      end;
-      Check(lRaised, 'Expected repeated maxSubscribe attributes to raise EmaxInvalidSubscription');
-    finally
-      AutoUnsubscribe(lInvalid);
-      lInvalid.Free;
-    end;
+    ExpectInvalid(TBadAutoSub.Create,
+      'Expected multi-parameter attributed method to raise EmaxInvalidSubscription');
+    ExpectInvalid(TBadAutoSubClassMethod.Create,
+      'Expected attributed class method to raise EmaxInvalidSubscription');
+    ExpectInvalid(TBadAutoSubCtor.Create,
+      'Expected attributed constructor to raise EmaxInvalidSubscription');
+    ExpectInvalid(TBadAutoSubDtor.Create,
+      'Expected attributed destructor to raise EmaxInvalidSubscription');
+    ExpectInvalid(TRepeatedAutoSub.Create,
+      'Expected repeated maxSubscribe attributes to raise EmaxInvalidSubscription');
 
     lAbstract := TAbstractAutoSub(TAbstractAutoSub.NewInstance);
     lRaised := False;
@@ -3726,6 +3637,7 @@ end;
 procedure TTestAutoSubscribe.TrackListRemoval(aSender: TObject; const aList: TList<ImaxSubscription>;
   aAction: TCollectionNotification);
 begin
+  Check(aSender <> nil, 'Expected the subscription dictionary to send the removal notification');
   if (aAction = cnRemoved) and (aList = fExpectedRemoval) then
     fExpectedRemoval := nil;
 end;
@@ -3734,7 +3646,6 @@ procedure TTestAutoSubscribe.AutoSubscribeRebindsWithoutDuplicatingHandlers;
 var
   lAutoSubsDict: TObjectDictionary<TObject, TList<ImaxSubscription>>;
   lAutoSubsField: TRttiField;
-  lAutoSubsValue: TValue;
   lBusObj: TmaxBus;
   lCtx: TRttiContext;
   lFirstSub: ImaxSubscription;
@@ -3750,8 +3661,7 @@ begin
     Check(lAutoSubsField <> nil, 'Expected RTTI access to auto-subscription storage');
 
     AutoSubscribe(lTarget);
-    lAutoSubsValue := lAutoSubsField.GetValue(lBusObj);
-    lAutoSubsDict := lAutoSubsValue.AsObject as TObjectDictionary<TObject, TList<ImaxSubscription>>;
+    lAutoSubsDict := lAutoSubsField.GetValue(lBusObj).AsObject as TObjectDictionary<TObject, TList<ImaxSubscription>>;
     Check(lAutoSubsDict.TryGetValue(lTarget, fExpectedRemoval));
     Check(fExpectedRemoval <> nil);
     lFirstSub := fExpectedRemoval[0];
@@ -4114,266 +4024,134 @@ begin
 end;
 
 procedure TTestMetricsCallbackTotals.MetricCallbackReceivesSnapshots;
+const
+  cNamedTopic = 'metrics_named';
+type
+  TSample = record
+    Name: string;
+    Seen: Boolean;
+    Stats: TmaxTopicStats;
+    Subscription: ImaxSubscription;
+  end;
 var
   lBus: ImaxBus;
-  lTypedName: string;
-  lNamedTopic: TmaxString;
-  lNamedMetric: string;
-  lGuidMetric: string;
-  lTypedSeen: boolean;
-  lNamedSeen: boolean;
-  lGuidSeen: boolean;
-  lTypedStats: TmaxTopicStats;
-  lNamedStats: TmaxTopicStats;
-  lGuidStats: TmaxTopicStats;
-  lSubTyped: ImaxSubscription;
-  lSubNamed: ImaxSubscription;
-  lSubGuid: ImaxSubscription;
+  lTyped, lNamed, lGuid: TSample;
   lEvt: TMetricEvent;
 
-  {$IFDEF max_FPC}
-  procedure Sample(const aName: string; const aStats: TmaxTopicStats);
+  procedure SubscribeTopics;
   begin
-    if SameText(aName, lTypedName) then
-    begin
-      lTypedSeen := True;
-      lTypedStats := aStats;
-      Exit;
-    end;
-    if SameText(aName, lNamedMetric) then
-    begin
-      lNamedSeen := True;
-      lNamedStats := aStats;
-      Exit;
-    end;
-    if SameText(aName, lGuidMetric) then
-    begin
-      lGuidSeen := True;
-      lGuidStats := aStats;
-      Exit;
-    end;
-  end;
-
-  procedure HandleTyped(const aValue: TMetricEvent);
-  begin
-    if aValue.Value = -1 then
-      Exit;
-  end;
-
-  procedure HandleNamed;
-  begin
-  end;
-
-  procedure HandleGuid(const aValue: IIntEvent);
-  begin
-    if aValue = nil then
-      Exit;
-  end;
-  {$ENDIF}
-begin
-  lBus := maxBus;
-  lBus.Clear;
-  lTypedName := GetTypeName(TypeInfo(TMetricEvent));
-  lNamedTopic := 'metrics_named';
-  lNamedMetric := UpperCase(UnicodeString(lNamedTopic));
-  lGuidMetric := GuidToString(GetTypeData(TypeInfo(IIntEvent))^.Guid);
-  lTypedSeen := False;
-  lNamedSeen := False;
-  lGuidSeen := False;
-  lTypedStats := Default(TmaxTopicStats);
-  lNamedStats := Default(TmaxTopicStats);
-  lGuidStats := Default(TmaxTopicStats);
-  lSubTyped := nil;
-  lSubNamed := nil;
-  lSubGuid := nil;
-
-  maxSetMetricSampleInterval(0);
-  try
-    {$IFDEF max_FPC}
-    maxSetMetricCallback(@Sample);
-    {$ELSE}
-    maxSetMetricCallback(
-      procedure(const aName: string; const aStats: TmaxTopicStats)
-      begin
-        if SameText(aName, lTypedName) then
-        begin
-          lTypedSeen := True;
-          lTypedStats := aStats;
-          Exit;
-        end;
-        if SameText(aName, lNamedMetric) then
-        begin
-          lNamedSeen := True;
-          lNamedStats := aStats;
-          Exit;
-        end;
-        if SameText(aName, lGuidMetric) then
-        begin
-          lGuidSeen := True;
-          lGuidStats := aStats;
-          Exit;
-        end;
-      end);
-    {$ENDIF}
-
-    {$IFDEF max_FPC}
-    lSubTyped := lBus.Subscribe<TMetricEvent>(@HandleTyped, TmaxDelivery.Posting);
-    lSubNamed := lBus.SubscribeNamed(lNamedTopic, @HandleNamed, TmaxDelivery.Posting);
-    lSubGuid := lBus.SubscribeGuidOf<IIntEvent>(@HandleGuid, TmaxDelivery.Posting);
-    lEvt := Default(TMetricEvent);
-    lEvt.Value := 1;
-    lBus.Post<TMetricEvent>(lEvt);
-    lBus.PostNamed(lNamedTopic);
-    lBus.PostGuidOf<IIntEvent>(TIntEvent.Create(1));
-    {$ELSE}
-    lSubTyped := maxBusObj(lBus).Subscribe<TMetricEvent>(
+    lTyped.Subscription := maxBusObj(lBus).Subscribe<TMetricEvent>(
       procedure(const aValue: TMetricEvent)
       begin
         if aValue.Value = -1 then
           Exit;
       end,
       TmaxDelivery.Posting);
-    lSubNamed := lBus.SubscribeNamed(lNamedTopic,
+    lNamed.Subscription := lBus.SubscribeNamed(cNamedTopic,
       procedure
       begin
       end,
       TmaxDelivery.Posting);
-    lSubGuid := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+    lGuid.Subscription := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
       procedure(const aValue: IIntEvent)
       begin
         if aValue = nil then
           Exit;
       end,
       TmaxDelivery.Posting);
+  end;
+
+  procedure CheckSample(const aSample: TSample);
+  begin
+    Check(aSample.Seen, aSample.Name);
+    Check(aSample.Stats.PostsTotal >= 1, aSample.Name);
+    Check(aSample.Stats.DeliveredTotal >= 1, aSample.Name);
+  end;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lTyped := Default(TSample);
+  lNamed := Default(TSample);
+  lGuid := Default(TSample);
+  lTyped.Name := GetTypeName(TypeInfo(TMetricEvent));
+  lNamed.Name := UpperCase(UnicodeString(cNamedTopic));
+  lGuid.Name := GuidToString(GetTypeData(TypeInfo(IIntEvent))^.Guid);
+  maxSetMetricSampleInterval(0);
+  try
+    maxSetMetricCallback(
+      procedure(const aName: string; const aStats: TmaxTopicStats)
+      begin
+        if SameText(aName, lTyped.Name) then
+        begin
+          lTyped.Seen := True;
+          lTyped.Stats := aStats;
+        end else if SameText(aName, lNamed.Name) then
+        begin
+          lNamed.Seen := True;
+          lNamed.Stats := aStats;
+        end else if SameText(aName, lGuid.Name) then
+        begin
+          lGuid.Seen := True;
+          lGuid.Stats := aStats;
+        end;
+      end);
+    SubscribeTopics;
     lEvt := Default(TMetricEvent);
     lEvt.Value := 1;
     maxBusObj(lBus).Post<TMetricEvent>(lEvt);
-    lBus.PostNamed(lNamedTopic);
+    lBus.PostNamed(cNamedTopic);
     maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(1));
-    {$ENDIF}
-
-    Check(lTypedSeen);
-    Check(lNamedSeen);
-    Check(lGuidSeen);
-    Check(lTypedStats.PostsTotal >= 1);
-    Check(lTypedStats.DeliveredTotal >= 1);
-    Check(lNamedStats.PostsTotal >= 1);
-    Check(lNamedStats.DeliveredTotal >= 1);
-    Check(lGuidStats.PostsTotal >= 1);
-    Check(lGuidStats.DeliveredTotal >= 1);
+    CheckSample(lTyped);
+    CheckSample(lNamed);
+    CheckSample(lGuid);
   finally
     maxSetMetricCallback(nil);
     maxSetMetricSampleInterval(1000);
-    lSubGuid := nil;
-    lSubNamed := nil;
-    lSubTyped := nil;
+    lGuid.Subscription := nil;
+    lNamed.Subscription := nil;
+    lTyped.Subscription := nil;
   end;
 end;
 
 procedure TTestMetricsCallbackTotals.GetTotalsAggregates;
+const
+  cName = 'totals';
 var
   lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lMetrics: ImaxBusMetrics;
-  lPolicy: TmaxQueuePolicy;
-  lName: TmaxString;
-  lStarted: TEvent;
-  lRelease: TEvent;
-  lSub: ImaxSubscription;
-  lSubGuid: ImaxSubscription;
-  lSubTyped: ImaxSubscription;
-  lNamedStats: TmaxTopicStats;
-  lTypedStats: TmaxTopicStats;
-  lGuidStats: TmaxTopicStats;
-  lTotals: TmaxTopicStats;
-  lExpected: TmaxTopicStats;
-  t: TNamedPostThread;
-  ok: boolean;
-  lCount: integer;
+  lProbe: TNamedQueueBlockProbe;
+  lSub, lSubGuid, lSubTyped: ImaxSubscription;
 
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
+  procedure ExerciseOverflow;
+  var
+    lPolicy: TmaxQueuePolicy;
+    lThread: TNamedPostThread;
   begin
-    Inc(lCount);
-    if aValue = 1 then
-    begin
-      lStarted.SetEvent;
-      lRelease.WaitFor(5000);
-    end;
-  end;
-
-  procedure Failer(const aValue: TMetricEvent);
-  begin
-    if aValue.Value = -1 then
-      Exit;
-    raise Exception.Create('boom');
-  end;
-
-  procedure GuidHandler(const aValue: IIntEvent);
-  begin
-    if aValue = nil then
-      Exit;
-  end;
-  {$ENDIF}
-begin
-  lBus := maxBus;
-  lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lMetrics := lBus as ImaxBusMetrics;
-  lName := 'totals';
-  lCount := 0;
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
-  lSub := nil;
-  lSubGuid := nil;
-  lSubTyped := nil;
-  t := nil;
-  try
     lPolicy.MaxDepth := 1;
     lPolicy.Overflow := DropNewest;
     lPolicy.DeadlineUs := 0;
-    lQueues.SetPolicyNamed(lName, lPolicy);
-
-    {$IFDEF max_FPC}
-    lSub := lBus.SubscribeNamedOf<integer>(lName, @Handler, TmaxDelivery.Posting);
-    {$ELSE}
-    lSub := maxBusObj(lBus).SubscribeNamedOf<integer>(lName,
-      procedure(const aValue: integer)
+    (lBus as ImaxBusQueues).SetPolicyNamed(cName, lPolicy);
+    lSub := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
+      procedure(const aValue: Integer)
       begin
-        Inc(lCount);
-        if aValue = 1 then
-        begin
-          lStarted.SetEvent;
-          lRelease.WaitFor(5000);
-        end;
-      end,
-      TmaxDelivery.Posting);
-    {$ENDIF}
+        lProbe.OnNamed;
+      end, TmaxDelivery.Posting);
+    lThread := TNamedPostThread.Create(lBus, cName, 1);
+    try
+      lThread.Start;
+      Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
+      Check(maxBusObj(lBus).TryPostNamedOf<Integer>(cName, 2));
+      Check(not maxBusObj(lBus).TryPostNamedOf<Integer>(cName, 3));
+      lProbe.fRelease.SetEvent;
+      lThread.WaitFor;
+      CheckEquals(2, lProbe.fHits);
+    finally
+      lProbe.fRelease.SetEvent;
+      lThread.Free;
+    end;
+  end;
 
-    t := TNamedPostThread.Create(lBus, lName, 1);
-    t.Start;
-    Check(lStarted.WaitFor(2000) = wrSignaled);
-
-    {$IFDEF max_FPC}
-    ok := lBus.TryPostNamedOf<integer>(lName, 2);
-    {$ELSE}
-    ok := maxBusObj(lBus).TryPostNamedOf<integer>(lName, 2);
-    {$ENDIF}
-    Check(ok);
-    {$IFDEF max_FPC}
-    ok := lBus.TryPostNamedOf<integer>(lName, 3);
-    {$ELSE}
-    ok := maxBusObj(lBus).TryPostNamedOf<integer>(lName, 3);
-    {$ENDIF}
-    Check(not ok);
-
-    lRelease.SetEvent;
-    t.WaitFor;
-    CheckEquals(2, lCount);
-
-    {$IFDEF max_FPC}
-    lSubTyped := lBus.Subscribe<TMetricEvent>(@Failer, TmaxDelivery.Posting);
-    {$ELSE}
+  procedure ExerciseOtherTopics;
+  begin
     lSubTyped := maxBusObj(lBus).Subscribe<TMetricEvent>(
       procedure(const aValue: TMetricEvent)
       begin
@@ -4382,21 +4160,12 @@ begin
         raise Exception.Create('boom');
       end,
       TmaxDelivery.Posting);
-    {$ENDIF}
     try
-      {$IFDEF max_FPC}
-      lBus.Post<TMetricEvent>(Default(TMetricEvent));
-      {$ELSE}
       maxBusObj(lBus).Post<TMetricEvent>(Default(TMetricEvent));
-      {$ENDIF}
     except
       on EmaxDispatchError do ;
     end;
 
-    {$IFDEF max_FPC}
-    lSubGuid := lBus.SubscribeGuidOf<IIntEvent>(@GuidHandler, TmaxDelivery.Posting);
-    lBus.PostGuidOf<IIntEvent>(TIntEvent.Create(10));
-    {$ELSE}
     lSubGuid := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
       procedure(const aValue: IIntEvent)
       begin
@@ -4405,16 +4174,17 @@ begin
       end,
       TmaxDelivery.Posting);
     maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(10));
-    {$ENDIF}
+  end;
 
-    lNamedStats := lMetrics.GetStatsNamed(lName);
-    {$IFDEF max_FPC}
-    lTypedStats := lMetrics.GetStatsFor<TMetricEvent>;
-    lGuidStats := lMetrics.GetStatsGuidOf<IIntEvent>;
-    {$ELSE}
+  procedure CheckTotals;
+  var
+    lMetrics: ImaxBusMetrics;
+    lNamedStats, lTypedStats, lGuidStats, lTotals, lExpected: TmaxTopicStats;
+  begin
+    lMetrics := lBus as ImaxBusMetrics;
+    lNamedStats := lMetrics.GetStatsNamed(cName);
     lTypedStats := maxBusObj(lMetrics).GetStatsFor<TMetricEvent>;
     lGuidStats := maxBusObj(lMetrics).GetStatsGuidOf<IIntEvent>;
-    {$ENDIF}
     lTotals := lMetrics.GetTotals;
 
     lExpected := Default(TmaxTopicStats);
@@ -4443,14 +4213,20 @@ begin
     CheckEquals(lExpected.ExceptionsTotal, lTotals.ExceptionsTotal);
     CheckEquals(lExpected.CurrentQueueDepth, lTotals.CurrentQueueDepth);
     Check(lTotals.MaxQueueDepth >= lExpected.MaxQueueDepth);
+  end;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lProbe := TNamedQueueBlockProbe.Create;
+  try
+    ExerciseOverflow;
+    ExerciseOtherTopics;
+    CheckTotals;
   finally
     lSubGuid := nil;
     lSubTyped := nil;
     lSub := nil;
-    if t <> nil then
-      t.Free;
-    lRelease.Free;
-    lStarted.Free;
+    lProbe.Free;
   end;
 end;
 
@@ -5342,98 +5118,59 @@ begin
 end;
 
 procedure TTestQueuePolicyPresets.NamedStatePresetUsesDropOldest;
+const
+  cName = 'statepreset';
 var
   lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lName: TmaxString;
   lPolicy: TmaxQueuePolicy;
-  lStarted: TEvent;
-  lRelease: TEvent;
+  lProbe: TNamedQueueBlockProbe;
   lSub: ImaxSubscription;
-  t: TNamedPostThread;
-  lDelivered: array of integer;
-  lCount: integer;
-  i: integer;
-  ok: boolean;
+  lDelivered: TList<Integer>;
 
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
+  procedure FillQueue;
+  var
+    i: Integer;
+    lThread: TNamedPostThread;
   begin
-    SetLength(lDelivered, lCount + 1);
-    lDelivered[lCount] := aValue;
-    Inc(lCount);
-    if aValue = 1 then
-    begin
-      lStarted.SetEvent;
-      lRelease.WaitFor(5000);
+    lThread := TNamedPostThread.Create(lBus, cName, 1);
+    try
+      lThread.Start;
+      Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
+      for i := 2 to 300 do
+        Check(maxBusObj(lBus).TryPostNamedOf<Integer>(cName, i));
+      lProbe.fRelease.SetEvent;
+      lThread.WaitFor;
+    finally
+      lProbe.fRelease.SetEvent;
+      lThread.Free;
     end;
   end;
-  {$ENDIF}
 begin
   lBus := maxBus;
   lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
-  lName := 'statepreset';
-  lSub := nil;
-  lCount := 0;
-  SetLength(lDelivered, 0);
-
-  maxSetQueuePresetNamed(string(lName), TmaxQueuePreset.State);
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
+  maxSetQueuePresetNamed(cName, TmaxQueuePreset.State);
+  lProbe := TNamedQueueBlockProbe.Create;
+  lDelivered := TList<Integer>.Create;
   try
-    {$IFDEF max_FPC}
-    lSub := lBus.SubscribeNamedOf<integer>(lName, @Handler, TmaxDelivery.Posting);
-    {$ELSE}
-    lSub := maxBusObj(lBus).SubscribeNamedOf<integer>(lName,
-      procedure(const aValue: integer)
+    lSub := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
+      procedure(const aValue: Integer)
       begin
-        SetLength(lDelivered, lCount + 1);
-        lDelivered[lCount] := aValue;
-        Inc(lCount);
-        if aValue = 1 then
-        begin
-          lStarted.SetEvent;
-          lRelease.WaitFor(5000);
-        end;
-      end,
-      TmaxDelivery.Posting);
-    {$ENDIF}
-
-    lPolicy := lQueues.GetPolicyNamed(string(lName));
+        lDelivered.Add(aValue);
+        lProbe.OnNamed;
+      end, TmaxDelivery.Posting);
+    lPolicy := (lBus as ImaxBusQueues).GetPolicyNamed(cName);
     CheckEquals(256, lPolicy.MaxDepth);
     Check(Ord(lPolicy.Overflow) = Ord(TmaxOverflow.DropOldest));
-
-    t := TNamedPostThread.Create(lBus, lName, 1);
-    try
-      t.Start;
-      Check(lStarted.WaitFor(2000) = wrSignaled);
-
-      for i := 2 to 300 do
-      begin
-        {$IFDEF max_FPC}
-        ok := lBus.TryPostNamedOf<integer>(lName, i);
-        {$ELSE}
-        ok := maxBusObj(lBus).TryPostNamedOf<integer>(lName, i);
-        {$ENDIF}
-        Check(ok);
-      end;
-
-      lRelease.SetEvent;
-      t.WaitFor;
-    finally
-      t.Free;
-    end;
-
-    CheckEquals(257, lCount);
+    FillQueue;
+    CheckEquals(257, lDelivered.Count);
     CheckEquals(1, lDelivered[0]);
     CheckEquals(45, lDelivered[1]);
     CheckEquals(300, lDelivered[256]);
   finally
-    maxSetQueuePresetNamed(string(lName), TmaxQueuePreset.Unspecified);
+    maxSetQueuePresetNamed(cName, TmaxQueuePreset.Unspecified);
     lSub := nil;
-    lRelease.Free;
-    lStarted.Free;
+    lDelivered.Free;
+    lProbe.Free;
   end;
 end;
 
@@ -6254,48 +5991,17 @@ end;
 procedure TTestWeakTargetABA.PreventsQueuedABARedirect;
 var
   lBus: ImaxBus;
-  lStarted: TEvent;
-  lRelease: TEvent;
-  lOldPtr: Pointer;
+  lGate: TNamedQueueBlockProbe;
   lOld, lNew: TABATarget;
   lSub: ImaxSubscription;
   lDummy: ImaxSubscription;
   t: TPostThread;
-  ok: boolean;
-begin
-  lBus := maxBus;
-  lBus.Clear;
-  lStarted := TEvent.Create(nil, True, False, '');
-  lRelease := TEvent.Create(nil, True, False, '');
-  lOld := nil;
-  lNew := nil;
-  lSub := nil;
-  lDummy := nil;
-  t := nil;
-  try
-    lOld := TABATarget.Create;
-    lOld.fStarted := lStarted;
-    lOld.fRelease := lRelease;
-    lOld.fHits := 0;
+
+  procedure ReplaceTarget;
+  var
+    lOldPtr: Pointer;
+  begin
     lOldPtr := Pointer(lOld);
-
-    {$IFDEF max_FPC}
-    lSub := lBus.Subscribe<integer>(@lOld.OnInt, TmaxDelivery.Posting);
-    {$ELSE}
-    lSub := maxBusObj(lBus).Subscribe<integer>(lOld.OnInt, TmaxDelivery.Posting);
-    {$ENDIF}
-
-    t := TPostThread.Create(lBus, 1);
-    t.Start;
-    Check(lStarted.WaitFor(2000) = wrSignaled);
-
-    {$IFDEF max_FPC}
-    ok := lBus.TryPost<integer>(2);
-    {$ELSE}
-    ok := maxBusObj(lBus).TryPost<integer>(2);
-    {$ENDIF}
-    Check(ok);
-
     lOld.Free;
     lOld := nil;
 
@@ -6308,8 +6014,47 @@ begin
     {$ELSE}
     lDummy := maxBusObj(lBus).Subscribe<TABAEvent>(lNew.OnABA, TmaxDelivery.Posting);
     {$ENDIF}
+  end;
 
-    lRelease.SetEvent;
+  procedure StartBlockedPost;
+  var
+    ok: Boolean;
+  begin
+    lOld := TABATarget.Create;
+    lOld.fStarted := lGate.fStarted;
+    lOld.fRelease := lGate.fRelease;
+    lOld.fHits := 0;
+
+    {$IFDEF max_FPC}
+    lSub := lBus.Subscribe<integer>(@lOld.OnInt, TmaxDelivery.Posting);
+    {$ELSE}
+    lSub := maxBusObj(lBus).Subscribe<integer>(lOld.OnInt, TmaxDelivery.Posting);
+    {$ENDIF}
+
+    t := TPostThread.Create(lBus, 1);
+    t.Start;
+    Check(lGate.fStarted.WaitFor(2000) = wrSignaled);
+
+    {$IFDEF max_FPC}
+    ok := lBus.TryPost<integer>(2);
+    {$ELSE}
+    ok := maxBusObj(lBus).TryPost<integer>(2);
+    {$ENDIF}
+    Check(ok);
+  end;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lGate := TNamedQueueBlockProbe.Create;
+  lOld := nil;
+  lNew := nil;
+  lSub := nil;
+  lDummy := nil;
+  t := nil;
+  try
+    StartBlockedPost;
+    ReplaceTarget;
+    lGate.fRelease.SetEvent;
     t.WaitFor;
 
     CheckEquals(0, lNew.fHits);
@@ -6317,15 +6062,12 @@ begin
   finally
     lDummy := nil;
     lSub := nil;
-    if t <> nil then
-      t.Free;
-    if lOld <> nil then
-      lOld.Free;
-    if lNew <> nil then
-      lNew.Free;
+    lGate.fRelease.SetEvent;
+    t.Free;
+    lOld.Free;
+    lNew.Free;
     TABATarget.CleanupReuse;
-    lRelease.Free;
-    lStarted.Free;
+    lGate.Free;
   end;
 end;
 
@@ -8258,40 +8000,24 @@ begin
   end;
 end;
 
-procedure TTestMailbox.MailboxOverflowDropOldestEvictsPreservedPendingDuringDelayedAdmission;
-const
-  cDelayMs = 80;
-  cName = 'mailbox.overflow.delayed.dropoldest';
+procedure TTestMailbox.CheckDelayedAdmission(const aName: TmaxString; const aPolicy: TmaxMailboxPolicy;
+  const aCheck: TAdmissionCheck);
 var
-  lBus: ImaxBus;
-  lDelivered: TEvent;
-  lPrimaryMailbox: ImaxMailbox;
-  lPolicy: TmaxMailboxPolicy;
-  lPrimaryValues: TList<Integer>;
+  lProbe: TAdmissionProbe;
+  lPrimarySub, lSecondarySub: ImaxSubscription;
   lSecondaryThread: TMailboxPumpThread;
   lSecondaryValues: TList<Integer>;
   lValuesLock: TCriticalSection;
-  lWait: Boolean;
-  lWaitTimer: TStopwatch;
-begin
-  lBus := CreateIsolatedBus;
-  lBus.Clear;
-  lPolicy := BuildMailboxPolicy(1, MailboxDropOldest, 0);
-  lPrimaryMailbox := TmaxMailbox.Create(lPolicy);
-  lSecondaryThread := TMailboxPumpThread.Create;
-  lDelivered := TEvent.Create(nil, True, False, '');
-  lPrimaryValues := TList<Integer>.Create;
-  lSecondaryValues := TList<Integer>.Create;
-  lValuesLock := TCriticalSection.Create;
-  try
-    lSecondaryThread.Start;
+
+  procedure SubscribeMailboxes;
+  begin
     Check(lSecondaryThread.fCreated.WaitFor(2000) = wrSignaled, 'Secondary mailbox pump thread did not start');
-    maxBusObj(lBus).SubscribeNamedOfIn<Integer>(cName, lPrimaryMailbox,
+    lPrimarySub := maxBusObj(lProbe.Bus).SubscribeNamedOfIn<Integer>(aName, lProbe.PrimaryMailbox,
       procedure(const aValue: Integer)
       begin
-        lPrimaryValues.Add(aValue);
+        lProbe.PrimaryValues.Add(aValue);
       end);
-    maxBusObj(lBus).SubscribeNamedOfIn<Integer>(cName, lSecondaryThread.fMailbox,
+    lSecondarySub := maxBusObj(lProbe.Bus).SubscribeNamedOfIn<Integer>(aName, lSecondaryThread.fMailbox,
       procedure(const aValue: Integer)
       begin
         lValuesLock.Enter;
@@ -8300,12 +8026,25 @@ begin
         finally
           lValuesLock.Leave;
         end;
-        lDelivered.SetEvent;
+        lProbe.Delivered.SetEvent;
       end);
-
-    CheckEquals(Integer(TmaxPostResult.Queued), Integer(maxBusObj(lBus).PostResultNamedOf<Integer>(cName, 1)));
-    CheckEquals(1, lPrimaryMailbox.PendingCount);
-    Check(lDelivered.WaitFor(2000) = wrSignaled, 'Secondary mailbox did not receive the preserved initial item');
+  end;
+begin
+  lProbe.Bus := CreateIsolatedBus;
+  lProbe.Bus.Clear;
+  lProbe.PrimaryMailbox := TmaxMailbox.Create(aPolicy);
+  lSecondaryThread := TMailboxPumpThread.Create;
+  lProbe.Delivered := TEvent.Create(nil, True, False, '');
+  lProbe.PrimaryValues := TList<Integer>.Create;
+  lSecondaryValues := TList<Integer>.Create;
+  lValuesLock := TCriticalSection.Create;
+  try
+    lSecondaryThread.Start;
+    SubscribeMailboxes;
+    Check(lPrimarySub.IsActive and lSecondarySub.IsActive);
+    CheckEquals(Integer(TmaxPostResult.Queued), Integer(maxBusObj(lProbe.Bus).PostResultNamedOf<Integer>(aName, 1)));
+    CheckEquals(1, lProbe.PrimaryMailbox.PendingCount);
+    Check(lProbe.Delivered.WaitFor(2000) = wrSignaled, 'Secondary mailbox did not receive the preserved initial item');
     lValuesLock.Enter;
     try
       CheckEquals(1, lSecondaryValues.Count);
@@ -8314,17 +8053,8 @@ begin
       lValuesLock.Leave;
     end;
 
-    lDelivered.ResetEvent;
-    lWaitTimer := TStopwatch.StartNew;
-    Check(maxBusObj(lBus).PostDelayedNamedOf<Integer>(cName, 2, cDelayMs) <> nil);
-    lWait := lDelivered.WaitFor(2000) = wrSignaled;
-
-    Check(lWait, 'Delayed post should continue past the first mailbox once DropOldest makes room');
-    Check(lWaitTimer.ElapsedMilliseconds >= 40, 'Delayed DropOldest admission should not complete inline');
-    CheckEquals(1, lPrimaryMailbox.PendingCount, 'DropOldest should keep only the delayed replacement pending');
-    CheckEquals(1, lPrimaryMailbox.PumpAll);
-    CheckEquals(1, lPrimaryValues.Count);
-    CheckEquals(2, lPrimaryValues[0]);
+    lProbe.Delivered.ResetEvent;
+    aCheck(lProbe);
     lValuesLock.Enter;
     try
       CheckEquals(2, lSecondaryValues.Count);
@@ -8336,104 +8066,66 @@ begin
     lSecondaryThread.fRelease.SetEvent;
     lSecondaryThread.WaitFor;
     lSecondaryThread.Free;
+    lProbe.Bus.Clear;
     lValuesLock.Free;
     lSecondaryValues.Free;
-    lPrimaryValues.Free;
-    lDelivered.Free;
-    lBus.Clear;
+    lProbe.PrimaryValues.Free;
+    lProbe.Delivered.Free;
   end;
+end;
+
+procedure TTestMailbox.MailboxOverflowDropOldestEvictsPreservedPendingDuringDelayedAdmission;
+const
+  cDelayMs = 80;
+  cName = 'mailbox.overflow.delayed.dropoldest';
+begin
+  CheckDelayedAdmission(cName, BuildMailboxPolicy(1, MailboxDropOldest, 0),
+    procedure(const aProbe: TAdmissionProbe)
+    var
+      lWait: Boolean;
+      lWaitTimer: TStopwatch;
+    begin
+      lWaitTimer := TStopwatch.StartNew;
+      Check(maxBusObj(aProbe.Bus).PostDelayedNamedOf<Integer>(cName, 2, cDelayMs) <> nil);
+      lWait := aProbe.Delivered.WaitFor(2000) = wrSignaled;
+
+      Check(lWait, 'Delayed post should continue past the first mailbox once DropOldest makes room');
+      Check(lWaitTimer.ElapsedMilliseconds >= 40, 'Delayed DropOldest admission should not complete inline');
+      CheckEquals(1, aProbe.PrimaryMailbox.PendingCount, 'DropOldest should keep only the delayed replacement pending');
+      CheckEquals(1, aProbe.PrimaryMailbox.PumpAll);
+      CheckEquals(1, aProbe.PrimaryValues.Count);
+      CheckEquals(2, aProbe.PrimaryValues[0]);
+    end);
 end;
 
 procedure TTestMailbox.MailboxOverflowBlockAdmitsDelayedItemAfterCapacityReturns;
 const
   cDelayMs = 80;
   cName = 'mailbox.overflow.delayed.block';
-var
-  lBus: ImaxBus;
-  lDelivered: TEvent;
-  lPrimaryMailbox: ImaxMailbox;
-  lPolicy: TmaxMailboxPolicy;
-  lPrimaryValues: TList<Integer>;
-  lSecondaryThread: TMailboxPumpThread;
-  lSecondaryValues: TList<Integer>;
-  lValuesLock: TCriticalSection;
-  lWaitTimer: TStopwatch;
 begin
-  lBus := CreateIsolatedBus;
-  lBus.Clear;
-  lPolicy := BuildMailboxPolicy(1, MailboxBlock, 0);
-  lPrimaryMailbox := TmaxMailbox.Create(lPolicy);
-  lSecondaryThread := TMailboxPumpThread.Create;
-  lDelivered := TEvent.Create(nil, True, False, '');
-  lPrimaryValues := TList<Integer>.Create;
-  lSecondaryValues := TList<Integer>.Create;
-  lValuesLock := TCriticalSection.Create;
-  try
-    lSecondaryThread.Start;
-    Check(lSecondaryThread.fCreated.WaitFor(2000) = wrSignaled, 'Secondary mailbox pump thread did not start');
-    maxBusObj(lBus).SubscribeNamedOfIn<Integer>(cName, lPrimaryMailbox,
-      procedure(const aValue: Integer)
-      begin
-        lPrimaryValues.Add(aValue);
-      end);
-    maxBusObj(lBus).SubscribeNamedOfIn<Integer>(cName, lSecondaryThread.fMailbox,
-      procedure(const aValue: Integer)
-      begin
-        lValuesLock.Enter;
-        try
-          lSecondaryValues.Add(aValue);
-        finally
-          lValuesLock.Leave;
-        end;
-        lDelivered.SetEvent;
-      end);
+  CheckDelayedAdmission(cName, BuildMailboxPolicy(1, MailboxBlock, 0),
+    procedure(const aProbe: TAdmissionProbe)
+    var
+      lWaitTimer: TStopwatch;
+    begin
+      Check(maxBusObj(aProbe.Bus).PostDelayedNamedOf<Integer>(cName, 2, cDelayMs) <> nil);
+      Check(aProbe.Delivered.WaitFor(250) = wrTimeout,
+        'MailboxBlock should keep later pass-2 subscribers waiting while the first mailbox stays full');
+      CheckEquals(1, aProbe.PrimaryMailbox.PendingCount,
+        'Blocked delayed admission should not allocate another pending slot while the mailbox is full');
+      Check(aProbe.PrimaryMailbox.PumpOne(0), 'Expected the preserved pending item to run first');
 
-    CheckEquals(Integer(TmaxPostResult.Queued), Integer(maxBusObj(lBus).PostResultNamedOf<Integer>(cName, 1)));
-    CheckEquals(1, lPrimaryMailbox.PendingCount);
-    Check(lDelivered.WaitFor(2000) = wrSignaled, 'Secondary mailbox did not receive the preserved initial item');
-    lValuesLock.Enter;
-    try
-      CheckEquals(1, lSecondaryValues.Count);
-      CheckEquals(1, lSecondaryValues[0]);
-    finally
-      lValuesLock.Leave;
-    end;
-
-    lDelivered.ResetEvent;
-    Check(maxBusObj(lBus).PostDelayedNamedOf<Integer>(cName, 2, cDelayMs) <> nil);
-    Check(lDelivered.WaitFor(250) = wrTimeout,
-      'MailboxBlock should keep later pass-2 subscribers waiting while the first mailbox stays full');
-    CheckEquals(1, lPrimaryMailbox.PendingCount,
-      'Blocked delayed admission should not allocate another pending slot while the mailbox is full');
-    Check(lPrimaryMailbox.PumpOne(0), 'Expected the preserved pending item to run first');
-
-    lWaitTimer := TStopwatch.StartNew;
-    Check(lDelivered.WaitFor(3000) = wrSignaled, 'Delayed post should resume once mailbox capacity becomes available');
-    Check(lWaitTimer.ElapsedMilliseconds < 3000, 'Blocked delayed admission should resume promptly after capacity returns');
-    Check(lDelivered.WaitFor(0) = wrSignaled, 'Delayed post completion event should stay signaled after resume');
-    CheckEquals(1, lPrimaryMailbox.PendingCount,
-      'Blocked delayed admission should leave the second item pending after the first pump');
-    CheckEquals(1, lPrimaryMailbox.PumpAll);
-    CheckEquals(2, lPrimaryValues.Count);
-    CheckEquals(1, lPrimaryValues[0]);
-    CheckEquals(2, lPrimaryValues[1]);
-    lValuesLock.Enter;
-    try
-      CheckEquals(2, lSecondaryValues.Count);
-      CheckEquals(2, lSecondaryValues[1]);
-    finally
-      lValuesLock.Leave;
-    end;
-  finally
-    lSecondaryThread.fRelease.SetEvent;
-    lSecondaryThread.WaitFor;
-    lSecondaryThread.Free;
-    lValuesLock.Free;
-    lSecondaryValues.Free;
-    lPrimaryValues.Free;
-    lDelivered.Free;
-    lBus.Clear;
-  end;
+      lWaitTimer := TStopwatch.StartNew;
+      Check(aProbe.Delivered.WaitFor(3000) = wrSignaled, 'Delayed post should resume once mailbox capacity becomes available');
+      Check(lWaitTimer.ElapsedMilliseconds < 3000, 'Blocked delayed admission should resume promptly after capacity returns');
+      Check(aProbe.Delivered.WaitFor(0) = wrSignaled, 'Delayed post completion event should stay signaled after resume');
+      CheckEquals(1, aProbe.PrimaryMailbox.PendingCount,
+        'Blocked delayed admission should leave the second item pending after the first pump');
+      CheckEquals(1, aProbe.PrimaryMailbox.PumpAll);
+      CheckEquals(2, aProbe.PrimaryValues.Count);
+      CheckEquals(1, aProbe.PrimaryValues[0]);
+      CheckEquals(2, aProbe.PrimaryValues[1]);
+    end);
 end;
 
 procedure TTestMailbox.MailboxOverflowDeadlineRejectsDelayedItemAfterTimeout;
@@ -8441,87 +8133,25 @@ const
   cDelayMs = 80;
   cDeadlineUs = 120000;
   cName = 'mailbox.overflow.delayed.deadline';
-var
-  lBus: ImaxBus;
-  lDelivered: TEvent;
-  lElapsedMs: UInt64;
-  lPrimaryMailbox: ImaxMailbox;
-  lPolicy: TmaxMailboxPolicy;
-  lPrimaryValues: TList<Integer>;
-  lSecondaryThread: TMailboxPumpThread;
-  lSecondaryValues: TList<Integer>;
-  lValuesLock: TCriticalSection;
-  lWaitTimer: TStopwatch;
 begin
-  lBus := CreateIsolatedBus;
-  lBus.Clear;
-  lPolicy := BuildMailboxPolicy(1, MailboxDeadline, cDeadlineUs);
-  lPrimaryMailbox := TmaxMailbox.Create(lPolicy);
-  lSecondaryThread := TMailboxPumpThread.Create;
-  lDelivered := TEvent.Create(nil, True, False, '');
-  lPrimaryValues := TList<Integer>.Create;
-  lSecondaryValues := TList<Integer>.Create;
-  lValuesLock := TCriticalSection.Create;
-  try
-    lSecondaryThread.Start;
-    Check(lSecondaryThread.fCreated.WaitFor(2000) = wrSignaled, 'Secondary mailbox pump thread did not start');
-    maxBusObj(lBus).SubscribeNamedOfIn<Integer>(cName, lPrimaryMailbox,
-      procedure(const aValue: Integer)
-      begin
-        lPrimaryValues.Add(aValue);
-      end);
-    maxBusObj(lBus).SubscribeNamedOfIn<Integer>(cName, lSecondaryThread.fMailbox,
-      procedure(const aValue: Integer)
-      begin
-        lValuesLock.Enter;
-        try
-          lSecondaryValues.Add(aValue);
-        finally
-          lValuesLock.Leave;
-        end;
-        lDelivered.SetEvent;
-      end);
+  CheckDelayedAdmission(cName, BuildMailboxPolicy(1, MailboxDeadline, cDeadlineUs),
+    procedure(const aProbe: TAdmissionProbe)
+    var
+      lElapsedMs: UInt64;
+      lWaitTimer: TStopwatch;
+    begin
+      Check(maxBusObj(aProbe.Bus).PostDelayedNamedOf<Integer>(cName, 2, cDelayMs) <> nil);
 
-    CheckEquals(Integer(TmaxPostResult.Queued), Integer(maxBusObj(lBus).PostResultNamedOf<Integer>(cName, 1)));
-    CheckEquals(1, lPrimaryMailbox.PendingCount);
-    Check(lDelivered.WaitFor(2000) = wrSignaled, 'Secondary mailbox did not receive the preserved initial item');
-    lValuesLock.Enter;
-    try
-      CheckEquals(1, lSecondaryValues.Count);
-      CheckEquals(1, lSecondaryValues[0]);
-    finally
-      lValuesLock.Leave;
-    end;
-
-    lDelivered.ResetEvent;
-    Check(maxBusObj(lBus).PostDelayedNamedOf<Integer>(cName, 2, cDelayMs) <> nil);
-
-    lWaitTimer := TStopwatch.StartNew;
-    Check(lDelivered.WaitFor(3000) = wrSignaled,
-      'Delayed post should continue to later subscribers once the deadline-based mailbox admission attempt resolves');
-    lElapsedMs := lWaitTimer.ElapsedMilliseconds;
-    Check(lElapsedMs >= 160, 'MailboxDeadline should wait through the configured timeout before rejecting delayed admission');
-    CheckEquals(1, lPrimaryMailbox.PendingCount, 'MailboxDeadline should preserve the original pending item after timeout');
-    CheckEquals(1, lPrimaryMailbox.PumpAll);
-    CheckEquals(1, lPrimaryValues.Count);
-    CheckEquals(1, lPrimaryValues[0]);
-    lValuesLock.Enter;
-    try
-      CheckEquals(2, lSecondaryValues.Count);
-      CheckEquals(2, lSecondaryValues[1]);
-    finally
-      lValuesLock.Leave;
-    end;
-  finally
-    lSecondaryThread.fRelease.SetEvent;
-    lSecondaryThread.WaitFor;
-    lSecondaryThread.Free;
-    lValuesLock.Free;
-    lSecondaryValues.Free;
-    lPrimaryValues.Free;
-    lDelivered.Free;
-    lBus.Clear;
-  end;
+      lWaitTimer := TStopwatch.StartNew;
+      Check(aProbe.Delivered.WaitFor(3000) = wrSignaled,
+        'Delayed post should continue to later subscribers once the deadline-based mailbox admission attempt resolves');
+      lElapsedMs := lWaitTimer.ElapsedMilliseconds;
+      Check(lElapsedMs >= 160, 'MailboxDeadline should wait through the configured timeout before rejecting delayed admission');
+      CheckEquals(1, aProbe.PrimaryMailbox.PendingCount, 'MailboxDeadline should preserve the original pending item after timeout');
+      CheckEquals(1, aProbe.PrimaryMailbox.PumpAll);
+      CheckEquals(1, aProbe.PrimaryValues.Count);
+      CheckEquals(1, aProbe.PrimaryValues[0]);
+    end);
 end;
 
 procedure TTestMailbox.MailboxOverflowDropOldestEvictsOldestPending;
@@ -8597,14 +8227,15 @@ var
   lBus: ImaxBus;
   lGuidEvt: IIntEvent;
   lCtx: TRttiContext;
-  lField: TRttiField;
   lMetrics: ImaxBusMetrics;
-  lObj: TObject;
-  lProp: TRttiProperty;
   lStats: TmaxTopicStats;
-  lValue: TValue;
 
   function TopicStoreCount(const aFieldName: string): integer;
+  var
+    lField: TRttiField;
+    lObj: TObject;
+    lProp: TRttiProperty;
+    lValue: TValue;
   begin
     lField := lCtx.GetType(TmaxBus).GetField(aFieldName);
     Check(lField <> nil, 'Expected RTTI access to topic storage');
@@ -10835,6 +10466,11 @@ var
   lExactSub: ImaxSubscription;
   lWildcardHits: integer;
   lWildcardSub: ImaxSubscription;
+  procedure CheckInline(const aName: TmaxString);
+  begin
+    Check(lBus.TryPostNamed(aName));
+    CheckEquals(Integer(TmaxPostResult.DispatchedInline), Integer(maxBusObj(lBus).PostResultNamed(aName)));
+  end;
 begin
   lBus := maxBus;
   lBus.Clear;
@@ -10858,16 +10494,13 @@ begin
 
     Check(lExactSub.IsActive);
     Check(lWildcardSub.IsActive);
-    Check(lBus.TryPostNamed('order.created'));
-    CheckEquals(Integer(TmaxPostResult.DispatchedInline), Integer(maxBusObj(lBus).PostResultNamed('order.created')));
-    Check(lBus.TryPostNamed('order.updated'));
-    CheckEquals(Integer(TmaxPostResult.DispatchedInline), Integer(maxBusObj(lBus).PostResultNamed('order.updated')));
+    CheckInline('order.created');
+    CheckInline('order.updated');
     CheckEquals(2, lExactHits);
     CheckEquals(4, lWildcardHits);
 
     lWildcardSub.Unsubscribe;
-    Check(lBus.TryPostNamed('order.created'));
-    CheckEquals(Integer(TmaxPostResult.DispatchedInline), Integer(maxBusObj(lBus).PostResultNamed('order.created')));
+    CheckInline('order.created');
     CheckEquals(4, lExactHits);
     CheckEquals(4, lWildcardHits);
 
@@ -10880,8 +10513,7 @@ begin
         Inc(lExactHits);
       end,
       TmaxDelivery.Posting);
-    Check(lBus.TryPostNamed('order.created'));
-    CheckEquals(Integer(TmaxPostResult.DispatchedInline), Integer(maxBusObj(lBus).PostResultNamed('order.created')));
+    CheckInline('order.created');
     CheckEquals(2, lExactHits);
     CheckEquals(0, lWildcardHits);
   finally
@@ -11458,63 +11090,65 @@ end;
 procedure TTestDelayedPosting.NamedAndGuidDelayedFailureWithoutAsyncHookStaysSilent;
 const
   cDelayMs = 25;
+type
+  TFailureProbe = record
+    Done: TEvent;
+    Hits: Integer;
+    Subscription: ImaxSubscription;
+  end;
 var
   lBus: ImaxBus;
-  lGuidDone: TEvent;
-  lGuidHits: integer;
-  lGuidSub: ImaxSubscription;
-  lNameDone: TEvent;
-  lNameHits: integer;
-  lNameSub: ImaxSubscription;
+  lGuid: TFailureProbe;
+  lName: TFailureProbe;
   lPrevScheduler: IEventNexusScheduler;
 begin
   lBus := maxBus;
   lPrevScheduler := maxGetAsyncScheduler;
-  lNameDone := TEvent.Create(nil, True, False, '');
-  lGuidDone := TEvent.Create(nil, True, False, '');
-  lNameHits := 0;
-  lGuidHits := 0;
-  lNameSub := nil;
-  lGuidSub := nil;
+  lName.Done := TEvent.Create(nil, True, False, '');
+  lGuid.Done := TEvent.Create(nil, True, False, '');
+  lName.Hits := 0;
+  lGuid.Hits := 0;
+  lName.Subscription := nil;
+  lGuid.Subscription := nil;
   try
     lBus.Clear;
     maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
     maxSetAsyncErrorHandler(nil);
 
-    lNameSub := lBus.SubscribeNamed('delayed.silent.named',
+    lName.Subscription := lBus.SubscribeNamed('delayed.silent.named',
       procedure
       begin
-        Inc(lNameHits);
-        lNameDone.SetEvent;
+        Inc(lName.Hits);
+        lName.Done.SetEvent;
         raise Exception.Create('named delayed silent boom');
       end,
       TmaxDelivery.Posting);
 
-    Check(lNameSub.IsActive);
+    Check(lName.Subscription.IsActive);
     Check(lBus.PostDelayedNamed('delayed.silent.named', cDelayMs) <> nil);
-    Check(lNameDone.WaitFor(2000) = wrSignaled, 'Named delayed failure without hook should still execute the delayed post');
-    CheckEquals(1, lNameHits);
+    Check(lName.Done.WaitFor(2000) = wrSignaled, 'Named delayed failure without hook should still execute the delayed post');
+    CheckEquals(1, lName.Hits);
 
-    lGuidSub := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+    lGuid.Subscription := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
       procedure(const aValue: IIntEvent)
       begin
-        Inc(lGuidHits);
-        lGuidDone.SetEvent;
+        Inc(lGuid.Hits);
+        lGuid.Done.SetEvent;
         raise Exception.Create('guid delayed silent boom');
       end,
       TmaxDelivery.Posting);
 
-    Check(lGuidSub.IsActive);
+    Check(lGuid.Subscription.IsActive);
     Check(maxBusObj(lBus).PostDelayedGuidOf<IIntEvent>(TIntEvent.Create(41), cDelayMs) <> nil);
-    Check(lGuidDone.WaitFor(2000) = wrSignaled, 'Guid delayed failure without hook should still execute the delayed post');
-    CheckEquals(1, lGuidHits);
+    Check(lGuid.Done.WaitFor(2000) = wrSignaled, 'Guid delayed failure without hook should still execute the delayed post');
+    CheckEquals(1, lGuid.Hits);
   finally
     RestoreAsyncSchedulerState(lPrevScheduler);
-    lGuidSub := nil;
-    lNameSub := nil;
+    lGuid.Subscription := nil;
+    lName.Subscription := nil;
     lBus.Clear;
-    lGuidDone.Free;
-    lNameDone.Free;
+    lGuid.Done.Free;
+    lName.Done.Free;
   end;
 end;
 

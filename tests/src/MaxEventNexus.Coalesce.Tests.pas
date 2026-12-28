@@ -49,9 +49,11 @@ type
   TDelayedSubmitFailsScheduler = class(TInterfacedObject, IEventNexusScheduler)
   private
     fDelayedAttempts: Integer;
+    fValidDelayedCall: Boolean;
   public
     constructor Create;
     function DelayedAttempts: Integer;
+    property ValidDelayedCall: Boolean read fValidDelayedCall;
     procedure RunAsync(const aProc: TmaxProc);
     procedure RunOnMain(const aProc: TmaxProc);
     procedure RunDelayed(const aProc: TmaxProc; aDelayUs: Integer);
@@ -196,6 +198,7 @@ end;
 procedure TDelayedSubmitFailsScheduler.RunDelayed(const aProc: TmaxProc; aDelayUs: Integer);
 begin
   Inc(fDelayedAttempts);
+  fValidDelayedCall := ProcAssigned(aProc) and (aDelayUs > 0);
   raise Exception.Create('run-delayed submit failed');
 end;
 
@@ -370,6 +373,7 @@ begin
     maxBusObj(lBus).Post<TCoalesceEvent>(MakeEvent('A', 1));
     maxBusObj(lBus).Post<TCoalesceEvent>(MakeEvent('A', 2));
 
+    Check(lScheduler.ValidDelayedCall, 'Expected a callback with a positive coalescing delay');
     CheckEquals(1, lScheduler.DelayedAttempts, 'Zero-window typed fallback should not reschedule the same burst');
     CheckEquals(Integer(wrTimeout), Integer(lDone.WaitFor(0)), 'Zero-window typed fallback should not flush inline');
     CheckEquals(Integer(wrSignaled), Integer(lDone.WaitFor(2000)), 'Zero-window typed fallback did not deliver');
@@ -428,6 +432,7 @@ begin
     maxBusObj(lBus).PostNamedOf<Integer>(cName, 1);
     maxBusObj(lBus).PostNamedOf<Integer>(cName, 2);
 
+    Check(lScheduler.ValidDelayedCall, 'Expected a callback with a positive coalescing delay');
     CheckEquals(1, lScheduler.DelayedAttempts, 'Zero-window named fallback should not reschedule the same burst');
     CheckEquals(Integer(wrTimeout), Integer(lDone.WaitFor(0)), 'Zero-window named fallback should not flush inline');
     CheckEquals(Integer(wrSignaled), Integer(lDone.WaitFor(2000)), 'Zero-window named fallback did not deliver');
@@ -484,6 +489,7 @@ begin
     maxBusObj(lBus).PostGuidOf<ICoalesceGuidEvent>(TCoalesceGuidEvent.Create(1));
     maxBusObj(lBus).PostGuidOf<ICoalesceGuidEvent>(TCoalesceGuidEvent.Create(2));
 
+    Check(lScheduler.ValidDelayedCall, 'Expected a callback with a positive coalescing delay');
     CheckEquals(1, lScheduler.DelayedAttempts, 'Zero-window GUID fallback should not reschedule the same burst');
     CheckEquals(Integer(wrTimeout), Integer(lDone.WaitFor(0)), 'Zero-window GUID fallback should not flush inline');
     CheckEquals(Integer(wrSignaled), Integer(lDone.WaitFor(2000)), 'Zero-window GUID fallback did not deliver');

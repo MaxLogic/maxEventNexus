@@ -509,16 +509,17 @@ type
   TNamedTopic = class;
 
   TmaxBus = class(TInterfacedObject, ImaxBus, ImaxBusAdvanced, ImaxBusQueues, ImaxBusMetrics, ImaxBusImpl)
-	  private
+  private
     type
       TResetSettings = class
+      private
+        fStickyTypes: TmaxBoolDictOfTypeInfo;
+        fStickyNames: TmaxBoolDictOfString;
+        fPresetTypes: TmaxPresetDictOfTypeInfo;
+        fPresetNames: TmaxPresetDictOfString;
+        fPresetGuids: TmaxPresetDictOfGuid;
+        fStickyGuids: TDictionary<TGuid, boolean>;
       public
-        StickyTypes: TmaxBoolDictOfTypeInfo;
-        StickyNames: TmaxBoolDictOfString;
-        PresetTypes: TmaxPresetDictOfTypeInfo;
-        PresetNames: TmaxPresetDictOfString;
-        PresetGuids: TmaxPresetDictOfGuid;
-        StickyGuids: TDictionary<TGuid, boolean>;
         destructor Destroy; override;
       end;
       TTypedDispatch = record
@@ -545,8 +546,8 @@ type
         Preset: TmaxQueuePreset;
         Policy: TmaxQueuePolicy;
       end;
-    var
-	    fAsync: IEventNexusScheduler;
+  private
+    fAsync: IEventNexusScheduler;
 	    fTypedLock: TmaxMonitorObject;
 	    fNamedLock: TmaxMonitorObject;
 	    fNamedTypedLock: TmaxMonitorObject;
@@ -590,10 +591,10 @@ type
         fTypeGuidHotType: PTypeInfo;
         fTypeGuidHotGuid: TGuid;
 			    fMainThreadId: TThreadID;
-			    class procedure AddDispatchError(const aTopic: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
-			      aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: integer; const aException: Exception;
-            var aErrors: TmaxExceptionList;
-			      var aDetails: TArray<TmaxDispatchErrorDetail>); static;
+    class function DispatchErrorDetail(const aTopic: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
+      aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: Integer; const aException: Exception): TmaxDispatchErrorDetail; static;
+    class procedure AddDispatchError(const aDetail: TmaxDispatchErrorDetail; var aErrors: TmaxExceptionList;
+      var aDetails: TArray<TmaxDispatchErrorDetail>); static;
 			    class procedure EmitInvokeTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; aKind: TmaxTraceKind;
 			      aDurationUs: Int64; const aException: Exception); static;
 			    class procedure InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
@@ -1249,29 +1250,29 @@ begin
   inherited Destroy;
 end;
 
-class procedure TmaxBus.AddDispatchError(const aTopic: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
-  aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: integer; const aException: Exception;
-  var aErrors: TmaxExceptionList;
+class function TmaxBus.DispatchErrorDetail(const aTopic: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
+  aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: Integer; const aException: Exception): TmaxDispatchErrorDetail;
+begin
+  Result.ExceptionClassName := aException.ClassName;
+  Result.ExceptionMessage := aException.Message;
+  Result.Topic := aTopic;
+  Result.Delivery := aMode;
+  Result.SubscriberToken := aToken;
+  Result.SubscriberKind := aSubscriberKind;
+  Result.SubscriberIndex := aSubscriberIndex;
+end;
+
+class procedure TmaxBus.AddDispatchError(const aDetail: TmaxDispatchErrorDetail; var aErrors: TmaxExceptionList;
   var aDetails: TArray<TmaxDispatchErrorDetail>);
 var
-  lCount: integer;
-  lDetail: TmaxDispatchErrorDetail;
+  lCount: Integer;
 begin
   if aErrors = nil then
     aErrors := TmaxExceptionList.Create(True);
-  aErrors.Add(Exception.Create(aException.Message));
-
-  lDetail.ExceptionClassName := aException.ClassName;
-  lDetail.ExceptionMessage := aException.Message;
-  lDetail.Topic := aTopic;
-  lDetail.Delivery := aMode;
-  lDetail.SubscriberToken := aToken;
-  lDetail.SubscriberKind := aSubscriberKind;
-  lDetail.SubscriberIndex := aSubscriberIndex;
-
+  aErrors.Add(Exception.Create(aDetail.ExceptionMessage));
   lCount := Length(aDetails);
   SetLength(aDetails, lCount + 1);
-  aDetails[lCount] := lDetail;
+  aDetails[lCount] := aDetail;
 end;
 
 class procedure TmaxBus.EmitInvokeTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; aKind: TmaxTraceKind;
@@ -3671,7 +3672,7 @@ end;
 procedure TDeferredBatchRunner<T>.AddError(aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
   aSubscriberIndex: integer; const aError: Exception);
 begin
-  TmaxBus.AddDispatchError(fTopicName, aMode, aToken, TmaxDispatchSubscriberKind.Exact, aSubscriberIndex, aError,
+  TmaxBus.AddDispatchError(TmaxBus.DispatchErrorDetail(fTopicName, aMode, aToken, TmaxDispatchSubscriberKind.Exact, aSubscriberIndex, aError),
     fErrors, fErrorDetails);
 end;
 
@@ -4098,7 +4099,7 @@ begin
     begin
       if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
         raise;
-      AddDispatchError(aTopicName, Posting, aSub.Token, TmaxDispatchSubscriberKind.Exact, aIndex, e,
+      AddDispatchError(DispatchErrorDetail(aTopicName, Posting, aSub.Token, TmaxDispatchSubscriberKind.Exact, aIndex, e),
         aDispatch.Errors, aDispatch.Details);
     end;
   end;
@@ -4127,7 +4128,7 @@ begin
     begin
       if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
         raise;
-      AddDispatchError(aTopicName, Posting, 0, TmaxDispatchSubscriberKind.Unknown, -1, e,
+      AddDispatchError(DispatchErrorDetail(aTopicName, Posting, 0, TmaxDispatchSubscriberKind.Unknown, -1, e),
         aDispatch.Errors, aDispatch.Details);
     end;
   end;
@@ -4283,8 +4284,8 @@ begin
       on e: EmaxMainThreadRequired do
         raise;
       on e: Exception do
-        AddDispatchError(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact,
-          lIdx, e, lErrors, lDetails);
+        AddDispatchError(DispatchErrorDetail(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact, lIdx, e),
+          lErrors, lDetails);
     end;
   end;
   if lErrors <> nil then
@@ -4347,18 +4348,40 @@ var
     Result := aMethod.HasExtendedInfo and ((PVmtMethodExEntry(aMethod.Handle)^.Flags and cRttiMethodFlagAbstract) <> 0);
   end;
 
+  function SubscriptionAttribute(const aType: TRttiType; aMethod: TRttiMethod): maxSubscribeAttribute;
+  var
+    lAttr: TCustomAttribute;
+  begin
+    Result := nil;
+    for lAttr in aMethod.GetAttributes do
+      if lAttr is maxSubscribeAttribute then
+      begin
+        if Result <> nil then
+          raise EmaxInvalidSubscription.CreateFmt('Multiple maxSubscribe attributes on %s.%s', [aType.ToString, aMethod.Name]);
+        Result := lAttr as maxSubscribeAttribute;
+      end;
+  end;
+
+  function SubscriptionParameter(const aType: TRttiType; aMethod: TRttiMethod; aParam: TRttiParameter): TRttiType;
+  var
+    lFlags: TParamFlags;
+  begin
+    Result := aParam.ParamType;
+    if Result = nil then
+      raise EmaxInvalidSubscription.CreateFmt('Unable to resolve parameter type for %s.%s', [aType.ToString, aMethod.Name]);
+    lFlags := aParam.Flags;
+    if (pfVar in lFlags) or (pfOut in lFlags) then
+      raise EmaxInvalidSubscription.CreateFmt('Parameter of %s.%s must be passed by value or const', [aType.ToString, aMethod.Name]);
+  end;
+
   procedure ProcessType(const aType: TRttiType);
   var
     lMethod: TRttiMethod;
-    lAttr: TCustomAttribute;
     lAttrInstance: maxSubscribeAttribute;
     lParams: TArray<TRttiParameter>;
     lParamType: TRttiType;
-    lFlags: TParamFlags;
     lSub: ImaxSubscription;
     lMethodPtr: TMethod;
-    lName: string;
-    lDelivery: TmaxDelivery;
   begin
     for lMethod in aType.GetMethods do
     begin
@@ -4366,14 +4389,7 @@ var
         Continue;
       if not (lMethod.Visibility in [mvPublic, mvProtected, mvPublished]) then
         Continue;
-      lAttrInstance := nil;
-      for lAttr in lMethod.GetAttributes do
-        if lAttr is maxSubscribeAttribute then
-        begin
-          if lAttrInstance <> nil then
-            raise EmaxInvalidSubscription.CreateFmt('Multiple maxSubscribe attributes on %s.%s', [aType.ToString, lMethod.Name]);
-          lAttrInstance := maxSubscribeAttribute(lAttr);
-        end;
+      lAttrInstance := SubscriptionAttribute(aType, lMethod);
       if lAttrInstance = nil then
         Continue;
       if lMethod.IsClassMethod then
@@ -4388,29 +4404,22 @@ var
       if Length(lParams) > 1 then
         raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have at most one parameter', [aType.ToString, lMethod.Name]);
 
-      lDelivery := lAttrInstance.Delivery;
-      lName := lAttrInstance.Name;
       lSub := nil;
 
-      if lName = '' then
+      if lAttrInstance.Name = '' then
       begin
         if Length(lParams) <> 1 then
           raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have exactly one parameter for typed topics', [aType.ToString, lMethod.Name]);
-        lParamType := lParams[0].ParamType;
-        if lParamType = nil then
-          raise EmaxInvalidSubscription.CreateFmt('Unable to resolve parameter type for %s.%s', [aType.ToString, lMethod.Name]);
-        lFlags := lParams[0].Flags;
-        if (pfVar in lFlags) or (pfOut in lFlags) then
-          raise EmaxInvalidSubscription.CreateFmt('Parameter of %s.%s must be passed by value or const', [aType.ToString, lMethod.Name]);
+        lParamType := SubscriptionParameter(aType, lMethod, lParams[0]);
         if MethodIsAbstract(lMethod) then
           raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
         lMethodPtr.Code := lMethod.CodeAddress;
         lMethodPtr.Data := aInstance;
         if (lParamType is TRttiInterfaceType) and not IsEqualGUID(TRttiInterfaceType(lParamType).GUID, cGuidNull) then
           lSub := AddAutoBridgeSubscription(AutoBridgeGuidTyped, lParamType.Handle, '', TRttiInterfaceType(lParamType).GUID,
-            lMethodPtr, lDelivery, aInstance)
+            lMethodPtr, lAttrInstance.Delivery, aInstance)
         else
-          lSub := AddAutoBridgeSubscription(AutoBridgeTyped, lParamType.Handle, '', cGuidNull, lMethodPtr, lDelivery,
+          lSub := AddAutoBridgeSubscription(AutoBridgeTyped, lParamType.Handle, '', cGuidNull, lMethodPtr, lAttrInstance.Delivery,
             aInstance);
       end
       else
@@ -4421,24 +4430,19 @@ var
             raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
           lMethodPtr.Code := lMethod.CodeAddress;
           lMethodPtr.Data := aInstance;
-          lSub := SubscribeNamed(TmaxString(lName), MakeNamedAutoMethodProc(lMethodPtr), lDelivery);
+          lSub := SubscribeNamed(TmaxString(lAttrInstance.Name), MakeNamedAutoMethodProc(lMethodPtr), lAttrInstance.Delivery);
         end
         else
         begin
           if Length(lParams) <> 1 then
             raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have zero or one parameter for named topics', [aType.ToString, lMethod.Name]);
-          lParamType := lParams[0].ParamType;
-          if lParamType = nil then
-            raise EmaxInvalidSubscription.CreateFmt('Unable to resolve parameter type for %s.%s', [aType.ToString, lMethod.Name]);
-          lFlags := lParams[0].Flags;
-          if (pfVar in lFlags) or (pfOut in lFlags) then
-            raise EmaxInvalidSubscription.CreateFmt('Parameter of %s.%s must be passed by value or const', [aType.ToString, lMethod.Name]);
+          lParamType := SubscriptionParameter(aType, lMethod, lParams[0]);
           if MethodIsAbstract(lMethod) then
             raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
           lMethodPtr.Code := lMethod.CodeAddress;
           lMethodPtr.Data := aInstance;
-          lSub := AddAutoBridgeSubscription(AutoBridgeNamedTyped, lParamType.Handle, TmaxString(lName), cGuidNull,
-            lMethodPtr, lDelivery, aInstance);
+          lSub := AddAutoBridgeSubscription(AutoBridgeNamedTyped, lParamType.Handle, TmaxString(lAttrInstance.Name), cGuidNull,
+            lMethodPtr, lAttrInstance.Delivery, aInstance);
         end;
       end;
 
@@ -5973,7 +5977,8 @@ begin
     on e: EmaxMainThreadRequired do
       raise;
     on e: Exception do
-      AddDispatchError(aDispatch.Metric, aSub.Mode, aSub.Token, aKind, aIndex, e, aDispatch.Errors, aDispatch.Details);
+      AddDispatchError(DispatchErrorDetail(aDispatch.Metric, aSub.Mode, aSub.Token, aKind, aIndex, e),
+        aDispatch.Errors, aDispatch.Details);
   end;
 end;
 
@@ -6615,12 +6620,12 @@ end;
 
 destructor TmaxBus.TResetSettings.Destroy;
 begin
-  StickyGuids.Free;
-  PresetGuids.Free;
-  PresetNames.Free;
-  PresetTypes.Free;
-  StickyNames.Free;
-  StickyTypes.Free;
+  fStickyGuids.Free;
+  fPresetGuids.Free;
+  fPresetNames.Free;
+  fPresetTypes.Free;
+  fStickyNames.Free;
+  fStickyTypes.Free;
   inherited;
 end;
 
@@ -6632,32 +6637,32 @@ var
   lKvPresetName: TPair<TmaxString, TmaxQueuePreset>;
   lKvPresetGuid: TPair<TGuid, TmaxQueuePreset>;
 begin
-  aSettings.StickyTypes := TmaxBoolDictOfTypeInfo.Create;
-  aSettings.StickyNames := TmaxBoolDictOfString.Create;
-  aSettings.PresetTypes := TmaxPresetDictOfTypeInfo.Create;
-  aSettings.PresetNames := TmaxPresetDictOfString.Create;
-  aSettings.PresetGuids := TmaxPresetDictOfGuid.Create;
-  aSettings.StickyGuids := TDictionary<TGuid, boolean>.Create;
+  aSettings.fStickyTypes := TmaxBoolDictOfTypeInfo.Create;
+  aSettings.fStickyNames := TmaxBoolDictOfString.Create;
+  aSettings.fPresetTypes := TmaxPresetDictOfTypeInfo.Create;
+  aSettings.fPresetNames := TmaxPresetDictOfString.Create;
+  aSettings.fPresetGuids := TmaxPresetDictOfGuid.Create;
+  aSettings.fStickyGuids := TDictionary<TGuid, boolean>.Create;
 
   // Snapshot config without holding it during bus/topic locks (avoid lock-order deadlocks)
   fConfigLock.BeginWrite;
   try
     for lKvStickyType in fStickyTypes do
-      aSettings.StickyTypes.AddOrSetValue(lKvStickyType.Key, True);
+      aSettings.fStickyTypes.AddOrSetValue(lKvStickyType.Key, True);
     for lKvStickyName in fStickyNames do
-      aSettings.StickyNames.AddOrSetValue(lKvStickyName.Key, True);
+      aSettings.fStickyNames.AddOrSetValue(lKvStickyName.Key, True);
     for lKvPresetType in fPresetTypes do
-      aSettings.PresetTypes.AddOrSetValue(lKvPresetType.Key, lKvPresetType.Value);
+      aSettings.fPresetTypes.AddOrSetValue(lKvPresetType.Key, lKvPresetType.Value);
     for lKvPresetName in fPresetNames do
-      aSettings.PresetNames.AddOrSetValue(lKvPresetName.Key, lKvPresetName.Value);
+      aSettings.fPresetNames.AddOrSetValue(lKvPresetName.Key, lKvPresetName.Value);
     for lKvPresetGuid in fPresetGuids do
-      aSettings.PresetGuids.AddOrSetValue(lKvPresetGuid.Key, lKvPresetGuid.Value);
+      aSettings.fPresetGuids.AddOrSetValue(lKvPresetGuid.Key, lKvPresetGuid.Value);
   finally
     fConfigLock.EndWrite;
   end;
 
-  for lKvStickyType in aSettings.StickyTypes do
-    aSettings.StickyGuids.AddOrSetValue(GuidForType(lKvStickyType.Key), True);
+  for lKvStickyType in aSettings.fStickyTypes do
+    aSettings.fStickyGuids.AddOrSetValue(GuidForType(lKvStickyType.Key), True);
 end;
 
 procedure TmaxBus.ResetTypedTopics(aSettings: TResetSettings);
@@ -6672,9 +6677,9 @@ begin
       lKvTyped.Value.ResetTopic;
       lKvTyped.Value.SetMetricName(TypeMetricName(lKvTyped.Key));
       lPreset := TmaxQueuePreset.Unspecified;
-      if aSettings.PresetTypes.TryGetValue(lKvTyped.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
+      if aSettings.fPresetTypes.TryGetValue(lKvTyped.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
         lKvTyped.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if aSettings.StickyTypes.ContainsKey(lKvTyped.Key) then
+      if aSettings.fStickyTypes.ContainsKey(lKvTyped.Key) then
         lKvTyped.Value.SetSticky(True);
     end;
   finally
@@ -6694,9 +6699,9 @@ begin
       lKvNamed.Value.ResetTopic;
       lKvNamed.Value.SetMetricName(NamedMetricName(lKvNamed.Key));
       lPreset := TmaxQueuePreset.Unspecified;
-      if aSettings.PresetNames.TryGetValue(lKvNamed.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
+      if aSettings.fPresetNames.TryGetValue(lKvNamed.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
         lKvNamed.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-      if aSettings.StickyNames.ContainsKey(lKvNamed.Key) then
+      if aSettings.fStickyNames.ContainsKey(lKvNamed.Key) then
         lKvNamed.Value.SetSticky(True);
     end;
   finally
@@ -6718,10 +6723,10 @@ begin
       begin
         lKvInner.Value.ResetTopic;
         lKvInner.Value.SetMetricName(NamedTypeMetricName(lKvName.Key, lKvInner.Key));
-        lPreset := ResolveNamedOfPreset(aSettings.PresetNames, aSettings.PresetTypes, lKvName.Key, lKvInner.Key);
+        lPreset := ResolveNamedOfPreset(aSettings.fPresetNames, aSettings.fPresetTypes, lKvName.Key, lKvInner.Key);
         if (lPreset <> TmaxQueuePreset.Unspecified) then
           lKvInner.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-        if aSettings.StickyNames.ContainsKey(lKvName.Key) or aSettings.StickyTypes.ContainsKey(lKvInner.Key) then
+        if aSettings.fStickyNames.ContainsKey(lKvName.Key) or aSettings.fStickyTypes.ContainsKey(lKvInner.Key) then
           lKvInner.Value.SetSticky(True);
       end;
     end;
@@ -6738,15 +6743,15 @@ begin
   TMonitor.Enter(fGuidLock);
   try
     for lKvGuid in fGuid do
-  begin
-    lKvGuid.Value.ResetTopic;
-    lKvGuid.Value.SetMetricName(GuidMetricName(lKvGuid.Key));
-    lPreset := TmaxQueuePreset.Unspecified;
-    if aSettings.PresetGuids.TryGetValue(lKvGuid.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
-      lKvGuid.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-    if aSettings.StickyGuids.ContainsKey(lKvGuid.Key) then
-      lKvGuid.Value.SetSticky(True);
-  end;
+      begin
+        lKvGuid.Value.ResetTopic;
+        lKvGuid.Value.SetMetricName(GuidMetricName(lKvGuid.Key));
+        lPreset := TmaxQueuePreset.Unspecified;
+        if aSettings.fPresetGuids.TryGetValue(lKvGuid.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
+          lKvGuid.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
+        if aSettings.fStickyGuids.ContainsKey(lKvGuid.Key) then
+          lKvGuid.Value.SetSticky(True);
+      end;
   finally
     TMonitor.Exit(fGuidLock);
   end;

@@ -551,25 +551,12 @@ var
   lGate: TGatedRawThreadScheduler;
   lLock: TCriticalSection;
   lProbe: TRecordingScheduler;
-  lScheduler: IEventNexusScheduler;
+  lSubscription: ImaxSubscription;
   lValues: TList<Integer>;
-begin
-  TTestableRawThreadScheduler.ResetCreatedThreadCount;
-  lGate := TGatedRawThreadScheduler.Create(2);
-  lProbe := TRecordingScheduler.Create(lGate);
-  lScheduler := lProbe;
-  lBus := TmaxBus.Create(lScheduler);
-  lDelivered := TEvent.Create(nil, True, False, '');
-  lLock := TCriticalSection.Create;
-  lValues := TList<Integer>.Create;
-  try
-    maxBusObj(lBus).EnableCoalesceNamedOf<Integer>(cTopicName,
-      function(const aValue: Integer): TmaxString
-      begin
-        Result := 'same';
-      end,
-      0);
-    maxBusObj(lBus).SubscribeNamedOf<Integer>(cTopicName,
+
+  procedure SubscribeRecorder;
+  begin
+    lSubscription := maxBusObj(lBus).SubscribeNamedOf<Integer>(cTopicName,
       procedure(const aValue: Integer)
       begin
         lLock.Enter;
@@ -580,34 +567,11 @@ begin
           lLock.Leave;
         end;
       end);
+    Check(lSubscription.IsActive);
+  end;
 
-    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 1);
-    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 2);
-
-    CheckEquals(1, lProbe.DelayedCallCount, 'RawThread should schedule one zero-window flush for the first burst');
-    Check(lProbe.LastDelayUs > 0, 'RawThread should request a positive delay for zero-window coalescing');
-    Check(lGate.WaitUntilStarted(0, 2000), 'Stale raw-thread zero-window callback did not reach the gate');
-
-    lBus.Clear;
-
-    maxBusObj(lBus).SubscribeNamedOf<Integer>(cTopicName,
-      procedure(const aValue: Integer)
-      begin
-        lLock.Enter;
-        try
-          lValues.Add(aValue);
-          lDelivered.SetEvent;
-        finally
-          lLock.Leave;
-        end;
-      end);
-
-    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 3);
-    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 4);
-
-    CheckEquals(2, lProbe.DelayedCallCount, 'RawThread should schedule a fresh zero-window flush after Clear');
-    Check(lGate.WaitUntilStarted(1, 2000), 'Fresh raw-thread zero-window callback did not reach the gate');
-
+  procedure CheckStaleFlush;
+  begin
     lGate.ReleaseSlot(0);
     Check(lGate.WaitUntilCompleted(0, 2000), 'Stale raw-thread zero-window callback did not finish after release');
     lLock.Enter;
@@ -616,7 +580,10 @@ begin
     finally
       lLock.Leave;
     end;
+  end;
 
+  procedure CheckFreshFlush;
+  begin
     lDelivered.ResetEvent;
     lGate.ReleaseSlot(1);
     Check(lGate.WaitUntilCompleted(1, 2000), 'Fresh raw-thread zero-window callback did not finish after release');
@@ -629,6 +596,44 @@ begin
     finally
       lLock.Leave;
     end;
+  end;
+begin
+  TTestableRawThreadScheduler.ResetCreatedThreadCount;
+  lGate := TGatedRawThreadScheduler.Create(2);
+  lProbe := TRecordingScheduler.Create(lGate);
+  lBus := TmaxBus.Create(lProbe);
+  lDelivered := TEvent.Create(nil, True, False, '');
+  lLock := TCriticalSection.Create;
+  lValues := TList<Integer>.Create;
+  try
+    maxBusObj(lBus).EnableCoalesceNamedOf<Integer>(cTopicName,
+      function(const aValue: Integer): TmaxString
+      begin
+        Result := 'same';
+      end,
+      0);
+    SubscribeRecorder;
+
+    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 1);
+    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 2);
+
+    CheckEquals(1, lProbe.DelayedCallCount, 'RawThread should schedule one zero-window flush for the first burst');
+    Check(lProbe.LastDelayUs > 0, 'RawThread should request a positive delay for zero-window coalescing');
+    Check(lGate.WaitUntilStarted(0, 2000), 'Stale raw-thread zero-window callback did not reach the gate');
+
+    lBus.Clear;
+
+    SubscribeRecorder;
+
+    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 3);
+    maxBusObj(lBus).PostNamedOf<Integer>(cTopicName, 4);
+
+    CheckEquals(2, lProbe.DelayedCallCount, 'RawThread should schedule a fresh zero-window flush after Clear');
+    Check(lGate.WaitUntilStarted(1, 2000), 'Fresh raw-thread zero-window callback did not reach the gate');
+
+    CheckStaleFlush;
+    CheckFreshFlush;
+
   finally
     lGate.ReleaseAll;
     maxBusObj(lBus).EnableCoalesceNamedOf<Integer>(cTopicName, nil);
