@@ -929,6 +929,9 @@ uses
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ENDIF}
+  {$IFDEF LINUX}
+  Posix.SysMman, Posix.Unistd,
+  {$ENDIF}
   maxLogic.EventNexus.Threading.MaxAsync,
   maxLogic.EventNexus.Threading.RawThread
   ;
@@ -980,7 +983,6 @@ type
     fHooks: TDictionary<TClass, Pointer>;
     fLock: TCriticalSection;
     function EnsureHook(const aObj: TObject): boolean;
-    function LocateFreeInstanceSlot(const aClass: TClass; const aOrig: Pointer): PPointer;
     function PrepareFreeInstance(const aObj: TObject): Pointer;
   public
     constructor Create;
@@ -1054,70 +1056,131 @@ begin
 end;
 
 {$IFDEF MSWINDOWS}
-// Let the compiler select the virtual slot for the target ABI.
 function FreeInstanceOffset: Integer;
 asm
   MOV EAX, VMTOFFSET TObject.FreeInstance
 end;
+{$ELSE}
+function FreeInstanceOffset: Integer;
+var
+  lContext: TRttiContext;
+  lMethod: TRttiMethod;
+begin
+  lContext := TRttiContext.Create;
+  try
+    lMethod := lContext.GetType(TObject).GetMethod('FreeInstance');
+    if (lMethod = nil) or (lMethod.DispatchKind <> dkVtable) or (lMethod.VirtualIndex >= 0) then
+      raise EmaxInvalidSubscription.Create('FreeInstance virtual slot unavailable');
+    Result := lMethod.VirtualIndex * SizeOf(Pointer);
+  finally
+    lContext.Free;
+  end;
+end;
 {$ENDIF}
 
-function TDelphiWeakRegistry.LocateFreeInstanceSlot(const aClass: TClass;
-  const aOrig: Pointer): PPointer;
-begin
-  {$IFDEF MSWINDOWS}
-  Result := PPointer(NativeInt(aClass) + FreeInstanceOffset);
-  {$ELSE}
-  Result := PPointer(NativeInt(aClass) + vmtFreeInstance);
-  {$ENDIF}
-  if (Result = nil) or (Result^ <> aOrig) then
-    Result := nil;
-end;
-
-function TDelphiWeakRegistry.EnsureHook(const aObj: TObject): boolean;
+{$IFDEF LINUX}
+function LinuxSlotProtection(aSlot: PPointer): Integer;
 var
-  lClass: TClass;
-  lOrig: Pointer;
-  lSlot: PPointer;
-  {$IFDEF MSWINDOWS}
+  lReader: TStreamReader;
+  lLine: string;
+  lDash, lSpace: Integer;
+  lFirst, lLimit: UInt64;
+begin
+  lReader := TStreamReader.Create('/proc/self/maps');
+  try
+    while not lReader.EndOfStream do
+    begin
+      lLine := lReader.ReadLine;
+      lDash := Pos('-', lLine);
+      lSpace := Pos(' ', lLine);
+      if (lDash < 2) or (lSpace <= lDash) or (lSpace + 4 > Length(lLine)) then
+        Continue;
+      if not TryStrToUInt64('$' + Copy(lLine, 1, lDash - 1), lFirst) or
+        not TryStrToUInt64('$' + Copy(lLine, lDash + 1, lSpace - lDash - 1), lLimit) then
+        Continue;
+      if (NativeUInt(aSlot) < lFirst) or (NativeUInt(aSlot) + SizeOf(Pointer) > lLimit) then
+        Continue;
+      if Copy(lLine, lSpace + 1, 4) = 'r--p' then
+        Exit(PROT_READ);
+      if Copy(lLine, lSpace + 1, 4) = 'rw-p' then
+        Exit(PROT_READ or PROT_WRITE);
+      Break;
+    end;
+  finally
+    lReader.Free;
+  end;
+  raise EmaxInvalidSubscription.Create('Weak tracking requires a private non-executable VMT page');
+end;
+{$ENDIF}
+
+procedure InstallFreeInstanceHook(aSlot: PPointer);
+{$IF Defined(MSWINDOWS)}
+var
   lOldProtect: Cardinal;
 begin
-  Result := False;
+  if not VirtualProtect(aSlot, SizeOf(Pointer), PAGE_EXECUTE_READWRITE, lOldProtect) then
+    RaiseLastOSError;
+  try
+    aSlot^ := @DelphiWeakFreeInstanceHook;
+  finally
+    if not VirtualProtect(aSlot, SizeOf(Pointer), lOldProtect, lOldProtect) then
+      RaiseLastOSError;
+  end;
+end;
+{$ELSEIF Defined(LINUX)}
+var
+  lPage: Pointer;
+  lSize, lProtection: Integer;
+begin
+  lSize := sysconf(_SC_PAGESIZE);
+  if lSize <= 0 then
+    raise EmaxInvalidSubscription.Create('Cannot determine Linux page size');
+  lPage := Pointer(NativeUInt(aSlot) - NativeUInt(aSlot) mod NativeUInt(lSize));
+  lProtection := LinuxSlotProtection(aSlot);
+  if (lProtection and PROT_WRITE) <> 0 then
+  begin
+    aSlot^ := @DelphiWeakFreeInstanceHook;
+    Exit;
+  end;
+  if mprotect(lPage, lSize, lProtection or PROT_WRITE) <> 0 then
+    RaiseLastOSError;
+  try
+    aSlot^ := @DelphiWeakFreeInstanceHook;
+  finally
+    if mprotect(lPage, lSize, lProtection) <> 0 then
+      RaiseLastOSError;
+  end;
+end;
+{$ELSE}
+begin
+  raise EmaxInvalidSubscription.Create('Weak tracking unavailable on this platform');
+end;
+{$ENDIF}
+
+function TDelphiWeakRegistry.EnsureHook(const aObj: TObject): Boolean;
+var
+  lClass: TClass;
+  lSlot: PPointer;
+begin
   if aObj = nil then
-    exit;
+    Exit(False);
   lClass := aObj.ClassType;
   fLock.Enter;
   try
     if fHooks.ContainsKey(lClass) then
-      exit(True);
-  finally
-    fLock.Leave;
-  end;
-
-  lOrig := PPointer(NativeInt(lClass) + FreeInstanceOffset)^;
-  if lOrig = @DelphiWeakFreeInstanceHook then
-    exit(True);
-
-  lSlot := LocateFreeInstanceSlot(lClass, lOrig);
-  if lSlot = nil then
-    exit(False);
-
-  fLock.Enter;
-  try
-    if fHooks.ContainsKey(lClass) then
-      exit(True);
-    fHooks.Add(lClass, lOrig);
-    {$IFDEF MSWINDOWS}
-    if VirtualProtect(lSlot, SizeOf(Pointer), PAGE_EXECUTE_READWRITE, lOldProtect) then
+      Exit(True);
+    lSlot := PPointer(NativeInt(lClass) + FreeInstanceOffset);
+    if (lSlot^ = nil) or (lSlot^ = @DelphiWeakFreeInstanceHook) then
+      Exit(False);
+    fHooks.Add(lClass, lSlot^);
     try
-      lSlot^ := @DelphiWeakFreeInstanceHook;
-    finally
-      VirtualProtect(lSlot, SizeOf(Pointer), lOldProtect, lOldProtect);
-    end
-    else
-      exit(False);
-    {$ELSE}
-    lSlot^ := @DelphiWeakFreeInstanceHook;
-    {$ENDIF}
+      InstallFreeInstanceHook(lSlot);
+    except
+      // A failed permission restore can leave the hook installed.
+      if lSlot^ <> @DelphiWeakFreeInstanceHook then
+        fHooks.Remove(lClass);
+      raise;
+    end;
     Result := True;
   finally
     fLock.Leave;
@@ -1165,7 +1228,7 @@ begin
   if aObj = nil then
     exit(0);
   if not EnsureHook(aObj) then
-    exit(0);
+    raise EmaxInvalidSubscription.Create('Cannot track weak receiver lifetime');
   fLock.Enter;
   try
     if fEntries.TryGetValue(aObj, lState) then
@@ -1259,7 +1322,6 @@ begin
     raise Exception.Create(SInvalidBusImplementation);
   TmaxBus(lBusImpl.GetSelf).AutoUnsubscribeInstance(aInstance);
 end;
-{$ENDIF}
 
 var
   gObserverFailures: Int64;

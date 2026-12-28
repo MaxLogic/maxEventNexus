@@ -39,6 +39,7 @@ uses
   MaxEventNexus.WeakDispatch.Tests in 'src\MaxEventNexus.WeakDispatch.Tests.pas',
   MaxEventNexus.BusLifetime.Tests in 'src\MaxEventNexus.BusLifetime.Tests.pas',
   MaxEventNexus.StickyLifetime.Tests in 'src\MaxEventNexus.StickyLifetime.Tests.pas',
+  MaxEventNexus.PlatformLifetime.Tests in 'src\MaxEventNexus.PlatformLifetime.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

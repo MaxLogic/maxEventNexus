@@ -416,6 +416,13 @@ Delay-resolution note:
 - `SubscribeStrong<T>`, `SubscribeNamedOfStrong<T>`, and `SubscribeGuidOfStrong<T>` intentionally skip weak-target checks for callers that can guarantee subscriber lifetime through unsubscribe/release.
 - Use the strong variants only when we fully control the subscriber lifetime and want to skip weak-liveness overhead.
 
+On Delphi 12 Linux64 the weak receiver and mailbox registry reads
+`/proc/self/maps` and uses `mprotect` to update a private, non-executable
+virtual method table page when necessary. It restores the original protection.
+Registration raises if safe tracking is unavailable. Use
+`tests/PlatformLifetimeProbe.dpr` for the native Linux smoke test covering a
+live receiver, a destroyed receiver and owner-thread mailbox delivery.
+
 Inject at runtime:
 
 ```pascal

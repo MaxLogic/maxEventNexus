@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Restore Linux64 compilation and validate weak receiver tracking against the platform VMT and page permissions. (NEXUS-1188)
 - Release sticky payloads outside topic and registry locks on disable and Clear, preserving active configuration. (NEXUS-1185)
 - Detach pending callbacks, subscriptions and mailbox work safely when an isolated bus is released. (NEXUS-1180)
 - Recheck weak receiver identity for sticky replay and attributed named delivery, including reused object addresses. (NEXUS-1186)
