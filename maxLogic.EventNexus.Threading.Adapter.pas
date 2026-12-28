@@ -21,7 +21,22 @@ function ProcAssigned(const aProc: TmaxProc): Boolean; inline;
 
 function CeilDelayMs(aDelayUs: Integer): Integer; inline;
 
+// A worker cannot wait for its own pool to stop.
+procedure FreeFromAnotherThread(aBackend: TObject);
+
 implementation
+
+uses
+  System.Classes;
+
+procedure FreeFromAnotherThread(aBackend: TObject);
+begin
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      aBackend.Free;
+    end).Start;
+end;
 
 function CeilDelayMs(aDelayUs: Integer): Integer;
 begin

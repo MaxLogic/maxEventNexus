@@ -6,7 +6,8 @@ uses
   System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
   DUnitX.TestFramework,
   maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.Adapter,
-  maxLogic.EventNexus.Threading.RawThread, MaxEventNexus.Main.Tests, MaxEventNexus.Testing;
+  maxLogic.EventNexus.Threading.MaxAsync, maxLogic.EventNexus.Threading.RawThread,
+  maxLogic.EventNexus.Threading.TTask, MaxEventNexus.Main.Tests, MaxEventNexus.Testing;
 
 type
   TSwapScheduler = class(TInterfacedObject, IEventNexusScheduler)
@@ -21,8 +22,12 @@ type
 
   [TestFixture]
   TTestHookSwap = class(TmaxTestCase)
+  private
+    procedure ReplaceOnWorker(aUsePool: Boolean);
   published
     procedure SchedulerSurvivesConcurrentSwap;
+    procedure MaxAsyncWorkerCanReleaseScheduler;
+    procedure TTaskWorkerCanReleaseScheduler;
     procedure ObserverCanUninstall;
     procedure NoDuplicateOrLostDispatch;
   end;
@@ -125,6 +130,88 @@ begin
     lRelease.Free;
     lDestroyed.Free;
   end;
+end;
+
+procedure InstallWorker(aUsePool: Boolean);
+begin
+  if aUsePool then
+    maxSetAsyncScheduler(CreateTTaskScheduler)
+  else
+    maxSetAsyncScheduler(CreateMaxAsyncScheduler);
+end;
+
+procedure TTestHookSwap.ReplaceOnWorker(aUsePool: Boolean);
+var
+  lBus: ImaxBus;
+  lPrevious: IEventNexusScheduler;
+  lFirst, lSecond: ImaxSubscription;
+  lSubmitted, lStarted, lRelease, lDone: TEvent;
+  lHits, lTimedOut: Integer;
+begin
+  lHits := 0;
+  lTimedOut := 0;
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := maxGetAsyncScheduler;
+  lStarted := TEvent.Create(nil, True, False, '');
+  lRelease := TEvent.Create(nil, True, False, '');
+  lSubmitted := TEvent.Create(nil, True, False, '');
+  lDone := TEvent.Create(nil, True, False, '');
+  try
+    InstallWorker(aUsePool);
+    lFirst := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        if (aValue = 1) and (lSubmitted.WaitFor(10000) <> wrSignaled) then
+          TInterlocked.Increment(lTimedOut);
+        TInterlocked.Increment(lHits);
+      end, Async);
+    lSecond := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        TInterlocked.Increment(lHits);
+        if aValue = 1 then
+        begin
+          lStarted.SetEvent;
+          if lRelease.WaitFor(10000) <> wrSignaled then
+            TInterlocked.Increment(lTimedOut);
+        end else begin
+          lDone.SetEvent;
+        end;
+      end, Background);
+    maxBusObj(lBus).Post<Integer>(1);
+    lSubmitted.SetEvent;
+    Check(lStarted.WaitFor(5000) = wrSignaled, 'Background handler did not start');
+    maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
+    maxBusObj(lBus).Post<Integer>(2);
+    lRelease.SetEvent;
+    Check(lDone.WaitFor(5000) = wrSignaled, 'Second batch stalled during worker shutdown');
+    CheckEquals(0, lTimedOut, 'Replacement waited on the held worker');
+    CheckEquals(4, lHits);
+  finally
+    lRelease.SetEvent;
+    lSubmitted.SetEvent;
+    if lFirst <> nil then
+      lFirst.WaitAndUnsubscribe(5000);
+    if lSecond <> nil then
+      lSecond.WaitAndUnsubscribe(5000);
+    maxSetAsyncScheduler(lPrevious);
+    lBus.Clear;
+    lStarted.Free;
+    lRelease.Free;
+    lSubmitted.Free;
+    lDone.Free;
+  end;
+end;
+
+procedure TTestHookSwap.MaxAsyncWorkerCanReleaseScheduler;
+begin
+  ReplaceOnWorker(False);
+end;
+
+procedure TTestHookSwap.TTaskWorkerCanReleaseScheduler;
+begin
+  ReplaceOnWorker(True);
 end;
 
 procedure TTestHookSwap.ObserverCanUninstall;

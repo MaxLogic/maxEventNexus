@@ -48,7 +48,10 @@ end;
 
 destructor TmaxTTaskScheduler.Destroy;
 begin
-  fPool.Free;
+  if (TTask.CurrentTask <> nil) and (TThreadPool.Current = fPool) then
+    FreeFromAnotherThread(fPool)
+  else
+    fPool.Free;
   inherited Destroy;
 end;
 

@@ -38,6 +38,9 @@ function CreateMaxAsyncScheduler: IEventNexusScheduler;
 
 implementation
 
+threadvar
+  gWorkerProcessor: TObject;
+
 constructor TMaxAsyncWorkItem.Create(const aProc: TmaxProc);
 begin
   inherited Create;
@@ -56,20 +59,30 @@ end;
 
 constructor TmaxAsyncScheduler.Create;
 var
+  lProcessor: TObject;
   lWorkerCount: Integer;
   lQueueCapacity: Integer;
 begin
   inherited Create;
   fProcessor := TAsyncCollectionProcessor<TMaxAsyncWorkItem>.Create;
+  lProcessor := fProcessor;
   fProcessor.Proc :=
     procedure(const aItem: TMaxAsyncWorkItem)
+    var
+      lPrevious: TObject;
     begin
       if aItem = nil then
         Exit;
+      lPrevious := gWorkerProcessor;
+      gWorkerProcessor := lProcessor;
       try
-        aItem.Execute;
+        try
+          aItem.Execute;
+        finally
+          aItem.Free;
+        end;
       finally
-        aItem.Free;
+        gWorkerProcessor := lPrevious;
       end;
     end;
 
@@ -88,7 +101,10 @@ end;
 
 destructor TmaxAsyncScheduler.Destroy;
 begin
-  fProcessor.Free;
+  if (fProcessor <> nil) and (gWorkerProcessor = fProcessor) then
+    FreeFromAnotherThread(fProcessor)
+  else
+    fProcessor.Free;
   inherited;
 end;
 

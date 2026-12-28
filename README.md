@@ -425,6 +425,8 @@ EventNexus dispatch paths make heavy use of closures/managed values under async 
 Use the maxSet functions for concurrent scheduler and callback changes.
 An invocation already in progress can finish on the previous instance. Direct
 access to the legacy callback variables requires external synchronization.
+A custom scheduler can receive its final release on its own worker. In that
+case, hand off any blocking worker shutdown to another thread.
 
 Trace and metric callbacks run outside topic monitors. If either raises, the
 bus increments `maxObserverFailureCount` and calls the async error handler when
