@@ -9,9 +9,10 @@ uses
   maxLogic.EventNexus.Threading.MaxAsync;
 
 type
-  TBenchmarkMode = (BenchmarkEventBus, BenchmarkMailboxDirect, BenchmarkMailboxBus);
+  TBenchmarkMode = (BenchmarkEventBus, BenchmarkMailboxDirect, BenchmarkMailboxBus, BenchmarkWildcardMiss);
 
   TBenchmarkConfig = record
+    Runs: Integer;
     Producers: Integer;
     Consumers: Integer;
     Events: Integer;
@@ -269,6 +270,8 @@ end;
 
 function ParseBenchmarkMode(const aValue: string): TBenchmarkMode;
 begin
+  if SameText(aValue, 'wildcard-miss') then
+    Exit(BenchmarkWildcardMiss);
   if SameText(aValue, 'mailbox-direct') then
     Exit(BenchmarkMailboxDirect);
   if SameText(aValue, 'mailbox-bus') then
@@ -289,6 +292,7 @@ var
   i: Integer;
   lArg: string;
 begin
+  aCfg.Runs := 21;
   aCfg.Producers := 1;
   aCfg.Consumers := 1;
   aCfg.Events := 100000;
@@ -302,7 +306,9 @@ begin
   for i := 1 to ParamCount do
   begin
     lArg := ParamStr(i);
-    if StartsText(cPrefixProducers, lArg) then
+    if StartsText('--runs=', lArg) then
+      aCfg.Runs := StrToInt(Copy(lArg, Length('--runs=') + 1))
+    else if StartsText(cPrefixProducers, lArg) then
       aCfg.Producers := StrToIntDef(Copy(lArg, Length(cPrefixProducers) + 1), aCfg.Producers)
     else if StartsText(cPrefixConsumers, lArg) then
       aCfg.Consumers := StrToIntDef(Copy(lArg, Length(cPrefixConsumers) + 1), aCfg.Consumers)
@@ -573,12 +579,104 @@ begin
   end;
 end;
 
+procedure ReportBatches(const aPath: string; aSize: Integer; var aSamples: TArray<Double>);
+var
+  i, lCount: Integer;
+  lMedian: Double;
+begin
+  lCount := Length(aSamples);
+  for i := 0 to lCount - 1 do
+    Writeln(Format('%s size=%d batch=%d us/post=%.4f', [aPath, aSize, i + 1, aSamples[i]], TFormatSettings.Invariant));
+  TArray.Sort<Double>(aSamples);
+  lMedian := (aSamples[(lCount - 1) div 2] + aSamples[lCount div 2]) / 2;
+  Writeln(Format('%s size=%d median=%.4f p95=%.4f min=%.4f max=%.4f',
+    [aPath, aSize, lMedian, aSamples[lCount - 1 - lCount div 20], aSamples[0], aSamples[lCount - 1]],
+    TFormatSettings.Invariant));
+end;
+
+procedure MeasureMisses(aSize, aEvents, aRuns: Integer);
+const
+  cName = 'actual.event.name';
+var
+  lOwner: ImaxBus;
+  lBus: TmaxBus;
+  lSubs: TArray<ImaxSubscription>;
+  i, lExact, lWild: Integer;
+  lPost, lResult: TArray<Double>;
+
+  procedure Batch(aResult: Boolean; aRun: Integer; var aSamples: TArray<Double>);
+  var
+    j: Integer;
+    lClock: TStopwatch;
+  begin
+    lExact := 0;
+    lWild := 0;
+    lClock := TStopwatch.StartNew;
+    if aResult then
+    begin
+      for j := 1 to aEvents do
+        if lBus.PostResultNamed(cName) <> TmaxPostResult.DispatchedInline then
+          raise Exception.Create('Unexpected named result');
+    end else begin
+      for j := 1 to aEvents do
+        lBus.PostNamed(cName);
+    end;
+    lClock.Stop;
+    if (lExact <> aEvents) or (lWild <> 0) then
+      raise Exception.Create('Incorrect wildcard delivery');
+    if aRun > 0 then
+      aSamples[aRun - 1] := lClock.ElapsedTicks * 1.0E6 / TStopwatch.Frequency / aEvents;
+  end;
+
+begin
+  lOwner := TmaxBus.Create(CreateMaxAsyncScheduler);
+  lBus := maxBusObj(lOwner);
+  SetLength(lSubs, aSize + 1);
+  lSubs[0] := lBus.SubscribeNamed(cName,
+    procedure
+    begin
+      Inc(lExact);
+    end);
+  for i := 1 to aSize do
+    lSubs[i] := lBus.SubscribeNamedWildcard('other.' + IntToStr(i) + '*',
+      procedure
+      begin
+        Inc(lWild);
+      end);
+  for i := 0 to aSize do
+    if not lSubs[i].IsActive then
+      raise Exception.Create('Inactive benchmark receiver');
+  SetLength(lPost, aRuns);
+  SetLength(lResult, aRuns);
+  for i := 0 to aRuns do
+  begin
+    if Odd(i) then
+      Batch(True, i, lResult);
+    Batch(False, i, lPost);
+    if not Odd(i) then
+      Batch(True, i, lResult);
+  end;
+  ReportBatches('PostNamed', aSize, lPost);
+  ReportBatches('PostResultNamed', aSize, lResult);
+end;
+
+procedure RunWildcardMiss(const aCfg: TBenchmarkConfig);
+begin
+  if (aCfg.Runs < 1) or (aCfg.Events < 1) then
+    raise EArgumentException.Create('Runs and events must be positive');
+  MeasureMisses(0, aCfg.Events, aCfg.Runs);
+  MeasureMisses(32, aCfg.Events, aCfg.Runs);
+  MeasureMisses(256, aCfg.Events, aCfg.Runs);
+end;
+
 var
   lCfg: TBenchmarkConfig;
 
 begin
   ParseArgs(lCfg);
   case lCfg.Mode of
+    BenchmarkWildcardMiss:
+      RunWildcardMiss(lCfg);
     BenchmarkEventBus:
       RunEventBusBenchmark(lCfg);
     BenchmarkMailboxDirect,

@@ -16,6 +16,23 @@ Create the ignored `reference` directory. Save each linked raw file there under 
 - `./build-delphi.sh bench/SchedulerCompare.dproj -config Release`
 - `./build-delphi.sh bench/BenchHarness.dproj -config Release -enforce-diagnostics-policy -diagnostics-policy build/diagnostics-policy.regex`
 
+## Named routing measurements
+
+Build BenchHarness in Delphi 12 Win32 Release. Run `bench\BenchHarness.exe --mode=wildcard-miss --events=2000 --runs=21`. A single producer alternates two paths after one warmup each. One exact receiver must run once per call, every result must be inline and all retained `other.<i>*` wildcards must miss `actual.event.name`. Output gives each batch mean in microseconds per call and the median, nearest-rank p95 and range across batches. These are batch statistics, not individual latency percentiles.
+
+On a Threadripper PRO 3975WX, the same harness against f0d6276 and the single-pass route produced the following results. Each cell gives median / p95 (min to max).
+
+| Prefixes | API | Before | After |
+| --- | --- | --- | --- |
+| 0 | PostNamed | 1.858 / 1.883 (1.831-1.886) | 1.836 / 1.852 (1.803-1.852) |
+| 0 | PostResultNamed | 2.946 / 2.984 (2.911-2.992) | 1.837 / 1.846 (1.815-1.848) |
+| 32 | PostNamed | 3.226 / 3.456 (3.207-3.728) | 2.007 / 2.103 (1.949-2.125) |
+| 32 | PostResultNamed | 5.686 / 5.736 (5.619-5.873) | 2.004 / 2.030 (1.966-2.033) |
+| 256 | PostNamed | 12.539 / 12.990 (12.440-13.417) | 3.033 / 3.050 (3.015-3.051) |
+| 256 | PostResultNamed | 24.313 / 24.644 (24.116-24.872) | 3.036 / 3.049 (3.020-3.056) |
+
+At 256 prefixes, delaying result allocation alone reduced the PostResultNamed median to 15.960. Rejecting different initial letters before copying alone reduced it to 13.582. With both changes and one routing pass a repeat measured 24.160 before and 3.049 after. This workload does not measure dense matches or lock contention.
+
 ## EventNexus workload (`BenchHarness.pas`)
 
 Purpose:

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Route named posts once and report the actual queue admission result. Avoid copying obviously different prefixes and allocating result arrays on wildcard misses. (NEXUS-1190)
 - Pin benchmark peer sources in the setup guide and diagnose missing comparison units before compiling. (NEXUS-1189)
 - Apply the current explicit named queue policy when the first payload subscription races configuration. (NEXUS-1195)
 - Restore Linux64 compilation and validate weak receiver tracking against the platform VMT and page permissions. (NEXUS-1188)

@@ -650,7 +650,6 @@ type
             const aHandler: TmaxProcOf<t>; const aValue: t; aToken: TmaxSubscriptionToken;
             const aState: ImaxSubscriptionState; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): Boolean;
           function TryPostTypedWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
-          function TryPostNamedWithMailboxOutcome(const aName: TmaxString; out aMailboxAccepted: Boolean): Boolean;
           function TryPostNamedOfWithMailboxOutcome<t>(const aName: TmaxString; const aEvent: t;
             out aMailboxAccepted: Boolean): Boolean;
           function TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
@@ -682,7 +681,7 @@ type
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
     procedure DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
       const aWildcards: TArray<TNamedWildcardSubscriber>);
-    function PublishNamed(const aName: TmaxString; aTryPost: Boolean; out aMailboxAccepted: Boolean): Boolean;
+    function PublishNamed(const aName: TmaxString; aTryPost: Boolean): TmaxPostResult;
     function EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>; out aFrame: TmaxInvocation): Boolean;
     procedure InvokeTypedPosting<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
       const aSub: TTypedSubscriber<t>; const aValue: t; aIndex: Integer; var aDispatch: TTypedDispatch);
@@ -1477,6 +1476,9 @@ begin
     Exit(True);
   if Length(aName) < Length(aPrefix) then
     Exit(False);
+  // SameText folds ASCII case. Reject different initial letters before copying.
+  if (Ord(aName[1]) or $20) <> (Ord(aPrefix[1]) or $20) then
+    Exit(False);
   Result := SameText(Copy(aName, 1, Length(aPrefix)), aPrefix);
 end;
 
@@ -1623,32 +1625,28 @@ end;
 
 function TmaxBus.SnapshotNamedWildcardMatches(const aName: TmaxString): TArray<TNamedWildcardSubscriber>;
 var
-  lCount: integer;
-  lIdx: integer;
-  lMatchCount: integer;
+  i, lMatches: Integer;
+  lSnapshot: TArray<TNamedWildcardSubscriber>;
 begin
+  Result := nil;
   TMonitor.Enter(fNamedWildcardLock);
   try
     RefreshNamedWildcardSnapshotLocked;
-    lCount := Length(fNamedWildcardSnapshot);
-    if lCount = 0 then
-    begin
-      Result := nil;
-      Exit;
-    end;
-
-    SetLength(Result, lCount);
-    lMatchCount := 0;
-    for lIdx := 0 to lCount - 1 do
-      if WildcardPrefixMatches(fNamedWildcardSnapshot[lIdx].Prefix, aName) then
-      begin
-        Result[lMatchCount] := fNamedWildcardSnapshot[lIdx];
-        Inc(lMatchCount);
-      end;
-    SetLength(Result, lMatchCount);
+    lSnapshot := fNamedWildcardSnapshot;
   finally
     TMonitor.Exit(fNamedWildcardLock);
   end;
+  lMatches := 0;
+  for i := 0 to High(lSnapshot) do
+    if WildcardPrefixMatches(lSnapshot[i].Prefix, aName) then
+    begin
+      if lMatches = 0 then
+        SetLength(Result, Length(lSnapshot) - i);
+      Result[lMatches] := lSnapshot[i];
+      Inc(lMatches);
+    end;
+  if lMatches > 0 then
+    SetLength(Result, lMatches);
 end;
 
 class procedure TmaxBus.MergeDispatchError(const aSource: EmaxDispatchError; var aErrors: TmaxExceptionList;
@@ -6186,24 +6184,23 @@ begin
     raise EmaxDispatchError.Create(aDispatch.Errors, aDispatch.Details);
 end;
 
-function TmaxBus.PublishNamed(const aName: TmaxString; aTryPost: Boolean; out aMailboxAccepted: Boolean): Boolean;
+function TmaxBus.PublishNamed(const aName: TmaxString; aTryPost: Boolean): TmaxPostResult;
 var
   lDispatch: TNamedDispatch;
   lSubs: TArray<TNamedSubscriber>;
   lWildcards: TArray<TNamedWildcardSubscriber>;
   lCacheOnly, lInline: Boolean;
 begin
-  aMailboxAccepted := False;
   lWildcards := SnapshotNamedWildcardMatches(aName);
   lDispatch := Default(TNamedDispatch);
   lDispatch.Topic := ResolveNamedPost(aName, Length(lWildcards) <> 0, lCacheOnly);
   if lDispatch.Topic = nil then
-    Exit(True);
+    Exit(TmaxPostResult.NoTopic);
   if lCacheOnly and aTryPost then
   begin
     lDispatch.Topic.Cache;
     lDispatch.Topic.AddPost;
-    Exit(True);
+    Exit(TmaxPostResult.DispatchedInline);
   end;
   lDispatch.Metric := lDispatch.Topic.MetricName;
   if lDispatch.Metric = '' then
@@ -6215,66 +6212,35 @@ begin
   lDispatch.Topic.Cache;
   lDispatch.Topic.AddPost;
   if (Length(lSubs) = 0) and (Length(lWildcards) = 0) then
-    Exit(True);
-  Result := lDispatch.Topic.EnqueueWithDispatchFlag(
+    Exit(TmaxPostResult.DispatchedInline);
+  if not lDispatch.Topic.EnqueueWithDispatchFlag(
     procedure
     begin
       DispatchNamedSnapshot(lDispatch, lSubs, lWildcards);
-    end, lInline);
-  if lInline then
-  begin
-    aMailboxAccepted := lDispatch.MailboxAccepted;
-    Result := lDispatch.Accepted;
-  end;
+    end, lInline) then
+    Exit(TmaxPostResult.Dropped);
+  if not lInline then
+    Exit(TmaxPostResult.Queued);
+  if not lDispatch.Accepted then
+    Exit(TmaxPostResult.Dropped);
+  if lDispatch.MailboxAccepted then
+    Exit(TmaxPostResult.Queued);
+  Result := TmaxPostResult.DispatchedInline;
 end;
 
 procedure TmaxBus.PostNamed(const aName: TmaxString);
-var
-  lMailboxAccepted: Boolean;
 begin
-  PublishNamed(aName, False, lMailboxAccepted);
-end;
-
-function TmaxBus.TryPostNamedWithMailboxOutcome(const aName: TmaxString; out aMailboxAccepted: Boolean): Boolean;
-begin
-  Result := PublishNamed(aName, True, aMailboxAccepted);
+  PublishNamed(aName, False);
 end;
 
 function TmaxBus.TryPostNamed(const aName: TmaxString): boolean;
-var
-  lMailboxAccepted: Boolean;
 begin
-  Result := TryPostNamedWithMailboxOutcome(aName, lMailboxAccepted);
+  Result := PublishNamed(aName, True) <> TmaxPostResult.Dropped;
 end;
 
 function TmaxBus.PostResultNamed(const aName: TmaxString): TmaxPostResult;
-var
-  lTopic: TNamedTopic;
-  lWildcards: TArray<TNamedWildcardSubscriber>;
-  lBusy, lMailboxAccepted: Boolean;
 begin
-  lWildcards := SnapshotNamedWildcardMatches(aName);
-  lTopic := FindNamedTopic(aName);
-  lBusy := False;
-  if lTopic = nil then
-  begin
-    fConfigLock.BeginRead;
-    try
-      if not fStickyNames.ContainsKey(aName) and (Length(lWildcards) = 0) then
-        Exit(TmaxPostResult.NoTopic);
-    finally
-      fConfigLock.EndRead;
-    end;
-  end else begin
-    lBusy := lTopic.GetStats.CurrentQueueDepth > 0;
-    if lTopic.IsProcessing then
-      lBusy := True;
-  end;
-  if not TryPostNamedWithMailboxOutcome(aName, lMailboxAccepted) then
-    Exit(TmaxPostResult.Dropped);
-  if lMailboxAccepted or lBusy then
-    Exit(TmaxPostResult.Queued);
-  Result := TmaxPostResult.DispatchedInline;
+  Result := PublishNamed(aName, True);
 end;
 
 function TmaxBus.PostDelayedNamed(const aName: TmaxString; aDelayMs: Cardinal): ImaxDelayedPost;
