@@ -495,11 +495,45 @@ type
       procedure Start;
     end;
 
+  TNamedSubscriber = record
+    Handler: TmaxProc;
+    Mailbox: ImaxMailbox;
+    MailboxInternal: ImaxBusMailbox;
+    Mode: TmaxDelivery;
+    Token: TmaxSubscriptionToken;
+    Target: TmaxWeakTarget;
+    State: ImaxSubscriptionState;
+    StateObj: TmaxSubscriptionState;
+  end;
+
   TNamedTopic = class;
 
   TmaxBus = class(TInterfacedObject, ImaxBus, ImaxBusAdvanced, ImaxBusQueues, ImaxBusMetrics, ImaxBusImpl)
 	  private
     type
+      TResetSettings = class
+      public
+        StickyTypes: TmaxBoolDictOfTypeInfo;
+        StickyNames: TmaxBoolDictOfString;
+        PresetTypes: TmaxPresetDictOfTypeInfo;
+        PresetNames: TmaxPresetDictOfString;
+        PresetGuids: TmaxPresetDictOfGuid;
+        StickyGuids: TDictionary<TGuid, boolean>;
+        destructor Destroy; override;
+      end;
+      TTypedDispatch = record
+        Delivered: Integer;
+        MailboxAccepted, DeferredAccepted, RaiseMainThreadRequired: Boolean;
+        Errors: TmaxExceptionList;
+        Details: TArray<TmaxDispatchErrorDetail>;
+      end;
+      TNamedDispatch = record
+        Topic: TNamedTopic;
+        Metric: TmaxString;
+        Accepted, MailboxAccepted: Boolean;
+        Errors: TmaxExceptionList;
+        Details: TArray<TmaxDispatchErrorDetail>;
+      end;
       TPostStatus = record
         HasInline, HasDeferred, HasLive, Busy, Coalesced: Boolean;
       end;
@@ -629,6 +663,33 @@ type
     function FindNamedTypedTopic<t>(const aName: TmaxString): TTypedTopic<t>;
     function PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t; aTryPost: Boolean;
       out aMailboxAccepted: Boolean): Boolean;
+    function FindNamedTopic(const aName: TmaxString): TNamedTopic;
+    function ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean;
+      out aCacheOnly: Boolean): TNamedTopic;
+    procedure PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
+    procedure InvokeNamedPosting(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
+      aKind: TmaxDispatchSubscriberKind);
+    procedure DispatchNamedSubscriber(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
+      aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
+    procedure DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
+      const aWildcards: TArray<TNamedWildcardSubscriber>);
+    function PublishNamed(const aName: TmaxString; aTryPost: Boolean; out aMailboxAccepted: Boolean): Boolean;
+    function EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>): Boolean;
+    procedure InvokeTypedPosting<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
+      const aSub: TTypedSubscriber<t>; const aValue: t; aIndex: Integer; var aDispatch: TTypedDispatch);
+    procedure StartDeferredBatch<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
+      const aItems: TArray<TDeferredDispatchItem<t>>; var aDispatch: TTypedDispatch);
+    procedure CollectDeferred<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; var aDispatch: TTypedDispatch);
+    procedure RunCoalesceFlush(const aScheduled: TmaxProc; aWindowUs: Integer);
+    procedure InvokeAutoBridge<t>(const aTopic: TmaxString; aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t);
+    function SnapshotNamedTypedTopics: TArray<TmaxTopicBase>;
+    procedure SnapshotResetSettings(aSettings: TResetSettings);
+    procedure ResetTypedTopics(aSettings: TResetSettings);
+    procedure ResetNamedTopics(aSettings: TResetSettings);
+    procedure ResetNamedTypedTopics(aSettings: TResetSettings);
+    procedure ResetGuidTopics(aSettings: TResetSettings);
+    procedure ResetNamedWildcardTopics;
     function TopicSettings(aKey: PTypeInfo): TTopicSettings;
     function GuidSettings(aKey: PTypeInfo): TTopicSettings;
     function NamedSettings(const aName: TmaxString; aKey: PTypeInfo): TTopicSettings;
@@ -735,17 +796,6 @@ type
     constructor Create(const aAsync: IEventNexusScheduler);
     destructor Destroy; override;
     procedure Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc = nil); reintroduce;
-  end;
-
-  TNamedSubscriber = record
-    Handler: TmaxProc;
-    Mailbox: ImaxMailbox;
-    MailboxInternal: ImaxBusMailbox;
-    Mode: TmaxDelivery;
-    Token: TmaxSubscriptionToken;
-    Target: TmaxWeakTarget;
-    State: ImaxSubscriptionState;
-    StateObj: TmaxSubscriptionState;
   end;
 
   TNamedTopic = class(TmaxTopicBase)
@@ -4004,20 +4054,209 @@ begin
   end;
 end;
 
-procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
-  const aEvent: t);
+function TmaxBus.EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>): Boolean;
+begin
+  if (aSub.StateObj <> nil) and not aSub.StateObj.TryEnter then
+    Exit(False);
+  Result := aSub.Target.IsAlive;
+  if not Result then
+  begin
+    aTopic.RemoveByToken(aSub.Token);
+    if aSub.StateObj <> nil then
+      aSub.StateObj.Leave;
+  end;
+end;
+
+procedure TmaxBus.InvokeTypedPosting<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
+      const aSub: TTypedSubscriber<t>; const aValue: t; aIndex: Integer; var aDispatch: TTypedDispatch);
+begin
+  if not EnterTypedSubscriber<t>(aTopic, aSub) then
+    Exit;
+  try
+    try
+      try
+        aSub.Handler(aValue);
+        Inc(aDispatch.Delivered);
+      except
+        on e: Exception do
+        begin
+          aTopic.AddException;
+          if aSub.Target.AutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
+          begin
+            aTopic.RemoveByToken(aSub.Token);
+            Exit;
+          end;
+          raise;
+        end;
+      end;
+    finally
+      if aSub.StateObj <> nil then
+        aSub.StateObj.Leave;
+    end;
+  except
+    on e: Exception do
+    begin
+      if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
+        raise;
+      AddDispatchError(aTopicName, Posting, aSub.Token, TmaxDispatchSubscriberKind.Exact, aIndex, e,
+        aDispatch.Errors, aDispatch.Details);
+    end;
+  end;
+end;
+
+procedure TmaxBus.StartDeferredBatch<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
+      const aItems: TArray<TDeferredDispatchItem<t>>; var aDispatch: TTypedDispatch);
+var
+  lRunner: TDeferredBatchRunner<t>;
+  lBatchStart: TmaxProc;
+begin
+  lRunner := TDeferredBatchRunner<t>.Create(Self, aTopicName, aTopic, aItems, aDispatch.RaiseMainThreadRequired);
+  lBatchStart :=
+    procedure
+    begin
+      lRunner.Start;
+    end;
+  if not aTopic.EnqueueDeferredBatch(lBatchStart) then
+    Exit;
+  try
+    lRunner.Start;
+  except
+    on e: EmaxDispatchError do
+      MergeDispatchError(e, aDispatch.Errors, aDispatch.Details);
+    on e: Exception do
+    begin
+      if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
+        raise;
+      AddDispatchError(aTopicName, Posting, 0, TmaxDispatchSubscriberKind.Unknown, -1, e,
+        aDispatch.Errors, aDispatch.Details);
+    end;
+  end;
+end;
+
+procedure TmaxBus.CollectDeferred<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; var aDispatch: TTypedDispatch);
+var
+  i, lCount: Integer;
+  lItems: TArray<TDeferredDispatchItem<t>>;
+  lBox: TInvokeBox<t>;
+begin
+  lCount := 0;
+  for i := 0 to High(aSubs) do
+  begin
+    if aSubs[i].MailboxInternal <> nil then
+    begin
+      if not aSubs[i].Target.IsAlive then
+        aTopic.RemoveByToken(aSubs[i].Token)
+      else if TryPostMailboxTypedDispatchItem<t>(aSubs[i].MailboxInternal, aTopic, aSubs[i].Handler, aValue,
+        aSubs[i].Token, aSubs[i].StateObj, aSubs[i].MailboxCoalesceKeyOf) then
+        aDispatch.MailboxAccepted := True;
+      Continue;
+    end;
+    if (aSubs[i].Mode = Posting) or not EnterTypedSubscriber<t>(aTopic, aSubs[i]) then
+      Continue;
+    lBox := TInvokeBox<t>.Acquire;
+    lBox.Topic := aTopic;
+    lBox.Handler := aSubs[i].Handler;
+    lBox.Value := aValue;
+    lBox.Token := aSubs[i].Token;
+    lBox.StateObj := aSubs[i].StateObj;
+    lBox.AutoRemoveOnFault := aSubs[i].Target.AutoRemoveOnFault;
+    if lCount = Length(lItems) then
+      SetLength(lItems, lCount + 16);
+    lItems[lCount].Box := lBox;
+    lItems[lCount].Mode := aSubs[i].Mode;
+    lItems[lCount].Token := aSubs[i].Token;
+    lItems[lCount].SubscriberIndex := i;
+    Inc(lCount);
+  end;
+  if lCount = 0 then
+    Exit;
+  aDispatch.DeferredAccepted := True;
+  SetLength(lItems, lCount);
+  StartDeferredBatch<t>(aTopicName, aTopic, lItems, aDispatch);
+end;
+
+procedure TmaxBus.RunCoalesceFlush(const aScheduled: TmaxProc; aWindowUs: Integer);
+var
+  lDelayUs: Integer;
+  lFallbackThread: TThread;
+begin
+  lDelayUs := aWindowUs;
+  if lDelayUs <= 0 then
+    lDelayUs := 1;
+  try
+    // Zero-window coalescing still needs one deferred scheduler turn so one burst can
+    // settle into the pending bucket before we flush the latest value.
+    fAsync.RunDelayed(aScheduled, lDelayUs);
+  except
+    if aWindowUs <= 0 then
+    begin
+      try
+        // Keep a deferred turn even if the scheduler rejects delayed submission.
+        lFallbackThread := TThread.CreateAnonymousThread(
+          procedure
+          begin
+            aScheduled();
+          end);
+        lFallbackThread.FreeOnTerminate := True;
+        lFallbackThread.Start;
+      except
+        // Keep progress even if the last-resort deferred worker cannot be created.
+        aScheduled();
+      end;
+    end else begin
+      // Keep progress even if delayed scheduling backend rejects the submission.
+      aScheduled();
+    end;
+  end;
+end;
+
+procedure TmaxBus.InvokeAutoBridge<t>(const aTopic: TmaxString; aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t);
 type
   TBridgeObjProc = procedure(const aValue: t) of object;
 var
-  lIdx: integer;
-  lMode: TmaxDelivery;
-  lToken: TmaxSubscriptionToken;
-  lStateObj: TmaxSubscriptionState;
   lHandler: TBridgeObjProc;
-  lHandlerCopy: TBridgeObjProc;
-  lStateObjCopy: TmaxSubscriptionState;
-  lEventCopy: t;
   lScheduled: TmaxProc;
+  lStarted: Boolean;
+begin
+  TMethod(lHandler) := aSnapshot.MethodPtr;
+  if aSnapshot.Mode = Posting then
+  begin
+    try
+      lHandler(aEvent);
+    finally
+      if aSnapshot.StateObj <> nil then
+        aSnapshot.StateObj.Leave;
+    end;
+    Exit;
+  end;
+  // Each scheduled call retains its own handler, event and subscription state.
+  lStarted := False;
+  lScheduled :=
+    procedure
+    begin
+      lStarted := True;
+      try
+        lHandler(aEvent);
+      finally
+        if aSnapshot.StateObj <> nil then
+          aSnapshot.StateObj.Leave;
+      end;
+    end;
+  try
+    Dispatch(aTopic, aSnapshot.Mode, lScheduled, nil);
+  except
+    if not lStarted and (aSnapshot.StateObj <> nil) then
+      aSnapshot.StateObj.Leave;
+    raise;
+  end;
+end;
+
+procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
+  const aEvent: t);
+var
+  lIdx: Integer;
+  lStateObj: TmaxSubscriptionState;
   lErrors: TmaxExceptionList;
   lDetails: TArray<TmaxDispatchErrorDetail>;
 begin
@@ -4038,50 +4277,14 @@ begin
       Continue;
     end;
 
-    lMode := aSnapshots[lIdx].Mode;
-    lToken := aSnapshots[lIdx].Token;
-    TMethod(lHandler) := aSnapshots[lIdx].MethodPtr;
-
     try
-      if lMode = Posting then
-      begin
-        try
-          lHandler(aEvent);
-        finally
-          if lStateObj <> nil then
-            lStateObj.Leave;
-        end;
-      end
-      else
-      begin
-        lHandlerCopy := lHandler;
-        lStateObjCopy := lStateObj;
-        lEventCopy := aEvent;
-        lScheduled :=
-          procedure
-          begin
-            try
-              lHandlerCopy(lEventCopy);
-            finally
-              if lStateObjCopy <> nil then
-                lStateObjCopy.Leave;
-            end;
-          end;
-        try
-          Dispatch(aTopic, lMode, lScheduled, nil);
-        except
-          if lStateObj <> nil then
-            lStateObj.Leave;
-          raise;
-        end;
-      end;
+      InvokeAutoBridge<t>(aTopic, aSnapshots[lIdx], aEvent);
     except
       on e: EmaxMainThreadRequired do
         raise;
       on e: Exception do
-      begin
-        AddDispatchError(aTopic, lMode, lToken, TmaxDispatchSubscriberKind.Exact, lIdx, e, lErrors, lDetails);
-      end;
+        AddDispatchError(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact,
+          lIdx, e, lErrors, lDetails);
     end;
   end;
   if lErrors <> nil then
@@ -4317,253 +4520,31 @@ procedure TmaxBus.DispatchTypedSubscribers<t>(const aTopicName: TmaxString; cons
   out aAnyAccepted, aMailboxAccepted: Boolean);
 var
   i: Integer;
-  lBatchStart: TmaxProc;
-  lDeferredCapacity: integer;
-  lDeferredCount: integer;
-  lDeferredItems: TArray<TDeferredDispatchItem<t>>;
-  lHandler: TmaxProcOf<t>;
-  lMode: TmaxDelivery;
-  lRunner: TDeferredBatchRunner<t>;
-  lToken: TmaxSubscriptionToken;
-  lStateObj: TmaxSubscriptionState;
-  lErrs: TmaxExceptionList;
-  lErrDetails: TArray<TmaxDispatchErrorDetail>;
-  lBox: TInvokeBox<t>;
-  lDeliveredCount: integer;
-  lHasDeferred: boolean;
+  lDispatch: TTypedDispatch;
+  lHasDeferred: Boolean;
 begin
-  aAnyAccepted := False;
-  aMailboxAccepted := False;
-  lErrs := nil;
-  lErrDetails := nil;
-  lDeferredCount := 0;
-  lDeferredCapacity := 0;
-  lDeliveredCount := 0;
+  lDispatch := Default(TTypedDispatch);
+  lDispatch.RaiseMainThreadRequired := aRaiseMainThreadRequired;
   lHasDeferred := aTopic.HasDeferredSubscribers;
-  SetLength(lDeferredItems, 0);
-
-  // Pass 1: inline subscribers (Posting).
+  for i := 0 to High(aSubs) do
+    if not lHasDeferred or ((aSubs[i].Mode = Posting) and (aSubs[i].MailboxInternal = nil)) then
+      InvokeTypedPosting<t>(aTopicName, aTopic, aSubs[i], aValue, i, lDispatch);
   if lHasDeferred then
-  begin
-    for i := 0 to High(aSubs) do
-    begin
-      if (aSubs[i].Mode <> Posting) or (aSubs[i].MailboxInternal <> nil) then
-        Continue;
-      lHandler := aSubs[i].Handler;
-      lToken := aSubs[i].Token;
-      lStateObj := aSubs[i].StateObj;
-
-      if (lStateObj <> nil) and (not lStateObj.TryEnter) then
-        Continue;
-
-      if not aSubs[i].Target.IsAlive then
-      begin
-        aTopic.RemoveByToken(lToken);
-        if lStateObj <> nil then
-          lStateObj.Leave;
-        Continue;
-      end;
-
-      try
-        try
-          try
-            lHandler(aValue);
-            Inc(lDeliveredCount);
-            aAnyAccepted := True;
-          except
-            on e: Exception do
-            begin
-              aTopic.AddException;
-              if aSubs[i].Target.AutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
-              begin
-                aTopic.RemoveByToken(lToken);
-                Continue;
-              end;
-              raise;
-            end;
-          end;
-        finally
-          if lStateObj <> nil then
-            lStateObj.Leave;
-        end;
-      except
-        on e: EmaxMainThreadRequired do
-        begin
-          if aRaiseMainThreadRequired then
-            raise;
-          AddDispatchError(aTopicName, Posting, lToken, TmaxDispatchSubscriberKind.Exact, i, e, lErrs, lErrDetails);
-        end;
-        on e: Exception do
-        begin
-          AddDispatchError(aTopicName, Posting, lToken, TmaxDispatchSubscriberKind.Exact, i, e, lErrs, lErrDetails);
-        end;
-      end;
-    end;
-  end else
-  begin
-    for i := 0 to High(aSubs) do
-    begin
-      lHandler := aSubs[i].Handler;
-      lToken := aSubs[i].Token;
-      lStateObj := aSubs[i].StateObj;
-
-      if (lStateObj <> nil) and (not lStateObj.TryEnter) then
-        Continue;
-
-      if not aSubs[i].Target.IsAlive then
-      begin
-        aTopic.RemoveByToken(lToken);
-        if lStateObj <> nil then
-          lStateObj.Leave;
-        Continue;
-      end;
-
-      try
-        try
-          try
-            lHandler(aValue);
-            Inc(lDeliveredCount);
-            aAnyAccepted := True;
-          except
-            on e: Exception do
-            begin
-              aTopic.AddException;
-              if aSubs[i].Target.AutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
-              begin
-                aTopic.RemoveByToken(lToken);
-                Continue;
-              end;
-              raise;
-            end;
-          end;
-        finally
-          if lStateObj <> nil then
-            lStateObj.Leave;
-        end;
-      except
-        on e: EmaxMainThreadRequired do
-        begin
-          if aRaiseMainThreadRequired then
-            raise;
-          AddDispatchError(aTopicName, Posting, lToken, TmaxDispatchSubscriberKind.Exact, i, e, lErrs, lErrDetails);
-        end;
-        on e: Exception do
-        begin
-          AddDispatchError(aTopicName, Posting, lToken, TmaxDispatchSubscriberKind.Exact, i, e, lErrs, lErrDetails);
-        end;
-      end;
-    end;
-  end;
-
-  if lHasDeferred then
-  begin
-    // Pass 2: deferred subscribers (Main/Async/Background).
-    for i := 0 to High(aSubs) do
-    begin
-      if aSubs[i].MailboxInternal <> nil then
-      begin
-        lHandler := aSubs[i].Handler;
-        lToken := aSubs[i].Token;
-
-        if not aSubs[i].Target.IsAlive then
-        begin
-          aTopic.RemoveByToken(lToken);
-          Continue;
-        end;
-
-        if TryPostMailboxTypedDispatchItem<t>(aSubs[i].MailboxInternal, aTopic, lHandler, aValue, lToken,
-          aSubs[i].StateObj, aSubs[i].MailboxCoalesceKeyOf) then
-        begin
-          aAnyAccepted := True;
-          aMailboxAccepted := True;
-        end;
-        Continue;
-      end;
-
-      lMode := aSubs[i].Mode;
-      if lMode = Posting then
-        Continue;
-      lHandler := aSubs[i].Handler;
-      lToken := aSubs[i].Token;
-      lStateObj := aSubs[i].StateObj;
-
-      if (lStateObj <> nil) and (not lStateObj.TryEnter) then
-        Continue;
-
-      if not aSubs[i].Target.IsAlive then
-      begin
-        aTopic.RemoveByToken(lToken);
-        if lStateObj <> nil then
-          lStateObj.Leave;
-        Continue;
-      end;
-
-      lBox := TInvokeBox<t>.Acquire;
-      lBox.Topic := aTopic;
-      lBox.Handler := lHandler;
-      lBox.Value := aValue;
-      lBox.Token := lToken;
-      lBox.StateObj := lStateObj;
-      lBox.AutoRemoveOnFault := aSubs[i].Target.AutoRemoveOnFault;
-      if lDeferredCount = lDeferredCapacity then
-      begin
-        Inc(lDeferredCapacity, 16);
-        SetLength(lDeferredItems, lDeferredCapacity);
-      end;
-      lDeferredItems[lDeferredCount].Box := lBox;
-      lDeferredItems[lDeferredCount].Mode := lMode;
-      lDeferredItems[lDeferredCount].Token := lToken;
-      lDeferredItems[lDeferredCount].SubscriberIndex := i;
-      Inc(lDeferredCount);
-      aAnyAccepted := True;
-    end;
-
-    if lDeferredCount > 0 then
-    begin
-      SetLength(lDeferredItems, lDeferredCount);
-      lRunner := TDeferredBatchRunner<t>.Create(Self, aTopicName, aTopic, lDeferredItems, aRaiseMainThreadRequired);
-      lBatchStart :=
-        procedure
-        begin
-          lRunner.Start;
-        end;
-      if aTopic.EnqueueDeferredBatch(lBatchStart) then
-      begin
-        try
-          lRunner.Start;
-        except
-          on e: EmaxMainThreadRequired do
-          begin
-            if aRaiseMainThreadRequired then
-              raise;
-            AddDispatchError(aTopicName, Posting, 0, TmaxDispatchSubscriberKind.Unknown, -1, e, lErrs, lErrDetails);
-          end;
-          on e: EmaxDispatchError do
-          begin
-            MergeDispatchError(e, lErrs, lErrDetails);
-          end;
-          on e: Exception do
-          begin
-            AddDispatchError(aTopicName, Posting, 0, TmaxDispatchSubscriberKind.Unknown, -1, e, lErrs, lErrDetails);
-          end;
-        end;
-      end;
-    end;
-  end;
-  if lDeliveredCount > 0 then
-    aTopic.AddDelivered(lDeliveredCount);
-  if lErrs <> nil then
-    raise EmaxDispatchError.Create(lErrs, lErrDetails);
+    CollectDeferred<t>(aTopicName, aTopic, aSubs, aValue, lDispatch);
+  if lDispatch.Delivered > 0 then
+    aTopic.AddDelivered(lDispatch.Delivered);
+  aMailboxAccepted := lDispatch.MailboxAccepted;
+  aAnyAccepted := (lDispatch.Delivered > 0) or lDispatch.DeferredAccepted or aMailboxAccepted;
+  if lDispatch.Errors <> nil then
+    raise EmaxDispatchError.Create(lDispatch.Errors, lDispatch.Details);
 end;
 
 procedure TmaxBus.ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
 		  aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>);
 var
-  lDelayUs: Integer;
   lEpoch: Int64;
   lSubsCopy: TArray<TTypedSubscriber<t>>;
   lScheduled: TmaxProc;
-  lFallbackThread: TThread;
   lWindowUs: Integer;
 begin
   lEpoch := aTopic.CoalesceEpoch;
@@ -4576,7 +4557,7 @@ begin
     begin
       if not aTopic.PopAllPendingForEpoch(lEpoch, lEvents) then
         exit;
-      
+
       aTopic.Enqueue(
         procedure
         var
@@ -4602,34 +4583,7 @@ begin
           end;
         end);
     end;
-  lDelayUs := lWindowUs;
-  if lDelayUs <= 0 then
-    lDelayUs := 1;
-  try
-    // Zero-window coalescing still needs one deferred scheduler turn so one burst can
-    // settle into the pending bucket before we flush the latest value.
-    fAsync.RunDelayed(lScheduled, lDelayUs);
-  except
-    if lWindowUs <= 0 then
-    begin
-      try
-        // Keep a deferred turn even if the scheduler rejects delayed submission.
-        lFallbackThread := TThread.CreateAnonymousThread(
-          procedure
-          begin
-            lScheduled();
-          end);
-        lFallbackThread.FreeOnTerminate := True;
-        lFallbackThread.Start;
-      except
-        // Keep progress even if the last-resort deferred worker cannot be created.
-        lScheduled();
-      end;
-    end else begin
-      // Keep progress even if delayed scheduling backend rejects the submission.
-      lScheduled();
-    end;
-  end;
+  RunCoalesceFlush(lScheduled, lWindowUs);
 end;
 
 procedure TmaxBus.PublishMetricTypedTopic(const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
@@ -4813,6 +4767,13 @@ begin
   lInvokePost :=
     procedure
     begin
+      if TInterlocked.CompareExchange(fDelayedPostEpoch, 0, 0) <> lEpoch then
+      begin
+        lHandle.Cancel;
+        Exit;
+      end;
+      if not lHandle.Cancel then
+        Exit;
       try
         if Assigned(aPostProc) then
           aPostProc();
@@ -4825,19 +4786,7 @@ begin
       end;
     end;
   try
-    fAsync.RunDelayed(
-      procedure
-      begin
-        if TInterlocked.CompareExchange(fDelayedPostEpoch, 0, 0) <> lEpoch then
-        begin
-          lHandle.Cancel;
-          Exit;
-        end;
-        if not lHandle.Cancel then
-          Exit;
-        lInvokePost();
-      end,
-      lDelayUs);
+    fAsync.RunDelayed(lInvokePost, lDelayUs);
   except
     // Preserve delayed-post timing semantics even when the scheduler rejects delayed submission.
     lDelayMsCopy := aDelayMs;
@@ -4846,13 +4795,6 @@ begin
       begin
         if lDelayMsCopy > 0 then
           Sleep(lDelayMsCopy);
-        if TInterlocked.CompareExchange(fDelayedPostEpoch, 0, 0) <> lEpoch then
-        begin
-          lHandle.Cancel;
-          Exit;
-        end;
-        if not lHandle.Cancel then
-          Exit;
         lInvokePost();
       end);
     lFallbackThread.FreeOnTerminate := True;
@@ -5345,7 +5287,8 @@ begin
     end;
   end else begin
     Result := lObj as TTypedTopic<t>;
-    Result.SetMetricName(aSettings.Metric);
+    if Result.MetricName = '' then
+      Result.SetMetricName(aSettings.Metric);
   end;
 end;
 
@@ -5539,7 +5482,7 @@ var
   lObj: TmaxTopicBase;
 begin
   if aUseCache and TryGetTypedHotTopic(aKey, lObj) then
-    Exit(TTypedTopic<t>(lObj));
+    Exit(lObj as TTypedTopic<t>);
   Result := nil;
   TMonitor.Enter(fTypedLock);
   try
@@ -5599,7 +5542,7 @@ var
   lObj: TmaxTopicBase;
 begin
   if aUseCache and TryGetGuidHotTopic(aGuid, lObj) then
-    Exit(TTypedTopic<t>(lObj));
+    Exit(lObj as TTypedTopic<t>);
   Result := nil;
   TMonitor.Enter(fGuidLock);
   try
@@ -5684,31 +5627,24 @@ var
 begin
   lAutoSubs := SnapshotAutoBridgeNamedTyped(aName, TypeInfo(t));
   lSettings := NamedSettings(aName, TypeInfo(t));
-  lTopic := FindNamedTypedTopic<t>(aName);
-  lCacheOnly := False;
-  if lTopic = nil then
+  lCreated := False;
+  if lSettings.Sticky then
   begin
-    lMetric := lSettings.Metric;
-    if lSettings.Sticky then
-    begin
-      TMonitor.Enter(fNamedTypedLock);
-      try
-        lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
-      finally
-        TMonitor.Exit(fNamedTypedLock);
-      end;
-      if lCreated then
-        PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
-      lCacheOnly := aTryPost and lCreated;
+    TMonitor.Enter(fNamedTypedLock);
+    try
+      lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
+    finally
+      TMonitor.Exit(fNamedTypedLock);
     end;
+    if lCreated then
+      PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
   end else begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := NamedTypeMetricName(aName, TypeInfo(t));
-      lTopic.SetMetricName(lMetric);
-    end;
+    lTopic := FindNamedTypedTopic<t>(aName);
   end;
+  lCacheOnly := aTryPost and lCreated;
+  lMetric := lSettings.Metric;
+  if (lTopic <> nil) and (lTopic.MetricName = '') then
+    lTopic.SetMetricName(lMetric);
   Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
 end;
 
@@ -5909,522 +5845,211 @@ begin
   Result := TmaxNamedWildcardSubscription.Create(Self, lToken, lState);
 end;
 
-procedure TmaxBus.PostNamed(const aName: TmaxString);
+function TmaxBus.FindNamedTopic(const aName: TmaxString): TNamedTopic;
 var
   lObj: TmaxTopicBase;
-  lTopic: TNamedTopic;
-  lSubs: TArray<TNamedSubscriber>;
-  lWildcardSubs: TArray<TNamedWildcardSubscriber>;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
 begin
-  lNameKey := aName;
-  lMetric := '';
-  lWildcardSubs := SnapshotNamedWildcardMatches(lNameKey);
-  lCreated := False;
-  lTopic := nil;
   TMonitor.Enter(fNamedLock);
   try
-    if fNamed.TryGetValue(lNameKey, lObj) then
-      lTopic := lObj as TNamedTopic;
+    if fNamed.TryGetValue(aName, lObj) then
+      Result := lObj as TNamedTopic
+    else
+      Result := nil;
   finally
     TMonitor.Exit(fNamedLock);
   end;
-  if lTopic <> nil then
-    lMetric := lTopic.MetricName;
+end;
 
-  if lTopic = nil then
-  begin
-    fConfigLock.BeginWrite;
-    try
-      lSticky := fStickyNames.ContainsKey(lNameKey);
-      lPreset := TmaxQueuePreset.Unspecified;
-      fPresetNames.TryGetValue(lNameKey, lPreset);
-    finally
-      fConfigLock.EndWrite;
-    end;
-    if (not lSticky) and (Length(lWildcardSubs) = 0) then
-      exit;
-
-	    TMonitor.Enter(fNamedLock);
-	    try
-	      if not fNamed.TryGetValue(lNameKey, lObj) then
-	      begin
-          if lMetric = '' then
-            lMetric := NamedMetricName(lNameKey);
-	        lTopic := TNamedTopic.Create;
-	        lTopic.SetMetricName(lMetric);
-	        if lPreset <> TmaxQueuePreset.Unspecified then
-	          lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-	        if lSticky then
-	          lTopic.SetSticky(True);
-	        fNamed.Add(lNameKey, lTopic);
-	        lCreated := True;
-	      end
-	      else
-        begin
-          lTopic := lObj as TNamedTopic;
-          if lMetric = '' then
-            lMetric := lTopic.MetricName;
-        end;
-	    finally
-	      TMonitor.Exit(fNamedLock);
-	    end;
-
-	    if lCreated then
-	      PublishMetricNamedTopic(lNameKey, lTopic);
-	  end;
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := NamedMetricName(lNameKey);
-      lTopic.SetMetricName(lMetric);
-    end;
+function TmaxBus.ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean;
+      out aCacheOnly: Boolean): TNamedTopic;
+var
+  lSettings: TTopicSettings;
+  lCreated: Boolean;
+begin
+  aCacheOnly := False;
+  Result := FindNamedTopic(aName);
+  if Result <> nil then
+    Exit;
+  lSettings := NamedSettings(aName, nil);
+  if not (lSettings.Sticky or aHasWildcard) then
+    Exit;
+  TMonitor.Enter(fNamedLock);
+  try
+    Result := EnsureNamedLocked(lSettings, lCreated);
+  finally
+    TMonitor.Exit(fNamedLock);
   end;
+  if lCreated then
+    PublishMetricNamedTopic(aName, Result);
+  aCacheOnly := not aHasWildcard;
+end;
 
-  lSubs := lTopic.Snapshot;
-  lTopic.Cache;
-  lTopic.AddPost;
-  if (Length(lSubs) = 0) and (Length(lWildcardSubs) = 0) then
-    exit;
-  lTopic.Enqueue(
-    procedure
-    var
-      lErrs: TmaxExceptionList;
-      lErrDetails: TArray<TmaxDispatchErrorDetail>;
-      i: Integer;
-      lWildIdx: Integer;
-      lHandler: TmaxProc;
-      lMailboxGeneration: Int64;
-      lMode: TmaxDelivery;
-      lToken: TmaxSubscriptionToken;
-      lState: ImaxSubscriptionState;
-      lBox: TInvokeBoxNamed;
+procedure TmaxBus.PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
+var
+  lGeneration: Int64;
+begin
+  lGeneration := CurrentMailboxGeneration;
+  if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) <> 0 then
+  begin
+    aDispatch.Topic.AddDropped;
+    Exit;
+  end;
+  if not aSub.Target.IsAlive then
+  begin
+    aDispatch.Topic.RemoveByToken(aSub.Token);
+    Exit;
+  end;
+  if not aSub.MailboxInternal.TryPostItem(
+    TMailboxNamedDispatchItem.Create(Self, lGeneration, aDispatch.Topic, aSub.Handler, aSub.Token, aSub.State)) then
+  begin
+    aDispatch.Topic.AddDropped;
+    Exit;
+  end;
+  aDispatch.Accepted := True;
+  aDispatch.MailboxAccepted := True;
+  if (TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) <> 0) or (CurrentMailboxGeneration <> lGeneration) then
+    aSub.MailboxInternal.PurgeOwner(Self, CurrentMailboxGeneration);
+end;
+
+procedure TmaxBus.InvokeNamedPosting(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
+      aKind: TmaxDispatchSubscriberKind);
+begin
+  try
+    try
+      aSub.Handler();
+      aDispatch.Accepted := True;
+      aDispatch.Topic.AddDelivered(1);
+    except
+      on e: Exception do
+      begin
+        aDispatch.Topic.AddException;
+        if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
+          raise;
+        if aKind = TmaxDispatchSubscriberKind.Wildcard then
+          RemoveNamedWildcardByToken(aSub.Token)
+        else
+          aDispatch.Topic.RemoveByToken(aSub.Token);
+      end;
+    end;
+  finally
+    if aSub.State <> nil then
+      aSub.State.Leave;
+  end;
+end;
+
+procedure TmaxBus.DispatchNamedSubscriber(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
+      aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
+var
+  lBox: TInvokeBoxNamed;
+begin
+  if aSub.MailboxInternal <> nil then
+  begin
+    PostNamedMailbox(aDispatch, aSub);
+    Exit;
+  end;
+  if (aSub.State <> nil) and not aSub.State.TryEnter then
+    Exit;
+  if (aKind = TmaxDispatchSubscriberKind.Exact) and not aSub.Target.IsAlive then
+  begin
+    aDispatch.Topic.RemoveByToken(aSub.Token);
+    if aSub.State <> nil then
+      aSub.State.Leave;
+    Exit;
+  end;
+  try
+    if aSub.Mode = Posting then
+      InvokeNamedPosting(aDispatch, aSub, aKind)
+    else
     begin
-      lErrs := nil;
-      lErrDetails := nil;
+      lBox := TInvokeBoxNamed.Create;
+      lBox.Topic := aDispatch.Topic;
+      lBox.Handler := aSub.Handler;
+      lBox.Token := aSub.Token;
+      lBox.State := aSub.State;
+      aDispatch.Accepted := True;
+      Dispatch(aDispatch.Metric, aSub.Mode, MakeNamedHandlerProc(lBox), nil);
+    end;
+  except
+    on e: EmaxMainThreadRequired do
+      raise;
+    on e: Exception do
+      AddDispatchError(aDispatch.Metric, aSub.Mode, aSub.Token, aKind, aIndex, e, aDispatch.Errors, aDispatch.Details);
+  end;
+end;
 
-      for i := 0 to High(lSubs) do
-      begin
-        lHandler := lSubs[i].Handler;
-        lMode := lSubs[i].Mode;
-        lToken := lSubs[i].Token;
-        lState := lSubs[i].State;
+procedure TmaxBus.DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
+      const aWildcards: TArray<TNamedWildcardSubscriber>);
+var
+  i: Integer;
+  lSub: TNamedSubscriber;
+begin
+  for i := 0 to High(aSubs) do
+    DispatchNamedSubscriber(aDispatch, aSubs[i], TmaxDispatchSubscriberKind.Exact, i);
+  lSub := Default(TNamedSubscriber);
+  for i := 0 to High(aWildcards) do
+  begin
+    lSub.Handler := aWildcards[i].Handler;
+    lSub.Mode := aWildcards[i].Mode;
+    lSub.Token := aWildcards[i].Token;
+    lSub.State := aWildcards[i].State;
+    DispatchNamedSubscriber(aDispatch, lSub, TmaxDispatchSubscriberKind.Wildcard, i);
+  end;
+  if aDispatch.Errors <> nil then
+    raise EmaxDispatchError.Create(aDispatch.Errors, aDispatch.Details);
+end;
 
-        if lSubs[i].MailboxInternal <> nil then
-        begin
-          lMailboxGeneration := CurrentMailboxGeneration;
+function TmaxBus.PublishNamed(const aName: TmaxString; aTryPost: Boolean; out aMailboxAccepted: Boolean): Boolean;
+var
+  lDispatch: TNamedDispatch;
+  lSubs: TArray<TNamedSubscriber>;
+  lWildcards: TArray<TNamedWildcardSubscriber>;
+  lCacheOnly, lInline: Boolean;
+begin
+  aMailboxAccepted := False;
+  lWildcards := SnapshotNamedWildcardMatches(aName);
+  lDispatch := Default(TNamedDispatch);
+  lDispatch.Topic := ResolveNamedPost(aName, Length(lWildcards) <> 0, lCacheOnly);
+  if lDispatch.Topic = nil then
+    Exit(True);
+  if lCacheOnly and aTryPost then
+  begin
+    lDispatch.Topic.Cache;
+    lDispatch.Topic.AddPost;
+    Exit(True);
+  end;
+  lDispatch.Metric := lDispatch.Topic.MetricName;
+  if lDispatch.Metric = '' then
+  begin
+    lDispatch.Metric := NamedMetricName(aName);
+    lDispatch.Topic.SetMetricName(lDispatch.Metric);
+  end;
+  lSubs := lDispatch.Topic.Snapshot;
+  lDispatch.Topic.Cache;
+  lDispatch.Topic.AddPost;
+  if (Length(lSubs) = 0) and (Length(lWildcards) = 0) then
+    Exit(True);
+  Result := lDispatch.Topic.EnqueueWithDispatchFlag(
+    procedure
+    begin
+      DispatchNamedSnapshot(lDispatch, lSubs, lWildcards);
+    end, lInline);
+  if lInline then
+  begin
+    aMailboxAccepted := lDispatch.MailboxAccepted;
+    Result := lDispatch.Accepted;
+  end;
+end;
 
-          if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) <> 0 then
-          begin
-            lTopic.AddDropped;
-            Continue;
-          end;
-
-          if not lSubs[i].Target.IsAlive then
-          begin
-            lTopic.RemoveByToken(lToken);
-            Continue;
-          end;
-
-          if not lSubs[i].MailboxInternal.TryPostItem(
-            TMailboxNamedDispatchItem.Create(Self, lMailboxGeneration, lTopic, lHandler, lToken, lState)) then
-          begin
-            lTopic.AddDropped;
-            Continue;
-          end;
-
-          if (TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) <> 0) or
-            (CurrentMailboxGeneration <> lMailboxGeneration) then
-            lSubs[i].MailboxInternal.PurgeOwner(Self, CurrentMailboxGeneration);
-          Continue;
-        end;
-
-        if (lState <> nil) and not lState.TryEnter then
-          continue;
-
-        if not lSubs[i].Target.IsAlive then
-        begin
-          lTopic.RemoveByToken(lToken);
-          if lState <> nil then
-            lState.Leave;
-          continue;
-        end;
-        try
-          if lMode = Posting then
-          begin
-            try
-              try
-                lHandler();
-                lTopic.AddDelivered(1);
-              except
-                on e: Exception do
-                begin
-                  lTopic.AddException;
-                  if (e is EAccessViolation) or (e is EInvalidPointer) then
-                  begin
-                    lTopic.RemoveByToken(lToken);
-                    continue;
-                  end;
-                  raise;
-                end;
-              end;
-            finally
-              if lState <> nil then
-                lState.Leave;
-            end;
-          end
-          else
-          begin
-            lBox := TInvokeBoxNamed.Create;
-            lBox.Topic := lTopic;
-            lBox.Handler := lHandler;
-            lBox.Token := lToken;
-            lBox.State := lState;
-            Dispatch(lMetric, lMode, MakeNamedHandlerProc(lBox), nil);
-          end;
-        except
-          on e: EmaxMainThreadRequired do
-            raise;
-          on e: Exception do
-          begin
-            AddDispatchError(lMetric, lMode, lToken, TmaxDispatchSubscriberKind.Exact, i, e, lErrs, lErrDetails);
-          end;
-        end;
-      end;
-
-      for lWildIdx := 0 to High(lWildcardSubs) do
-      begin
-        lHandler := lWildcardSubs[lWildIdx].Handler;
-        lMode := lWildcardSubs[lWildIdx].Mode;
-        lToken := lWildcardSubs[lWildIdx].Token;
-        lState := lWildcardSubs[lWildIdx].State;
-
-        if (lState <> nil) and not lState.TryEnter then
-          continue;
-
-        try
-          if lMode = Posting then
-          begin
-            try
-              try
-                lHandler();
-                lTopic.AddDelivered(1);
-              except
-                on e: Exception do
-                begin
-                  lTopic.AddException;
-                  if (e is EAccessViolation) or (e is EInvalidPointer) then
-                  begin
-                    RemoveNamedWildcardByToken(lToken);
-                    continue;
-                  end;
-                  raise;
-                end;
-              end;
-            finally
-              if lState <> nil then
-                lState.Leave;
-            end;
-          end
-          else
-          begin
-            lBox := TInvokeBoxNamed.Create;
-            lBox.Topic := lTopic;
-            lBox.Handler := lHandler;
-            lBox.Token := lToken;
-            lBox.State := lState;
-            Dispatch(lMetric, lMode, MakeNamedHandlerProc(lBox), nil);
-          end;
-        except
-          on e: EmaxMainThreadRequired do
-            raise;
-          on e: Exception do
-          begin
-            AddDispatchError(lMetric, lMode, lToken, TmaxDispatchSubscriberKind.Wildcard, lWildIdx, e, lErrs, lErrDetails);
-          end;
-        end;
-      end;
-
-      if lErrs <> nil then
-        raise EmaxDispatchError.Create(lErrs, lErrDetails);
-    end);
+procedure TmaxBus.PostNamed(const aName: TmaxString);
+var
+  lMailboxAccepted: Boolean;
+begin
+  PublishNamed(aName, False, lMailboxAccepted);
 end;
 
 function TmaxBus.TryPostNamedWithMailboxOutcome(const aName: TmaxString; out aMailboxAccepted: Boolean): Boolean;
-var
-  lAnyAcceptedInDispatch: Boolean;
-  lDispatchedInline: Boolean;
-  lMailboxAcceptedInDispatch: Boolean;
-  lObj: TmaxTopicBase;
-  lTopic: TNamedTopic;
-  lSubs: TArray<TNamedSubscriber>;
-  lWildcardSubs: TArray<TNamedWildcardSubscriber>;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
 begin
-  lAnyAcceptedInDispatch := False;
-  lDispatchedInline := False;
-  lMailboxAcceptedInDispatch := False;
-  Result := True;
-  lNameKey := aName;
-  lMetric := '';
-  lWildcardSubs := SnapshotNamedWildcardMatches(lNameKey);
-  lCreated := False;
-  lTopic := nil;
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(lNameKey, lObj) then
-      lTopic := lObj as TNamedTopic;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-  if lTopic <> nil then
-    lMetric := lTopic.MetricName;
-
-  if lTopic = nil then
-  begin
-    fConfigLock.BeginWrite;
-    try
-      lSticky := fStickyNames.ContainsKey(lNameKey);
-      lPreset := TmaxQueuePreset.Unspecified;
-      fPresetNames.TryGetValue(lNameKey, lPreset);
-    finally
-      fConfigLock.EndWrite;
-    end;
-    if (not lSticky) and (Length(lWildcardSubs) = 0) then
-      exit;
-
-	    TMonitor.Enter(fNamedLock);
-	    try
-	      if not fNamed.TryGetValue(lNameKey, lObj) then
-	      begin
-          if lMetric = '' then
-            lMetric := NamedMetricName(lNameKey);
-	        lTopic := TNamedTopic.Create;
-	        lTopic.SetMetricName(lMetric);
-	        if lPreset <> TmaxQueuePreset.Unspecified then
-	          lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-	        if lSticky then
-	          lTopic.SetSticky(True);
-	        fNamed.Add(lNameKey, lTopic);
-	        lCreated := True;
-	      end
-	      else
-        begin
-          lTopic := lObj as TNamedTopic;
-          if lMetric = '' then
-            lMetric := lTopic.MetricName;
-        end;
-	    finally
-	      TMonitor.Exit(fNamedLock);
-	    end;
-
-	    if lCreated then
-	      PublishMetricNamedTopic(lNameKey, lTopic);
-
-    if Length(lWildcardSubs) = 0 then
-    begin
-      lTopic.Cache;
-      lTopic.AddPost;
-      exit;
-    end;
-	  end;
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := NamedMetricName(lNameKey);
-      lTopic.SetMetricName(lMetric);
-    end;
-  end;
-
-  lSubs := lTopic.Snapshot;
-  lTopic.Cache;
-  lTopic.AddPost;
-  if (Length(lSubs) = 0) and (Length(lWildcardSubs) = 0) then
-    exit;
-  Result := lTopic.EnqueueWithDispatchFlag(
-    procedure
-    var
-      lErrs: TmaxExceptionList;
-      lErrDetails: TArray<TmaxDispatchErrorDetail>;
-      i: Integer;
-      lWildIdx: Integer;
-      lHandler: TmaxProc;
-      lMailboxGeneration: Int64;
-      lMode: TmaxDelivery;
-      lToken: TmaxSubscriptionToken;
-      lState: ImaxSubscriptionState;
-      lBox: TInvokeBoxNamed;
-    begin
-      lErrs := nil;
-      lErrDetails := nil;
-
-      for i := 0 to High(lSubs) do
-      begin
-        lHandler := lSubs[i].Handler;
-        lMode := lSubs[i].Mode;
-        lToken := lSubs[i].Token;
-        lState := lSubs[i].State;
-
-        if lSubs[i].MailboxInternal <> nil then
-        begin
-          lMailboxGeneration := CurrentMailboxGeneration;
-
-          if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) <> 0 then
-          begin
-            lTopic.AddDropped;
-            Continue;
-          end;
-
-          if not lSubs[i].Target.IsAlive then
-          begin
-            lTopic.RemoveByToken(lToken);
-            Continue;
-          end;
-
-          if not lSubs[i].MailboxInternal.TryPostItem(
-            TMailboxNamedDispatchItem.Create(Self, lMailboxGeneration, lTopic, lHandler, lToken, lState)) then
-          begin
-            lTopic.AddDropped;
-            Continue;
-          end;
-          lAnyAcceptedInDispatch := True;
-          lMailboxAcceptedInDispatch := True;
-
-          if (TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) <> 0) or
-            (CurrentMailboxGeneration <> lMailboxGeneration) then
-            lSubs[i].MailboxInternal.PurgeOwner(Self, CurrentMailboxGeneration);
-          Continue;
-        end;
-
-        if (lState <> nil) and not lState.TryEnter then
-          continue;
-
-        if not lSubs[i].Target.IsAlive then
-        begin
-          lTopic.RemoveByToken(lToken);
-          if lState <> nil then
-            lState.Leave;
-          continue;
-        end;
-        try
-          if lMode = Posting then
-          begin
-            try
-              try
-                lHandler();
-                lAnyAcceptedInDispatch := True;
-                lTopic.AddDelivered(1);
-              except
-                on e: Exception do
-                begin
-                  lTopic.AddException;
-                  if (e is EAccessViolation) or (e is EInvalidPointer) then
-                  begin
-                    lTopic.RemoveByToken(lToken);
-                    continue;
-                  end;
-                  raise;
-                end;
-              end;
-            finally
-              if lState <> nil then
-                lState.Leave;
-            end;
-          end
-          else
-          begin
-            lBox := TInvokeBoxNamed.Create;
-            lBox.Topic := lTopic;
-            lBox.Handler := lHandler;
-            lBox.Token := lToken;
-            lBox.State := lState;
-            lAnyAcceptedInDispatch := True;
-            Dispatch(lMetric, lMode, MakeNamedHandlerProc(lBox), nil);
-          end;
-        except
-          on e: EmaxMainThreadRequired do
-            raise;
-          on e: Exception do
-          begin
-            AddDispatchError(lMetric, lMode, lToken, TmaxDispatchSubscriberKind.Exact, i, e, lErrs, lErrDetails);
-          end;
-        end;
-      end;
-
-      for lWildIdx := 0 to High(lWildcardSubs) do
-      begin
-        lHandler := lWildcardSubs[lWildIdx].Handler;
-        lMode := lWildcardSubs[lWildIdx].Mode;
-        lToken := lWildcardSubs[lWildIdx].Token;
-        lState := lWildcardSubs[lWildIdx].State;
-
-        if (lState <> nil) and not lState.TryEnter then
-          continue;
-
-        try
-          if lMode = Posting then
-          begin
-            try
-              try
-                lHandler();
-                lAnyAcceptedInDispatch := True;
-                lTopic.AddDelivered(1);
-              except
-                on e: Exception do
-                begin
-                  lTopic.AddException;
-                  if (e is EAccessViolation) or (e is EInvalidPointer) then
-                  begin
-                    RemoveNamedWildcardByToken(lToken);
-                    continue;
-                  end;
-                  raise;
-                end;
-              end;
-            finally
-              if lState <> nil then
-                lState.Leave;
-            end;
-          end
-          else
-          begin
-            lBox := TInvokeBoxNamed.Create;
-            lBox.Topic := lTopic;
-            lBox.Handler := lHandler;
-            lBox.Token := lToken;
-            lBox.State := lState;
-            lAnyAcceptedInDispatch := True;
-            Dispatch(lMetric, lMode, MakeNamedHandlerProc(lBox), nil);
-          end;
-        except
-          on e: EmaxMainThreadRequired do
-            raise;
-          on e: Exception do
-          begin
-            AddDispatchError(lMetric, lMode, lToken, TmaxDispatchSubscriberKind.Wildcard, lWildIdx, e, lErrs, lErrDetails);
-          end;
-        end;
-      end;
-
-      if lErrs <> nil then
-        raise EmaxDispatchError.Create(lErrs, lErrDetails);
-    end,
-    lDispatchedInline);
-  aMailboxAccepted := lMailboxAcceptedInDispatch;
-  if lDispatchedInline then
-    Result := lAnyAcceptedInDispatch;
+  Result := PublishNamed(aName, True, aMailboxAccepted);
 end;
 
 function TmaxBus.TryPostNamed(const aName: TmaxString): boolean;
@@ -6436,52 +6061,30 @@ end;
 
 function TmaxBus.PostResultNamed(const aName: TmaxString): TmaxPostResult;
 var
-  lObj: TmaxTopicBase;
-  lMailboxAccepted: Boolean;
   lTopic: TNamedTopic;
-  lWildcardSubs: TArray<TNamedWildcardSubscriber>;
-  lNameKey: TmaxString;
-  lSticky: boolean;
-  lAccepted: boolean;
-  lQueueDepth: UInt32;
-  lWasProcessing: boolean;
+  lWildcards: TArray<TNamedWildcardSubscriber>;
+  lBusy, lMailboxAccepted: Boolean;
 begin
-  lNameKey := aName;
-  lMailboxAccepted := False;
-  lWildcardSubs := SnapshotNamedWildcardMatches(lNameKey);
-  lTopic := nil;
-  lQueueDepth := 0;
-  lWasProcessing := False;
-
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(lNameKey, lObj) then
-      lTopic := lObj as TNamedTopic;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-
+  lWildcards := SnapshotNamedWildcardMatches(aName);
+  lTopic := FindNamedTopic(aName);
+  lBusy := False;
   if lTopic = nil then
   begin
-    fConfigLock.BeginWrite;
+    fConfigLock.BeginRead;
     try
-      lSticky := fStickyNames.ContainsKey(lNameKey);
+      if not fStickyNames.ContainsKey(aName) and (Length(lWildcards) = 0) then
+        Exit(TmaxPostResult.NoTopic);
     finally
-      fConfigLock.EndWrite;
+      fConfigLock.EndRead;
     end;
-    if (not lSticky) and (Length(lWildcardSubs) = 0) then
-      Exit(TmaxPostResult.NoTopic);
-  end
-  else
-  begin
-    lQueueDepth := lTopic.GetStats.CurrentQueueDepth;
-    lWasProcessing := lTopic.IsProcessing;
+  end else begin
+    lBusy := lTopic.GetStats.CurrentQueueDepth > 0;
+    if lTopic.IsProcessing then
+      lBusy := True;
   end;
-
-  lAccepted := TryPostNamedWithMailboxOutcome(aName, lMailboxAccepted);
-  if not lAccepted then
+  if not TryPostNamedWithMailboxOutcome(aName, lMailboxAccepted) then
     Exit(TmaxPostResult.Dropped);
-  if lMailboxAccepted or (lQueueDepth > 0) or lWasProcessing then
+  if lMailboxAccepted or lBusy then
     Exit(TmaxPostResult.Queued);
   Result := TmaxPostResult.DispatchedInline;
 end;
@@ -6985,86 +6588,225 @@ begin
   lTopic.SetCoalesce(aKeyOf, aWindowUs);
 end;
 
-procedure TmaxBus.UnsubscribeAllFor(const aTarget: TObject);
+function TmaxBus.SnapshotNamedTypedTopics: TArray<TmaxTopicBase>;
 var
-  lKvTyped: TPair<PTypeInfo, TmaxTopicBase>;
-  lKvNamed: TPair<TmaxString, TmaxTopicBase>;
   lKvName:  TPair<TmaxString, TmaxTypeTopicDict>;
   lKvInner: TPair<PTypeInfo, TmaxTopicBase>;
-  lKvGuid:  TPair<TGuid, TmaxTopicBase>;
-  lTypedTopics: TArray<TmaxTopicBase>;
-  lNamedTopics: TArray<TmaxTopicBase>;
-  lNamedTypedTopics: TArray<TmaxTopicBase>;
-  lGuidTopics: TArray<TmaxTopicBase>;
-  lTopic: TmaxTopicBase;
   lIdx: integer;
   lCount: integer;
 begin
-  if aTarget = nil then
-    exit;
-
-  TMonitor.Enter(fTypedLock);
-  try
-    SetLength(lTypedTopics, fTyped.Count);
-    lIdx := 0;
-    for lKvTyped in fTyped do
-    begin
-      lTypedTopics[lIdx] := lKvTyped.Value;
-      Inc(lIdx);
-    end;
-  finally
-    TMonitor.Exit(fTypedLock);
-  end;
-  for lTopic in lTypedTopics do
-    lTopic.RemoveByTarget(aTarget);
-
-  TMonitor.Enter(fNamedLock);
-  try
-    SetLength(lNamedTopics, fNamed.Count);
-    lIdx := 0;
-    for lKvNamed in fNamed do
-    begin
-      lNamedTopics[lIdx] := lKvNamed.Value;
-      Inc(lIdx);
-    end;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-  for lTopic in lNamedTopics do
-    lTopic.RemoveByTarget(aTarget);
-
   TMonitor.Enter(fNamedTypedLock);
   try
     lCount := 0;
     for lKvName in fNamedTyped do
       Inc(lCount, lKvName.Value.Count);
-    SetLength(lNamedTypedTopics, lCount);
+    SetLength(Result, lCount);
     lIdx := 0;
     for lKvName in fNamedTyped do
       for lKvInner in lKvName.Value do
       begin
-        lNamedTypedTopics[lIdx] := lKvInner.Value;
+        Result[lIdx] := lKvInner.Value;
         Inc(lIdx);
       end;
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
-  for lTopic in lNamedTypedTopics do
+end;
+
+destructor TmaxBus.TResetSettings.Destroy;
+begin
+  StickyGuids.Free;
+  PresetGuids.Free;
+  PresetNames.Free;
+  PresetTypes.Free;
+  StickyNames.Free;
+  StickyTypes.Free;
+  inherited;
+end;
+
+procedure TmaxBus.SnapshotResetSettings(aSettings: TResetSettings);
+var
+  lKvStickyType: TPair<PTypeInfo, boolean>;
+  lKvStickyName: TPair<TmaxString, boolean>;
+  lKvPresetType: TPair<PTypeInfo, TmaxQueuePreset>;
+  lKvPresetName: TPair<TmaxString, TmaxQueuePreset>;
+  lKvPresetGuid: TPair<TGuid, TmaxQueuePreset>;
+begin
+  aSettings.StickyTypes := TmaxBoolDictOfTypeInfo.Create;
+  aSettings.StickyNames := TmaxBoolDictOfString.Create;
+  aSettings.PresetTypes := TmaxPresetDictOfTypeInfo.Create;
+  aSettings.PresetNames := TmaxPresetDictOfString.Create;
+  aSettings.PresetGuids := TmaxPresetDictOfGuid.Create;
+  aSettings.StickyGuids := TDictionary<TGuid, boolean>.Create;
+
+  // Snapshot config without holding it during bus/topic locks (avoid lock-order deadlocks)
+  fConfigLock.BeginWrite;
+  try
+    for lKvStickyType in fStickyTypes do
+      aSettings.StickyTypes.AddOrSetValue(lKvStickyType.Key, True);
+    for lKvStickyName in fStickyNames do
+      aSettings.StickyNames.AddOrSetValue(lKvStickyName.Key, True);
+    for lKvPresetType in fPresetTypes do
+      aSettings.PresetTypes.AddOrSetValue(lKvPresetType.Key, lKvPresetType.Value);
+    for lKvPresetName in fPresetNames do
+      aSettings.PresetNames.AddOrSetValue(lKvPresetName.Key, lKvPresetName.Value);
+    for lKvPresetGuid in fPresetGuids do
+      aSettings.PresetGuids.AddOrSetValue(lKvPresetGuid.Key, lKvPresetGuid.Value);
+  finally
+    fConfigLock.EndWrite;
+  end;
+
+  for lKvStickyType in aSettings.StickyTypes do
+    aSettings.StickyGuids.AddOrSetValue(GuidForType(lKvStickyType.Key), True);
+end;
+
+procedure TmaxBus.ResetTypedTopics(aSettings: TResetSettings);
+var
+  lKvTyped: TPair<PTypeInfo, TmaxTopicBase>;
+  lPreset: TmaxQueuePreset;
+begin
+  TMonitor.Enter(fTypedLock);
+  try
+    for lKvTyped in fTyped do
+    begin
+      lKvTyped.Value.ResetTopic;
+      lKvTyped.Value.SetMetricName(TypeMetricName(lKvTyped.Key));
+      lPreset := TmaxQueuePreset.Unspecified;
+      if aSettings.PresetTypes.TryGetValue(lKvTyped.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
+        lKvTyped.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
+      if aSettings.StickyTypes.ContainsKey(lKvTyped.Key) then
+        lKvTyped.Value.SetSticky(True);
+    end;
+  finally
+    TMonitor.Exit(fTypedLock);
+  end;
+end;
+
+procedure TmaxBus.ResetNamedTopics(aSettings: TResetSettings);
+var
+  lKvNamed: TPair<TmaxString, TmaxTopicBase>;
+  lPreset: TmaxQueuePreset;
+begin
+  TMonitor.Enter(fNamedLock);
+  try
+    for lKvNamed in fNamed do
+    begin
+      lKvNamed.Value.ResetTopic;
+      lKvNamed.Value.SetMetricName(NamedMetricName(lKvNamed.Key));
+      lPreset := TmaxQueuePreset.Unspecified;
+      if aSettings.PresetNames.TryGetValue(lKvNamed.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
+        lKvNamed.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
+      if aSettings.StickyNames.ContainsKey(lKvNamed.Key) then
+        lKvNamed.Value.SetSticky(True);
+    end;
+  finally
+    TMonitor.Exit(fNamedLock);
+  end;
+end;
+
+procedure TmaxBus.ResetNamedTypedTopics(aSettings: TResetSettings);
+var
+  lKvName: TPair<TmaxString, TmaxTypeTopicDict>;
+  lKvInner: TPair<PTypeInfo, TmaxTopicBase>;
+  lPreset: TmaxQueuePreset;
+begin
+  TMonitor.Enter(fNamedTypedLock);
+  try
+    for lKvName in fNamedTyped do
+    begin
+      for lKvInner in lKvName.Value do
+      begin
+        lKvInner.Value.ResetTopic;
+        lKvInner.Value.SetMetricName(NamedTypeMetricName(lKvName.Key, lKvInner.Key));
+        lPreset := ResolveNamedOfPreset(aSettings.PresetNames, aSettings.PresetTypes, lKvName.Key, lKvInner.Key);
+        if (lPreset <> TmaxQueuePreset.Unspecified) then
+          lKvInner.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
+        if aSettings.StickyNames.ContainsKey(lKvName.Key) or aSettings.StickyTypes.ContainsKey(lKvInner.Key) then
+          lKvInner.Value.SetSticky(True);
+      end;
+    end;
+  finally
+    TMonitor.Exit(fNamedTypedLock);
+  end;
+end;
+
+procedure TmaxBus.ResetGuidTopics(aSettings: TResetSettings);
+var
+  lKvGuid: TPair<TGuid, TmaxTopicBase>;
+  lPreset: TmaxQueuePreset;
+begin
+  TMonitor.Enter(fGuidLock);
+  try
+    for lKvGuid in fGuid do
+  begin
+    lKvGuid.Value.ResetTopic;
+    lKvGuid.Value.SetMetricName(GuidMetricName(lKvGuid.Key));
+    lPreset := TmaxQueuePreset.Unspecified;
+    if aSettings.PresetGuids.TryGetValue(lKvGuid.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
+      lKvGuid.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
+    if aSettings.StickyGuids.ContainsKey(lKvGuid.Key) then
+      lKvGuid.Value.SetSticky(True);
+  end;
+  finally
+    TMonitor.Exit(fGuidLock);
+  end;
+end;
+
+procedure TmaxBus.ResetNamedWildcardTopics;
+var
+  lIdx: integer;
+begin
+  TMonitor.Enter(fNamedWildcardLock);
+  try
+    for lIdx := 0 to High(fNamedWildcardSubs) do
+      if Assigned(fNamedWildcardSubs[lIdx].State) then
+        fNamedWildcardSubs[lIdx].State.Deactivate;
+    if Length(fNamedWildcardSubs) <> 0 then
+      Inc(fNamedWildcardVersion);
+    SetLength(fNamedWildcardSubs, 0);
+    SetLength(fNamedWildcardSnapshot, 0);
+    fNamedWildcardSnapshotVersion := 0;
+  finally
+    TMonitor.Exit(fNamedWildcardLock);
+  end;
+end;
+
+procedure TmaxBus.UnsubscribeAllFor(const aTarget: TObject);
+var
+  lTopics: TArray<TmaxTopicBase>;
+  lTopic: TmaxTopicBase;
+begin
+  if aTarget = nil then
+    Exit;
+
+  TMonitor.Enter(fTypedLock);
+  try
+    lTopics := fTyped.Values.ToArray;
+  finally
+    TMonitor.Exit(fTypedLock);
+  end;
+  for lTopic in lTopics do
+    lTopic.RemoveByTarget(aTarget);
+
+  TMonitor.Enter(fNamedLock);
+  try
+    lTopics := fNamed.Values.ToArray;
+  finally
+    TMonitor.Exit(fNamedLock);
+  end;
+  for lTopic in lTopics do
+    lTopic.RemoveByTarget(aTarget);
+  lTopics := SnapshotNamedTypedTopics;
+  for lTopic in lTopics do
     lTopic.RemoveByTarget(aTarget);
 
   TMonitor.Enter(fGuidLock);
   try
-    SetLength(lGuidTopics, fGuid.Count);
-    lIdx := 0;
-    for lKvGuid in fGuid do
-    begin
-      lGuidTopics[lIdx] := lKvGuid.Value;
-      Inc(lIdx);
-    end;
+    lTopics := fGuid.Values.ToArray;
   finally
     TMonitor.Exit(fGuidLock);
   end;
-  for lTopic in lGuidTopics do
+  for lTopic in lTopics do
     lTopic.RemoveByTarget(aTarget);
   AutoUnsubscribeInstance(aTarget);
 end;
@@ -7076,25 +6818,7 @@ var
   lMailbox: ImaxBusMailbox;
   lMailboxGeneration: Int64;
   lKey: TObject;
-var
-  lStickyTypes: TmaxBoolDictOfTypeInfo;
-  lStickyNames: TmaxBoolDictOfString;
-  lPresetTypes: TmaxPresetDictOfTypeInfo;
-  lPresetNames: TmaxPresetDictOfString;
-  lPresetGuids: TmaxPresetDictOfGuid;
-  lStickyGuids: TDictionary<TGuid, boolean>;
-  lKvTyped: TPair<PTypeInfo, TmaxTopicBase>;
-  lKvNamed: TPair<TmaxString, TmaxTopicBase>;
-  lKvName: TPair<TmaxString, TmaxTypeTopicDict>;
-  lKvInner: TPair<PTypeInfo, TmaxTopicBase>;
-  lKvGuid: TPair<TGuid, TmaxTopicBase>;
-  lKvStickyType: TPair<PTypeInfo, boolean>;
-  lKvStickyName: TPair<TmaxString, boolean>;
-  lKvPresetType: TPair<PTypeInfo, TmaxQueuePreset>;
-  lKvPresetName: TPair<TmaxString, TmaxQueuePreset>;
-  lKvPresetGuid: TPair<TGuid, TmaxQueuePreset>;
-  lPreset: TmaxQueuePreset;
-  lIdx: integer;
+  lSettings: TResetSettings;
 begin
   TInterlocked.Increment(fDelayedPostEpoch);
   TInterlocked.Exchange(fMailboxClearActive, 1);
@@ -7104,7 +6828,6 @@ begin
     lMailboxes := SnapshotMailboxes;
     for lMailbox in lMailboxes do
       lMailbox.PurgeOwner(Self, lMailboxGeneration);
-    lAutoKeys := nil;
     TMonitor.Enter(fAutoSubsLock);
     try
       lAutoKeys := fAutoSubs.Keys.ToArray;
@@ -7114,132 +6837,20 @@ begin
     for lKey in lAutoKeys do
       AutoUnsubscribeInstance(lKey);
 
-    lStickyTypes := nil;
-    lStickyNames := nil;
-    lPresetTypes := nil;
-    lPresetNames := nil;
-    lPresetGuids := nil;
-    lStickyGuids := nil;
+    lSettings := TResetSettings.Create;
     try
-      lStickyTypes := TmaxBoolDictOfTypeInfo.Create;
-      lStickyNames := TmaxBoolDictOfString.Create;
-      lPresetTypes := TmaxPresetDictOfTypeInfo.Create;
-      lPresetNames := TmaxPresetDictOfString.Create;
-      lPresetGuids := TmaxPresetDictOfGuid.Create;
-      lStickyGuids := TDictionary<TGuid, boolean>.Create;
-
-      // Snapshot config without holding it during bus/topic locks (avoid lock-order deadlocks)
-      fConfigLock.BeginWrite;
-      try
-        for lKvStickyType in fStickyTypes do
-          lStickyTypes.AddOrSetValue(lKvStickyType.Key, True);
-        for lKvStickyName in fStickyNames do
-          lStickyNames.AddOrSetValue(lKvStickyName.Key, True);
-        for lKvPresetType in fPresetTypes do
-          lPresetTypes.AddOrSetValue(lKvPresetType.Key, lKvPresetType.Value);
-        for lKvPresetName in fPresetNames do
-          lPresetNames.AddOrSetValue(lKvPresetName.Key, lKvPresetName.Value);
-        for lKvPresetGuid in fPresetGuids do
-          lPresetGuids.AddOrSetValue(lKvPresetGuid.Key, lKvPresetGuid.Value);
-      finally
-        fConfigLock.EndWrite;
-      end;
-
-      for lKvStickyType in lStickyTypes do
-        lStickyGuids.AddOrSetValue(GuidForType(lKvStickyType.Key), True);
-
-      TMonitor.Enter(fTypedLock);
-      try
-        for lKvTyped in fTyped do
-        begin
-          lKvTyped.Value.ResetTopic;
-          lKvTyped.Value.SetMetricName(TypeMetricName(lKvTyped.Key));
-          lPreset := TmaxQueuePreset.Unspecified;
-          if lPresetTypes.TryGetValue(lKvTyped.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
-            lKvTyped.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-          if lStickyTypes.ContainsKey(lKvTyped.Key) then
-            lKvTyped.Value.SetSticky(True);
-        end;
-      finally
-        TMonitor.Exit(fTypedLock);
-      end;
-
-      TMonitor.Enter(fNamedLock);
-      try
-        for lKvNamed in fNamed do
-        begin
-          lKvNamed.Value.ResetTopic;
-          lKvNamed.Value.SetMetricName(NamedMetricName(lKvNamed.Key));
-          lPreset := TmaxQueuePreset.Unspecified;
-          if lPresetNames.TryGetValue(lKvNamed.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
-            lKvNamed.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-          if lStickyNames.ContainsKey(lKvNamed.Key) then
-            lKvNamed.Value.SetSticky(True);
-        end;
-      finally
-        TMonitor.Exit(fNamedLock);
-      end;
-
-      TMonitor.Enter(fNamedTypedLock);
-      try
-        for lKvName in fNamedTyped do
-        begin
-          for lKvInner in lKvName.Value do
-          begin
-            lKvInner.Value.ResetTopic;
-            lKvInner.Value.SetMetricName(NamedTypeMetricName(lKvName.Key, lKvInner.Key));
-            lPreset := ResolveNamedOfPreset(lPresetNames, lPresetTypes, lKvName.Key, lKvInner.Key);
-            if (lPreset <> TmaxQueuePreset.Unspecified) then
-              lKvInner.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-            if lStickyNames.ContainsKey(lKvName.Key) or lStickyTypes.ContainsKey(lKvInner.Key) then
-              lKvInner.Value.SetSticky(True);
-          end;
-        end;
-      finally
-        TMonitor.Exit(fNamedTypedLock);
-      end;
-
-  	    TMonitor.Enter(fGuidLock);
-  	    try
-  	      for lKvGuid in fGuid do
-        begin
-          lKvGuid.Value.ResetTopic;
-          lKvGuid.Value.SetMetricName(GuidMetricName(lKvGuid.Key));
-          lPreset := TmaxQueuePreset.Unspecified;
-          if lPresetGuids.TryGetValue(lKvGuid.Key, lPreset) and (lPreset <> TmaxQueuePreset.Unspecified) then
-            lKvGuid.Value.SetPolicyImplicit(PolicyForPreset(lPreset));
-          if lStickyGuids.ContainsKey(lKvGuid.Key) then
-            lKvGuid.Value.SetSticky(True);
-        end;
-  	    finally
-  	      TMonitor.Exit(fGuidLock);
-  	    end;
-
-      TMonitor.Enter(fNamedWildcardLock);
-      try
-        for lIdx := 0 to High(fNamedWildcardSubs) do
-          if Assigned(fNamedWildcardSubs[lIdx].State) then
-            fNamedWildcardSubs[lIdx].State.Deactivate;
-        if Length(fNamedWildcardSubs) <> 0 then
-          Inc(fNamedWildcardVersion);
-        SetLength(fNamedWildcardSubs, 0);
-        SetLength(fNamedWildcardSnapshot, 0);
-        fNamedWildcardSnapshotVersion := 0;
-      finally
-        TMonitor.Exit(fNamedWildcardLock);
-      end;
-  	  finally
-  	    lStickyGuids.Free;
-  	    lPresetGuids.Free;
-      lPresetNames.Free;
-      lPresetTypes.Free;
-      lStickyNames.Free;
-      lStickyTypes.Free;
+      SnapshotResetSettings(lSettings);
+      ResetTypedTopics(lSettings);
+      ResetNamedTopics(lSettings);
+      ResetNamedTypedTopics(lSettings);
+      ResetGuidTopics(lSettings);
+      ResetNamedWildcardTopics;
+    finally
+      lSettings.Free;
     end;
   finally
     TInterlocked.Exchange(fMailboxClearActive, 0);
   end;
-
 end;
 
 procedure TmaxBus.SetPolicyFor<t>(const aPolicy: TmaxQueuePolicy);
