@@ -6,6 +6,8 @@ uses
   SysUtils, System.Rtti, System.TypInfo, DUnitX.TestFramework;
 
 type
+  // The legacy runner discovers published methods on every descendant.
+  {$M+}
   TmaxTestCase = class
   protected
     procedure Check(aCondition: Boolean; const aMsg: string = '');
@@ -15,6 +17,7 @@ type
     procedure CheckEquals(aExpected, aActual: UInt64; const aMsg: string = ''); overload;
     procedure CheckEquals(const aExpected, aActual: string; const aMsg: string = ''); overload;
   end;
+  {$M-}
 
   TmaxTestCaseClass = class of TmaxTestCase;
 
@@ -60,7 +63,6 @@ var
   lContext: TRttiContext;
   lMethod: TRttiMethod;
   lMethodName: string;
-  lParams: TArray<TRttiParameter>;
   lType: TRttiType;
 begin
   lContext := TRttiContext.Create;
@@ -70,13 +72,13 @@ begin
       lCaseObj := lCaseClass.Create;
       try
         lCaseName := lCaseClass.ClassName;
+        lMethodName := '';
         lType := lContext.GetType(lCaseClass);
         for lMethod in lType.GetMethods do
         begin
           if lMethod.Visibility <> mvPublished then
             Continue;
-          lParams := lMethod.GetParameters;
-          if Length(lParams) <> 0 then
+          if Length(lMethod.GetParameters) <> 0 then
             Continue;
           lMethodName := lMethod.Name;
           try
@@ -87,6 +89,8 @@ begin
                 [aSuiteName, lCaseName, lMethodName, lException.ClassName, lException.Message]);
           end;
         end;
+        if lMethodName = '' then
+          raise Exception.CreateFmt('%s.%s has no runnable published tests', [aSuiteName, lCaseName]);
       finally
         lCaseObj.Free;
       end;

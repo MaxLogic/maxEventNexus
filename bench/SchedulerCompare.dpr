@@ -906,9 +906,6 @@ begin
           gFrameworkAsyncKeepAlive.Add(TFrameworkAsyncKeepAlive.Create(lBus, lDone, lRemainingLock, lState));
         end;
         lBus := nil;
-        lState := nil;
-        lRemainingLock := nil;
-        lDone := nil;
       end;
     end;
   end;

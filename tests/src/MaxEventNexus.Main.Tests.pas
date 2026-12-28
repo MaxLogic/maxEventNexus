@@ -312,6 +312,9 @@ type
 
   {$IFDEF max_DELPHI}
   TTestAutoSubscribe = class(TmaxTestCase)
+  private
+    fExpectedRemoval: TList<ImaxSubscription>;
+    procedure TrackListRemoval(aSender: TObject; const aList: TList<ImaxSubscription>; aAction: TCollectionNotification);
   published
     procedure RegistersTypedNamedAndInherited;
     procedure AutoUnsubscribeClearsHandlers;
@@ -644,8 +647,7 @@ type
 implementation
 
 uses
-  System.IOUtils,
-  maxLogic.Utils;
+  System.IOUtils;
 
 {$IFDEF max_DELPHI}
 type
@@ -1113,7 +1115,7 @@ var
   lCount: integer;
   lStart: UInt64;
 begin
-  lStart := GetTickCount64;
+  lStart := TThread.GetTickCount64;
   repeat
     aLock.Enter;
     try
@@ -1125,7 +1127,7 @@ begin
       Exit;
     CheckSynchronize(0);
     Sleep(1);
-  until GetTickCount64 - lStart >= aTimeoutMs;
+  until TThread.GetTickCount64 - lStart >= aTimeoutMs;
 end;
 
 function SubscribeGuidValueCapture(const aBus: ImaxBus; const aLock: TCriticalSection;
@@ -1447,8 +1449,8 @@ procedure WaitForNamedHits(const aProbe: TNamedQueueBlockProbe; aExpected: integ
 var
   lStart: UInt64;
 begin
-  lStart := GetTickCount64;
-  while GetTickCount64 - lStart < aTimeoutMs do
+  lStart := TThread.GetTickCount64;
+  while TThread.GetTickCount64 - lStart < aTimeoutMs do
   begin
     if aProbe.fHits >= aExpected then
       Exit;
@@ -1807,7 +1809,7 @@ var
   lStart: UInt64;
   lCount: integer;
 begin
-  lStart := GetTickCount64;
+  lStart := TThread.GetTickCount64;
   repeat
     aLock.Enter;
     try
@@ -1819,7 +1821,7 @@ begin
       Exit;
     CheckSynchronize(0);
     Sleep(1);
-  until GetTickCount64 - lStart >= aTimeoutMs;
+  until TThread.GetTickCount64 - lStart >= aTimeoutMs;
 end;
 
 procedure TTestCoalesce.DropsIntermediateDeliversLatest;
@@ -3721,6 +3723,13 @@ begin
   end;
 end;
 
+procedure TTestAutoSubscribe.TrackListRemoval(aSender: TObject; const aList: TList<ImaxSubscription>;
+  aAction: TCollectionNotification);
+begin
+  if (aAction = cnRemoved) and (aList = fExpectedRemoval) then
+    fExpectedRemoval := nil;
+end;
+
 procedure TTestAutoSubscribe.AutoSubscribeRebindsWithoutDuplicatingHandlers;
 var
   lAutoSubsDict: TObjectDictionary<TObject, TList<ImaxSubscription>>;
@@ -3728,7 +3737,6 @@ var
   lAutoSubsValue: TValue;
   lBusObj: TmaxBus;
   lCtx: TRttiContext;
-  lFirstList: TList<ImaxSubscription>;
   lFirstSub: ImaxSubscription;
   lTarget: TAutoSubDerived;
   lSecondList: TList<ImaxSubscription>;
@@ -3744,16 +3752,25 @@ begin
     AutoSubscribe(lTarget);
     lAutoSubsValue := lAutoSubsField.GetValue(lBusObj);
     lAutoSubsDict := lAutoSubsValue.AsObject as TObjectDictionary<TObject, TList<ImaxSubscription>>;
-    Check(lAutoSubsDict.TryGetValue(lTarget, lFirstList));
-    Check(lFirstList <> nil);
-    lFirstSub := lFirstList[0];
+    Check(lAutoSubsDict.TryGetValue(lTarget, fExpectedRemoval));
+    Check(fExpectedRemoval <> nil);
+    lFirstSub := fExpectedRemoval[0];
     Check(lFirstSub.IsActive);
 
-    AutoSubscribe(lTarget);
+    // Observe the owning dictionary before it frees the list. The allocator can reuse its address.
+    Check(not Assigned(lAutoSubsDict.OnValueNotify));
+    lAutoSubsDict.OnValueNotify := TrackListRemoval;
+    try
+      AutoSubscribe(lTarget);
+    finally
+      lAutoSubsDict.OnValueNotify := nil;
+    end;
+    Check(fExpectedRemoval = nil, 'Second AutoSubscribe should remove the old tracked list');
     Check(not lFirstSub.IsActive, 'Second AutoSubscribe should deactivate the previous tracked subscriptions');
     Check(lAutoSubsDict.TryGetValue(lTarget, lSecondList));
     Check(lSecondList <> nil);
-    Check(lFirstList <> lSecondList, 'Second AutoSubscribe should rebuild the tracked list, not reuse the old one');
+    Check(lSecondList.Count > 0);
+    Check(lSecondList[0].IsActive, 'Rebuilt list should contain active subscriptions');
 
     lBusObj.Post<integer>(9);
     lBusObj.PostNamed('ping');
@@ -3765,6 +3782,7 @@ begin
     CheckEquals(1, lTarget.DataHits);
     CheckEquals(99, lTarget.LastData);
   finally
+    lCtx.Free;
     AutoUnsubscribe(lTarget);
     lTarget.Free;
     lBusObj.Clear;
@@ -4874,9 +4892,9 @@ begin
     StartNamedPostThread(lBus, cName);
     Check(lProbe.fStarted.WaitFor(2000) = wrSignaled);
     Check(lBus.TryPostNamed(cName));
-    lStart := GetTickCount64;
+    lStart := TThread.GetTickCount64;
     Check(not lBus.TryPostNamed(cName));
-    Check(GetTickCount64 - lStart >= 40, 'Deadline overflow should wait before rejecting');
+    Check(TThread.GetTickCount64 - lStart >= 40, 'Deadline overflow should wait before rejecting');
     lProbe.fRelease.SetEvent;
     WaitForNamedHits(lProbe, 1, 5000);
     Sleep(250);
@@ -7994,13 +8012,13 @@ begin
       Inc(lHits);
     end));
 
-  lStart := GetTickCount64;
+  lStart := TThread.GetTickCount64;
   Check(not lMailbox.TryPost(
     procedure
     begin
       Inc(lHits, 10);
     end));
-  Check(GetTickCount64 - lStart >= 40, 'Deadline overflow should wait before rejecting');
+  Check(TThread.GetTickCount64 - lStart >= 40, 'Deadline overflow should wait before rejecting');
   CheckEquals(1, lMailbox.PendingCount);
   CheckEquals(1, lMailbox.PumpAll);
   CheckEquals(1, lHits);
@@ -10915,13 +10933,13 @@ begin
         lDone.SetEvent;
       end,
       TmaxDelivery.Posting);
-    lStartMs := GetTickCount64;
+    lStartMs := TThread.GetTickCount64;
     lHandle := lBus.PostDelayedNamed('delayed.named', 120);
     Check(lHandle <> nil);
     Check(lHandle.IsPending);
     Check(lDone.WaitFor(40) = wrTimeout, 'Delayed post fired too early');
     Check(lDone.WaitFor(600) = wrSignaled, 'Delayed post did not fire');
-    lElapsedMs := integer(GetTickCount64 - lStartMs);
+    lElapsedMs := integer(TThread.GetTickCount64 - lStartMs);
     Check(lElapsedMs >= 80, Format('Delayed post fired too quickly (%dms)', [lElapsedMs]));
     Check(not lHandle.IsPending);
     lSub := nil;
@@ -10952,13 +10970,13 @@ begin
         lDone.SetEvent;
       end,
       TmaxDelivery.Posting);
-    lStartMs := GetTickCount64;
+    lStartMs := TThread.GetTickCount64;
     lHandle := maxBusObj(lBus).PostDelayedNamedOf<integer>('delayed.namedof', 73, 120);
     Check(lHandle <> nil);
     Check(lHandle.IsPending);
     Check(lDone.WaitFor(40) = wrTimeout, 'Delayed named-of post fired too early');
     Check(lDone.WaitFor(600) = wrSignaled, 'Delayed named-of post did not fire');
-    lElapsedMs := integer(GetTickCount64 - lStartMs);
+    lElapsedMs := integer(TThread.GetTickCount64 - lStartMs);
     Check(lElapsedMs >= 80, Format('Delayed named-of post fired too quickly (%dms)', [lElapsedMs]));
     CheckEquals(73, lReceived);
     Check(not lHandle.IsPending);
@@ -10993,13 +11011,13 @@ begin
         lDone.SetEvent;
       end,
       TmaxDelivery.Posting);
-    lStartMs := GetTickCount64;
+    lStartMs := TThread.GetTickCount64;
     lHandle := maxBusObj(lBus).PostDelayedGuidOf<IIntEvent>(TIntEvent.Create(91), 120);
     Check(lHandle <> nil);
     Check(lHandle.IsPending);
     Check(lDone.WaitFor(40) = wrTimeout, 'Delayed guid post fired too early');
     Check(lDone.WaitFor(600) = wrSignaled, 'Delayed guid post did not fire');
-    lElapsedMs := integer(GetTickCount64 - lStartMs);
+    lElapsedMs := integer(TThread.GetTickCount64 - lStartMs);
     Check(lElapsedMs >= 80, Format('Delayed guid post fired too quickly (%dms)', [lElapsedMs]));
     CheckEquals(91, lReceived);
     Check(not lHandle.IsPending);
@@ -11663,14 +11681,14 @@ begin
   // main thread calls CheckSynchronize. If we block inside WaitFor, those callbacks
   // never run, the event may never be signaled, and tests would hang or time out.
   // We therefore poll the event (WaitFor(0)), pump the synchronize queue, then yield.
-  lStart := GetTickCount64;
+  lStart := TThread.GetTickCount64;
   repeat
     if aEvent.WaitFor(0) = wrSignaled then
       exit(True);
 
     CheckSynchronize(0);
     Sleep(1);
-  until GetTickCount64 - lStart >= aTimeoutMs;
+  until TThread.GetTickCount64 - lStart >= aTimeoutMs;
   Result := aEvent.WaitFor(0) = wrSignaled;
 end;
 
@@ -11706,7 +11724,7 @@ begin
     Check(WaitForSignal(lMainEvent, 1000), aName + ': RunOnMain timed out');
     CheckEquals(lMainId, lMainHandlerId, aName + ': RunOnMain did not execute on main thread');
 
-    lDelayStart := GetTickCount64;
+    lDelayStart := TThread.GetTickCount64;
     aScheduler.RunDelayed(
       procedure
       begin
@@ -11714,7 +11732,7 @@ begin
       end,
       100000);
     Check(WaitForSignal(lDelayEvent, 2000), aName + ': RunDelayed timed out');
-    Check(GetTickCount64 - lDelayStart >= 50, aName + ': RunDelayed executed too early');
+    Check(TThread.GetTickCount64 - lDelayStart >= 50, aName + ': RunDelayed executed too early');
   finally
     lAsyncEvent.Free;
     lMainEvent.Free;

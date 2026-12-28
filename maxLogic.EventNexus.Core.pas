@@ -681,7 +681,7 @@ type
     function GetSelf: TObject;
     constructor Create(const aAsync: IEventNexusScheduler);
     destructor Destroy; override;
-    procedure Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc = nil);
+    procedure Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc = nil); reintroduce;
   end;
 
 
@@ -807,7 +807,6 @@ uses
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ENDIF}
-  maxLogic.Utils,
   maxLogic.EventNexus.Threading.MaxAsync,
   maxLogic.EventNexus.Threading.RawThread
   ;
@@ -921,10 +920,22 @@ begin
   Result := gDelphiWeakRegistry;
 end;
 
+{$IFDEF MSWINDOWS}
+// Let the compiler select the virtual slot for the target ABI.
+function FreeInstanceOffset: Integer;
+asm
+  MOV EAX, VMTOFFSET TObject.FreeInstance
+end;
+{$ENDIF}
+
 function TDelphiWeakRegistry.LocateFreeInstanceSlot(const aClass: TClass;
   const aOrig: Pointer): PPointer;
 begin
+  {$IFDEF MSWINDOWS}
+  Result := PPointer(NativeInt(aClass) + FreeInstanceOffset);
+  {$ELSE}
   Result := PPointer(NativeInt(aClass) + vmtFreeInstance);
+  {$ENDIF}
   if (Result = nil) or (Result^ <> aOrig) then
     Result := nil;
 end;
@@ -949,7 +960,7 @@ begin
     fLock.Leave;
   end;
 
-  lOrig := PPointer(NativeInt(lClass) + vmtFreeInstance)^;
+  lOrig := PPointer(NativeInt(lClass) + FreeInstanceOffset)^;
   if lOrig = @DelphiWeakFreeInstanceHook then
     exit(True);
 
@@ -1895,7 +1906,6 @@ begin
   aDispatchedInline := False;
   Result := True;
   lEmitTrace := False;
-  lAlreadyProcessing := False;
   TMonitor.Enter(self);
   try
     // Capacity check - ONLY count queued items, not the active one
@@ -8257,7 +8267,6 @@ var
   lKey: PTypeInfo;
   lObj: TmaxTopicBase;
   lKvName: TPair<TmaxString, TmaxTypeTopicDict>;
-  lKvInner: TPair<PTypeInfo, TmaxTopicBase>;
   lGuid: TGuid;
   lMetric: TmaxString;
 begin
