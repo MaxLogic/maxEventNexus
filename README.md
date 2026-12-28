@@ -225,6 +225,7 @@ samples\CronSample.exe
 Add `maxLogic.EventNexus.Cron` to your project, then bind the schedule to a bus.
 
 ```pascal
+lCron.DefaultInvokeMode := imThread; // Console or service without a UI pump
 lCron.AddInterval('poll', 500, CronPost(lBus, 'jobs.poll')).Run;
 lCron.Add('nightly', '0 2 * * *', CronPost(lBus, 'jobs.nightly')).Run;
 ```

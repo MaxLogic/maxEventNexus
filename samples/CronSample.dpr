@@ -63,11 +63,11 @@ begin
       Require(lPlanHit.WaitFor(5000) = wrSignaled, 'No cron delivery');
       Require(lMailbox.PumpOne(5000), 'No interval delivery');
       Require(lTicks = 1, 'Interval bypassed mailbox');
-      lInterval.Stop;
       Require(lCron.Shutdown(5000, spWait), 'Shutdown timed out');
       lMailbox.PumpAll;
       Require(not lPlan.RunNow, 'Schedule admitted after shutdown');
-      Require(lMailbox.PendingCount = 0, 'Unexpected tick after shutdown');
+      Require(not lInterval.RunNow, 'Interval admitted after shutdown');
+      Require(not lMailbox.PumpOne(200), 'Unexpected tick after shutdown');
       Require(lUnexpected = 0, 'Default bus received isolated event');
     finally
       lCron.Free;

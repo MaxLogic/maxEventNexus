@@ -8,6 +8,7 @@ Bridge rule for samples:
 - Keep interface-typed references only for non-generic APIs.
 - The samples are Delphi-only; stale non-Delphi include patterns are intentionally not used here.
 
+- [CronSample.dpr](CronSample.dpr) posts recurring named events from maxCron. [Build it separately](../README.md#recurring-posts-with-maxcron) with maxCron on its unit search path.
 - `AutoSubscribeSample.pas`: attribute-based registration with `AutoSubscribe` / `AutoUnsubscribe`.
 - `ManualSubscribeSample.pas`: explicit subscribe/unsubscribe patterns.
 - `ConsoleSample.pas`: typed, named, and GUID topics with delivery modes, sticky events, coalescing, and queue policy.
@@ -34,6 +35,6 @@ Suggested mailbox reading order:
 - Use `MailboxLatestWinsSample.dpr` and `MailboxOverflowSample.dpr` for receiver-side queue behavior.
 - Use `MailboxClearShutdownSample.dpr` for `Clear`, `Close(True)`, and `Close(False)` lifecycle boundaries.
 
-Build all samples through the group project:
+Build the standard samples through the group project. The optional CronSample builds separately.
 
 - `./build-delphi.sh maxEventNexusGroup.groupproj -config Debug`
