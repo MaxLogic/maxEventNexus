@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Recheck weak receiver identity for sticky replay and attributed named delivery, including reused object addresses. (NEXUS-1186)
 - Remove a faulting scheduled wildcard from its own registry and preserve exact receivers. (NEXUS-1194)
 - Trace actual handler invocation across posting, deferred and mailbox delivery and count deferred attributed failures. (NEXUS-1184)
 - Retain scheduler and observer references throughout each invocation during concurrent replacement. (NEXUS-1187)

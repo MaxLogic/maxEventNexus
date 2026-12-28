@@ -407,6 +407,9 @@ type
     fFlushScheduled: boolean;
     fNextToken: TmaxSubscriptionToken;
     procedure RecomputeDeferredFastLocked;
+    function RegisterSubscriber(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery; const aTarget: TObject;
+      aTrackWeakTarget: Boolean; const aMailbox: ImaxMailbox;
+      const aMailboxInternal: ImaxBusMailbox; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): TTypedSubscriber<t>;
     procedure PruneDeadLocked;
   public
     constructor Create;
@@ -703,7 +706,10 @@ type
     function EnsureTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
     function EnsureGuidLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
     function EnsureNamedTypedLocked<t>(const aSettings: TTopicSettings; out aCreated: Boolean): TTypedTopic<t>;
-    function AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery): ImaxSubscription;
+    function SubscribeNamedTarget(const aName: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery;
+      aTarget: TObject): ImaxSubscription;
+    function AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc;
+      aMode: TmaxDelivery; aTarget: TObject): ImaxSubscription;
     function EnsureNamedLocked(const aSettings: TTopicSettings; out aCreated: Boolean): TNamedTopic;
           function SubscribeTypedObjInternal<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery;
             aTrackWeakTarget: boolean): ImaxSubscription;
@@ -809,6 +815,8 @@ type
     fSnapshotCache: TArray<TNamedSubscriber>;
     fHasLast: boolean;
     fNextToken: TmaxSubscriptionToken;
+    function RegisterSubscriber(const aHandler: TmaxProc; aMode: TmaxDelivery; const aMailbox: ImaxMailbox;
+      const aMailboxInternal: ImaxBusMailbox; aTarget: TObject): TNamedSubscriber;
     procedure PruneDeadLocked;
   public
     function Add(const aHandler: TmaxProc; aMode: TmaxDelivery; out aState: ImaxSubscriptionState;
@@ -2516,6 +2524,17 @@ function TTypedTopic<t>.Add(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery; 
   const aTarget: TObject = nil; aTrackWeakTarget: boolean = True; const aMailbox: ImaxMailbox = nil;
   const aMailboxInternal: ImaxBusMailbox = nil; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t> = nil): TmaxSubscriptionToken;
 var
+  lSub: TTypedSubscriber<t>;
+begin
+  lSub := RegisterSubscriber(aHandler, aMode, aTarget, aTrackWeakTarget, aMailbox, aMailboxInternal, aMailboxCoalesceKeyOf);
+  aState := lSub.State;
+  Result := lSub.Token;
+end;
+
+function TTypedTopic<t>.RegisterSubscriber(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery; const aTarget: TObject;
+      aTrackWeakTarget: Boolean; const aMailbox: ImaxMailbox;
+  const aMailboxInternal: ImaxBusMailbox; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): TTypedSubscriber<t>;
+var
   lNew: TArray<TTypedSubscriber<t>>;
   lSub: TTypedSubscriber<t>;
   lStateObj: TmaxSubscriptionState;
@@ -2538,7 +2557,6 @@ begin
     lStateObj := TmaxSubscriptionState.Create;
     lSub.State := lStateObj;
     lSub.StateObj := lStateObj;
-    aState := lStateObj;
     Inc(fNextToken);
     lNew := copy(fSubs);
     SetLength(lNew, length(lNew) + 1);
@@ -2547,7 +2565,7 @@ begin
     if (aMode <> Posting) or (aMailboxInternal <> nil) then
       TInterlocked.Exchange(fHasDeferredFast, 1);
     Inc(fSubsVersion);
-    Result := lSub.Token;
+    Result := lSub;
   finally
     TMonitor.Exit(Self);
   end;
@@ -2928,6 +2946,16 @@ function TNamedTopic.Add(const aHandler: TmaxProc; aMode: TmaxDelivery; out aSta
   const aMailbox: ImaxMailbox = nil; const aMailboxInternal: ImaxBusMailbox = nil): TmaxSubscriptionToken;
 var
   lSub: TNamedSubscriber;
+begin
+  lSub := RegisterSubscriber(aHandler, aMode, aMailbox, aMailboxInternal, nil);
+  aState := lSub.State;
+  Result := lSub.Token;
+end;
+
+function TNamedTopic.RegisterSubscriber(const aHandler: TmaxProc; aMode: TmaxDelivery; const aMailbox: ImaxMailbox;
+      const aMailboxInternal: ImaxBusMailbox; aTarget: TObject): TNamedSubscriber;
+var
+  lSub: TNamedSubscriber;
   lNew: TArray<TNamedSubscriber>;
   lStateObj: TmaxSubscriptionState;
 begin
@@ -2941,18 +2969,17 @@ begin
     lSub.MailboxInternal := aMailboxInternal;
     lSub.Mode := aMode;
     lSub.Token := fNextToken;
-    lSub.Target := TmaxWeakTarget.Create(nil); // cannot derive target from an anonymous method; treat as always-alive
+    lSub.Target := TmaxWeakTarget.Create(aTarget);
     lStateObj := TmaxSubscriptionState.Create;
     lSub.State := lStateObj;
     lSub.StateObj := lStateObj;
-    aState := lStateObj;
     Inc(fNextToken);
     lNew := copy(fSubs);
     SetLength(lNew, length(lNew) + 1);
     lNew[High(lNew)] := lSub;
     fSubs := lNew;
     Inc(fSubsVersion);
-    Result := lSub.Token;
+    Result := lSub;
   finally
     TMonitor.Exit(Self);
   end;
@@ -4332,7 +4359,8 @@ var
             raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
           lMethodPtr.Code := lMethod.CodeAddress;
           lMethodPtr.Data := aInstance;
-          lSub := SubscribeNamed(TmaxString(lAttrInstance.Name), MakeNamedAutoMethodProc(lMethodPtr), lAttrInstance.Delivery);
+          lSub := SubscribeNamedTarget(TmaxString(lAttrInstance.Name), MakeNamedAutoMethodProc(lMethodPtr),
+            lAttrInstance.Delivery, aInstance);
         end
         else
         begin
@@ -5094,16 +5122,15 @@ function TmaxBus.SubscribeHandler<t>(aTopic: TTypedTopic<t>; const aMetric: Tmax
       aMode: TmaxDelivery; aTarget: TObject; aTrackWeakTarget, aRemoveOnFault: Boolean): ImaxSubscription;
 var
   lLast: t;
-  lState: ImaxSubscriptionState;
-  lToken: TmaxSubscriptionToken;
+  lSub: TTypedSubscriber<t>;
 begin
-  lToken := aTopic.Add(aHandler, aMode, lState, aTarget, aTrackWeakTarget);
+  lSub := aTopic.RegisterSubscriber(aHandler, aMode, aTarget, aTrackWeakTarget, nil, nil, nil);
   if aTopic.TryGetCached(lLast) then
   begin
     aTopic.Enqueue(
       procedure
       begin
-        if not lState.IsActive then
+        if not lSub.State.IsActive then
           Exit;
         try
           DispatchSubscriber(aMetric, aMode,
@@ -5112,12 +5139,12 @@ begin
               lFrame: TmaxInvocation;
               lTrace: TmaxBus.TInvokeTrace;
             begin
-              if not lState.TryEnter(lFrame) then
+              if not EnterTypedSubscriber<t>(aTopic, lSub, lFrame) then
                 Exit;
               try
                 try
-                  lTrace.Start(aMetric, aMode, lToken, -1);
-                  aHandler(lLast);
+                  lTrace.Start(aMetric, aMode, lSub.Token, -1);
+                  lSub.Handler(lLast);
                   lTrace.Finish;
                   aTopic.AddDelivered(1);
                 except
@@ -5126,12 +5153,12 @@ begin
                     lTrace.Finish(e);
                     if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
                       raise;
-                    aTopic.RemoveByToken(lToken);
+                    aTopic.RemoveByToken(lSub.Token);
                     aTopic.AddException;
                   end;
                 end;
               finally
-                lState.Leave;
+                lSub.State.Leave;
               end;
             end,
             procedure
@@ -5143,7 +5170,7 @@ begin
         end;
       end);
   end;
-  Result := TmaxTypedSubscription<t>.Create(aTopic, lToken, lState);
+  Result := TmaxTypedSubscription<t>.Create(aTopic, lSub.Token, lSub.State);
 end;
 
 function TmaxBus.SubscribeObjectHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxObjProcOf<t>;
@@ -5678,6 +5705,12 @@ begin
 end;
 
 function TmaxBus.SubscribeNamed(const aName: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery): ImaxSubscription;
+begin
+  Result := SubscribeNamedTarget(aName, aHandler, aMode, nil);
+end;
+
+function TmaxBus.SubscribeNamedTarget(const aName: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery;
+  aTarget: TObject): ImaxSubscription;
 var
   lCreated: Boolean;
   lSettings: TTopicSettings;
@@ -5692,63 +5725,29 @@ begin
   end;
   if lCreated then
     PublishMetricNamedTopic(lSettings.Name, lTopic);
-  Result := AttachNamed(lTopic, lSettings.Metric, aHandler, aMode);
+  Result := AttachNamed(lTopic, lSettings.Metric, aHandler, aMode, aTarget);
 end;
 
-function TmaxBus.AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc; aMode: TmaxDelivery): ImaxSubscription;
+function TmaxBus.AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc;
+  aMode: TmaxDelivery; aTarget: TObject): ImaxSubscription;
 var
-  lState: ImaxSubscriptionState;
-  lToken: TmaxSubscriptionToken;
+  lSub: TNamedSubscriber;
 begin
-  lToken := aTopic.Add(aHandler, aMode, lState);
+  lSub := aTopic.RegisterSubscriber(aHandler, aMode, nil, nil, aTarget);
   if aTopic.HasCached then
     aTopic.Enqueue(
       procedure
       begin
-        if not lState.IsActive then
-          exit;
+        if not lSub.State.IsActive then
+          Exit;
         try
           DispatchSubscriber(aMetric, aMode,
-            procedure
-            var
-              lFrame: TmaxInvocation;
-              lTrace: TmaxBus.TInvokeTrace;
-            begin
-              if not lState.TryEnter(lFrame) then
-                Exit;
-              try
-                try
-                  lTrace.Start(aMetric, aMode, lToken, -1);
-                  aHandler();
-                  lTrace.Finish;
-                  aTopic.AddDelivered(1);
-                except
-                  on e: Exception do
-                  begin
-                    lTrace.Finish(e);
-                    if (e is EAccessViolation) or (e is EInvalidPointer) then
-                    begin
-                      aTopic.RemoveByToken(lToken);
-                      aTopic.AddException;
-                      exit;
-                    end;
-                    raise;
-                  end;
-                end;
-              finally
-                if lState <> nil then
-                  lState.Leave;
-              end;
-            end,
-            procedure
-            begin
-              aTopic.AddException;
-            end);
+            NamedHandler(aTopic, lSub, TmaxDispatchSubscriberKind.Exact, -1), nil);
         except
-          on e: Exception do ; // swallow; metrics already updated via aOnException
+          on e: Exception do ; // InvokeNamedSubscriber counted the sticky replay failure.
         end;
       end);
-  Result := TmaxNamedSubscription.Create(aTopic, lToken, lState);
+  Result := TmaxNamedSubscription.Create(aTopic, lSub.Token, lSub.State);
 end;
 
 function TmaxBus.SubscribeNamedIn(const aName: TmaxString; const aMailbox: ImaxMailbox; const aHandler: TmaxProc): ImaxSubscription;
@@ -5881,6 +5880,11 @@ begin
     Exit;
   try
     try
+      if (aKind = TmaxDispatchSubscriberKind.Exact) and not aSub.Target.IsAlive then
+      begin
+        aTopic.RemoveByToken(aSub.Token);
+        Exit;
+      end;
       lTrace.Start(aTopic.MetricName, aSub.Mode, aSub.Token, aIndex);
       aSub.Handler();
       lTrace.Finish;
