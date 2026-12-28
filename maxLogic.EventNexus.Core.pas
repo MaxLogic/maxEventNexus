@@ -1350,7 +1350,7 @@ end;
 procedure TmaxBus.TInvokeTrace.Start(const aTopic: string; aMode: TmaxDelivery; aToken: UInt64; aIndex: Integer);
 begin
   Started := 0;
-  if gTracing or not Assigned(gDispatchTrace) then
+  if not Assigned(gDispatchTrace) or gTracing then
     Exit;
   Event := Default(TmaxDispatchTrace);
   Event.Kind := TraceInvokeStart;

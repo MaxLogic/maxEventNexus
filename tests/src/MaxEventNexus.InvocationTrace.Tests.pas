@@ -14,6 +14,7 @@ type
   published
     procedure DirectAndAttributedPairs;
     procedure WildcardErrorTrace;
+    procedure MailboxErrorsPropagate;
     procedure MailboxTracesOnlyInvokedItems;
     procedure DeferredAttributedFailure;
     procedure CancelledAsyncIsSilent;
@@ -72,6 +73,7 @@ begin
     lNamed := lBus.SubscribeNamed('pair',
       procedure
       begin
+        TThread.Sleep(20); // Known work to distinguish measured duration from a constant zero.
         Inc(lHits);
       end);
     Capture(lEvents);
@@ -84,6 +86,7 @@ begin
     Check(lEvents[5].Kind = TraceEnqueue);
     CheckEquals('Integer', lEvents[1].Topic);
     CheckEquals('PAIR', lEvents[6].Topic);
+    Check(lEvents[7].DurationUs >= 1000, 'Missing end duration');
     for i in [1, 3, 6] do
     begin
       Check(lEvents[i].Kind = TraceInvokeStart);
@@ -116,6 +119,7 @@ begin
     lSub := maxBusObj(lBus).SubscribeNamedWildcard('pair.*',
       procedure
       begin
+        TThread.Sleep(20); // Error duration includes handler work.
         raise Exception.Create('wild');
       end);
     Capture(lEvents);
@@ -132,8 +136,64 @@ begin
     CheckEquals('PAIR.ONE', lEvents[2].Topic);
     CheckEquals('Exception', lEvents[2].ExceptionClassName);
     CheckEquals('wild', lEvents[2].ExceptionMessage);
-    Check(lEvents[2].DurationUs >= 0);
+    Check(lEvents[2].DurationUs >= 1000, 'Missing error duration');
     lSub.Unsubscribe;
+  finally
+    maxSetDispatchTrace(nil);
+    lEvents.Free;
+  end;
+end;
+
+procedure TTestInvocationTrace.MailboxErrorsPropagate;
+var
+  lBus: ImaxBus;
+  lEvents: TList<TmaxDispatchTrace>;
+  lMailbox: ImaxMailbox;
+  lNamed, lTyped: ImaxSubscription;
+
+  procedure ExpectError(const aTopic, aMessage: string);
+  begin
+    lEvents.Clear;
+    try
+      lMailbox.PumpOne(0);
+      Check(False, 'Missing mailbox exception');
+    except
+      on e: EAbort do
+        CheckEquals(aMessage, e.Message);
+    end;
+    CheckEquals(2, lEvents.Count);
+    Check(lEvents[0].Kind = TraceInvokeStart);
+    Check(lEvents[1].Kind = TraceInvokeError);
+    CheckEquals(aTopic, lEvents[0].Topic);
+    CheckEquals(aTopic, lEvents[1].Topic);
+    Check(lEvents[0].Delivery = Posting);
+    Check(lEvents[1].Delivery = Posting);
+    CheckEquals('EAbort', lEvents[1].ExceptionClassName);
+    CheckEquals(aMessage, lEvents[1].ExceptionMessage);
+  end;
+
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lMailbox := TmaxMailbox.Create;
+  lEvents := TList<TmaxDispatchTrace>.Create;
+  try
+    lNamed := maxBusObj(lBus).SubscribeNamedIn('boom', lMailbox,
+      procedure
+      begin
+        raise EAbort.Create('named');
+      end);
+    lTyped := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+      procedure(const aValue: Integer)
+      begin
+        raise EAbort.Create('typed');
+      end);
+    Capture(lEvents);
+    lBus.PostNamed('boom');
+    maxBusObj(lBus).Post<Integer>(1);
+    ExpectError('BOOM', 'named');
+    ExpectError('Integer', 'typed');
+    lNamed.Unsubscribe;
+    lTyped.Unsubscribe;
   finally
     maxSetDispatchTrace(nil);
     lEvents.Free;
