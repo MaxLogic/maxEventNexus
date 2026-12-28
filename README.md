@@ -15,6 +15,10 @@ for each one before freeing the receiver. A timeout leaves the subscription
 inactive. Keep the receiver alive and retry. A zero timeout only checks progress.
 
 `Unsubscribe` and releasing the handle still return without waiting for handlers.
+Attribute-based AutoSubscribe returns no handle. AutoUnsubscribe cancels pending
+calls but cannot wait for an executing method. Use explicit subscriptions when
+you need to wait before freeing a receiver.
+
 Queued callbacks, sticky replays and mailbox items skip inactive subscriptions.
 Waiting never pumps main-thread or mailbox work. A handler waiting for itself,
 even through a nested post, gets `False` immediately. Avoid blocking a thread

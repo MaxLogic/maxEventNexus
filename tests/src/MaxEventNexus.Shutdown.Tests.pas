@@ -17,12 +17,78 @@ type
     procedure ActiveTimeoutAndRetry;
     procedure HeldMainAndMailbox;
     procedure SelfUnsubscribe;
+    procedure CancelNamedReplay;
+    procedure CancelAttributed;
     procedure ReentrantFailure;
     procedure ConcurrentWaiters;
     procedure AsyncCompletion;
   end;
 
 implementation
+
+type
+  TDeferredReceiver = class
+  public
+    Hits: Integer;
+    [maxSubscribe(TmaxDelivery.Async)]
+    procedure Receive(const aValue: Integer);
+  end;
+
+procedure TDeferredReceiver.Receive(const aValue: Integer);
+begin
+  Inc(Hits);
+end;
+
+procedure TTestShutdown.CancelAttributed;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lTarget: TDeferredReceiver;
+  lPrevious: IEventNexusScheduler;
+begin
+  lPrevious := maxGetAsyncScheduler;
+  lHeld := THeldScheduler.Create;
+  lBus := maxBus;
+  lBus.Clear;
+  lTarget := TDeferredReceiver.Create;
+  try
+    maxSetAsyncScheduler(lHeld);
+    AutoSubscribe(lTarget);
+    maxBusObj(lBus).Post<Integer>(17);
+    CheckEquals(1, lHeld.Queue.Count);
+    AutoUnsubscribe(lTarget);
+    lHeld.Drain;
+    CheckEquals(0, lTarget.Hits);
+  finally
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+    maxSetAsyncScheduler(lPrevious);
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestShutdown.CancelNamedReplay;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+  lHits: Integer;
+begin
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  maxBusObj(lBus).EnableStickyNamed('held', True);
+  lBus.PostNamed('held');
+  lSub := lBus.SubscribeNamed('held',
+    procedure
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Async);
+  CheckEquals(1, lHeld.Queue.Count);
+  Check(lSub.WaitAndUnsubscribe(0));
+  lHeld.Drain;
+  CheckEquals(0, lHits);
+end;
 
 procedure TTestShutdown.CheckActive(aMode: TmaxDelivery; aConcurrent: Boolean);
 var
