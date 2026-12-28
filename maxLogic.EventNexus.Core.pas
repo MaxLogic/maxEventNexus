@@ -637,7 +637,7 @@ type
             out aMailboxAccepted: Boolean): Boolean;
           function TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
     function QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
-      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; out aQueued: Boolean): Boolean;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; aHasAuto: Boolean; out aQueued: Boolean): Boolean;
     function DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
       const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
     function DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
@@ -5188,7 +5188,7 @@ begin
 end;
 
 function TmaxBus.QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
-      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; out aQueued: Boolean): Boolean;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; aHasAuto: Boolean; out aQueued: Boolean): Boolean;
 var
   lInline, lAccepted, lMailbox: Boolean;
 begin
@@ -5200,7 +5200,7 @@ begin
   // A later drain owns its result. Only the inline owner may read these fields.
   if lInline then
   begin
-    Result := lAccepted;
+    Result := lAccepted or aHasAuto;
     aQueued := lMailbox;
   end else
     aQueued := Result;
@@ -5238,7 +5238,7 @@ begin
           aTopic.EndDirectDispatch;
         end;
       end else if Length(lSubs) <> 0 then
-        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aEvent, aMailboxAccepted);
+        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aEvent, Length(aAutoSubs) <> 0, aMailboxAccepted);
     end;
   end;
   // Post always reaches the bridge. TryPost first requires queue acceptance.

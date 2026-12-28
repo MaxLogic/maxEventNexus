@@ -12,6 +12,7 @@ type
   [TestFixture]
   TTestBoundedAdmission = class(TmaxTestCase)
   published
+    procedure ClosedMailboxKeepsAttributedReceiver;
     procedure AcceptedHandoffIsQueued;
     procedure AllRejectedIsDropped;
     procedure MixedAndBusyStayDistinct;
@@ -123,6 +124,54 @@ begin
   finally
     s1.Unsubscribe;
     s2.Unsubscribe;
+  end;
+end;
+
+type
+  TBoundedReceiver = class
+  public
+    Hits: Integer;
+    [maxSubscribe]
+    procedure Receive(const aValue: Integer);
+  end;
+
+procedure TBoundedReceiver.Receive(const aValue: Integer);
+begin
+  Inc(Hits);
+end;
+
+procedure TTestBoundedAdmission.ClosedMailboxKeepsAttributedReceiver;
+var
+  lBus: ImaxBus;
+  lPrevious: TmaxQueuePolicy;
+  lTarget: TBoundedReceiver;
+  lMailbox: ImaxMailbox;
+  lSub: ImaxSubscription;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := maxBusObj(lBus).GetPolicyFor<Integer>;
+  lTarget := TBoundedReceiver.Create;
+  try
+    AutoSubscribe(lTarget);
+    lMailbox := TmaxMailbox.Create;
+    lSub := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+      procedure(const aValue: Integer)
+      begin
+        raise Exception.Create('closed mailbox invoked');
+      end);
+    lMailbox.Close;
+    maxBusObj(lBus).SetPolicyFor<Integer>(Bounded);
+    Check(maxBusObj(lBus).TryPost<Integer>(1), 'Attributed receiver skipped');
+    CheckEquals(1, lTarget.Hits);
+    CheckEquals(Ord(DispatchedInline), Ord(maxBusObj(lBus).PostResult<Integer>(2)));
+    CheckEquals(2, lTarget.Hits);
+  finally
+    lSub := nil;
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+    maxBusObj(lBus).SetPolicyFor<Integer>(lPrevious);
+    lBus.Clear;
   end;
 end;
 
