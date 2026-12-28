@@ -3049,50 +3049,50 @@ end;
 procedure TTestGuidTopics.QueuePolicyAndMetricsGuid;
 var
   lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lMetrics: ImaxBusMetrics;
   lPolicy: TmaxQueuePolicy;
-  t: TThread;
-  ok: boolean;
-  lCount: integer;
+  lProbe: TNamedQueueBlockProbe;
   lStats: TmaxTopicStats;
+  lSub: ImaxSubscription;
+  t: TThread;
 begin
   lBus := maxBus;
   lBus.Clear;
-  lQueues := lBus as ImaxBusQueues;
   lPolicy.MaxDepth := 1;
   lPolicy.Overflow := DropNewest;
   lPolicy.DeadlineUs := 0;
-  maxBusObj(lQueues).SetPolicyGuidOf<IQueueMetricsGuidEvent>(lPolicy);
-  lCount := 0;
-  maxBusObj(lBus).SubscribeGuidOf<IQueueMetricsGuidEvent>(
-    procedure(const aEvt: IQueueMetricsGuidEvent)
-    begin
-      Sleep(100);
-      Inc(lCount);
-    end);
-  t := TThread.CreateAnonymousThread(
-    procedure
-    begin
-      maxBusObj(lBus).PostGuidOf<IQueueMetricsGuidEvent>(TQueueMetricsGuidEvent.Create(1));
-    end);
-  t.FreeOnTerminate := False;
+  maxBusObj(lBus).SetPolicyGuidOf<IQueueMetricsGuidEvent>(lPolicy);
+  lProbe := TNamedQueueBlockProbe.Create;
   try
-    t.start;
-    Sleep(10);
-    ok := maxBusObj(lBus).TryPostGuidOf<IQueueMetricsGuidEvent>(TQueueMetricsGuidEvent.Create(2));
-    Check(ok);
-    ok := maxBusObj(lBus).TryPostGuidOf<IQueueMetricsGuidEvent>(TQueueMetricsGuidEvent.Create(3));
-    Check(not ok);
-    t.WaitFor;
-    CheckEquals(2, lCount);
-    lMetrics := lBus as ImaxBusMetrics;
-    lStats := maxBusObj(lMetrics).GetStatsGuidOf<IQueueMetricsGuidEvent>;
+    lSub := maxBusObj(lBus).SubscribeGuidOf<IQueueMetricsGuidEvent>(
+      procedure(const aEvt: IQueueMetricsGuidEvent)
+      begin
+        lProbe.OnNamed;
+      end);
+    t := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        maxBusObj(lBus).PostGuidOf<IQueueMetricsGuidEvent>(TQueueMetricsGuidEvent.Create(1));
+      end);
+    t.FreeOnTerminate := False;
+    try
+      t.Start;
+      Check(lProbe.fStarted.WaitFor(5000) = wrSignaled, 'First handler did not start');
+      Check(maxBusObj(lBus).TryPostGuidOf<IQueueMetricsGuidEvent>(TQueueMetricsGuidEvent.Create(2)), 'Waiting slot should be available');
+      Check(not maxBusObj(lBus).TryPostGuidOf<IQueueMetricsGuidEvent>(TQueueMetricsGuidEvent.Create(3)), 'Full queue should reject the newest post');
+    finally
+      lProbe.fRelease.SetEvent;
+      t.WaitFor;
+      t.Free;
+    end;
+    CheckEquals(2, lProbe.fHits);
+    lStats := maxBusObj(lBus).GetStatsGuidOf<IQueueMetricsGuidEvent>;
     CheckEquals(3, lStats.PostsTotal);
     CheckEquals(2, lStats.DeliveredTotal);
     CheckEquals(1, lStats.DroppedTotal);
   finally
-    t.Free;
+    if lSub <> nil then
+      lSub.Unsubscribe;
+    lProbe.Free;
   end;
 end;
 
@@ -4649,71 +4649,49 @@ begin
 end;
 
 procedure TTestNamedTopics.QueuePolicyAndMetricsNamed;
+const
+  cName = 'named.queue.metrics';
 var
   lBus: ImaxBus;
-  lQueues: ImaxBusQueues;
-  lMetrics: ImaxBusMetrics;
   lPolicy: TmaxQueuePolicy;
+  lProbe: TNamedQueueBlockProbe;
   lStats: TmaxTopicStats;
-  lName: TmaxString;
-  t: TNamedPostThread;
-  ok: boolean;
-  lCount: integer;
-
-  {$IFDEF max_FPC}
-  procedure Handler(const aValue: integer);
-  begin
-    Sleep(100);
-    Inc(lCount);
-  end;
-  {$ENDIF}
+  lSub: ImaxSubscription;
+  t: TThread;
 begin
   lBus := maxBus;
   lBus.Clear;
-  lName := 'named.queue.metrics';
-  lQueues := lBus as ImaxBusQueues;
   lPolicy.MaxDepth := 1;
   lPolicy.Overflow := DropNewest;
   lPolicy.DeadlineUs := 0;
-  lQueues.SetPolicyNamed(lName, lPolicy);
-  lCount := 0;
-  {$IFDEF max_FPC}
-  lBus.SubscribeNamedOf<integer>(lName, @Handler);
-  {$ELSE}
-  maxBusObj(lBus).SubscribeNamedOf<integer>(lName,
-    procedure(const aValue: integer)
-    begin
-      Sleep(100);
-      Inc(lCount);
-    end);
-  {$ENDIF}
-  t := TNamedPostThread.Create(lBus, lName, 1);
+  (lBus as ImaxBusQueues).SetPolicyNamed(cName, lPolicy);
+  lProbe := TNamedQueueBlockProbe.Create;
   try
-    t.start;
-    Sleep(10);
-    {$IFDEF max_FPC}
-    ok := lBus.TryPostNamedOf<integer>(lName, 2);
-    {$ELSE}
-    ok := maxBusObj(lBus).TryPostNamedOf<integer>(lName, 2);
-    {$ENDIF}
-    {$IFDEF max_DELPHI} LogLine('TTestQueuePolicy.DeadlineDrops', 'TryPost(2)=' + BoolToStr(ok, True)); {$ENDIF}
-    Check(ok);
-    {$IFDEF max_FPC}
-    ok := lBus.TryPostNamedOf<integer>(lName, 3);
-    {$ELSE}
-    ok := maxBusObj(lBus).TryPostNamedOf<integer>(lName, 3);
-    {$ENDIF}
-    {$IFDEF max_DELPHI} LogLine('TTestQueuePolicy.DeadlineDrops', 'TryPost(3)=' + BoolToStr(ok, True)); {$ENDIF}
-    Check(not ok);
-    t.WaitFor;
-    CheckEquals(2, lCount);
-    lMetrics := lBus as ImaxBusMetrics;
-    lStats := lMetrics.GetStatsNamed(lName);
+    lSub := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
+      procedure(const aValue: Integer)
+      begin
+        lProbe.OnNamed;
+      end);
+    t := TNamedPostThread.Create(lBus, cName, 1);
+    try
+      t.Start;
+      Check(lProbe.fStarted.WaitFor(5000) = wrSignaled, 'First handler did not start');
+      Check(maxBusObj(lBus).TryPostNamedOf<Integer>(cName, 2), 'Waiting slot should be available');
+      Check(not maxBusObj(lBus).TryPostNamedOf<Integer>(cName, 3), 'Full queue should reject the newest post');
+    finally
+      lProbe.fRelease.SetEvent;
+      t.WaitFor;
+      t.Free;
+    end;
+    CheckEquals(2, lProbe.fHits);
+    lStats := (lBus as ImaxBusMetrics).GetStatsNamed(cName);
     CheckEquals(3, lStats.PostsTotal);
     CheckEquals(2, lStats.DeliveredTotal);
     CheckEquals(1, lStats.DroppedTotal);
   finally
-    t.Free;
+    if lSub <> nil then
+      lSub.Unsubscribe;
+    lProbe.Free;
   end;
 end;
 

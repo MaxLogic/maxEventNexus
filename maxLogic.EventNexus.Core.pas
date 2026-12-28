@@ -500,6 +500,9 @@ type
   TmaxBus = class(TInterfacedObject, ImaxBus, ImaxBusAdvanced, ImaxBusQueues, ImaxBusMetrics, ImaxBusImpl)
 	  private
     type
+      TPostStatus = record
+        HasInline, HasDeferred, HasLive, Busy, Coalesced: Boolean;
+      end;
       TTopicSettings = record
         Key: PTypeInfo;
         Guid: TGuid;
@@ -611,6 +614,21 @@ type
           function TryPostNamedOfWithMailboxOutcome<t>(const aName: TmaxString; const aEvent: t;
             out aMailboxAccepted: Boolean): Boolean;
           function TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
+    function QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t): Boolean;
+    function DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
+      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
+    function DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
+    function ClassifyPost(const aStatus: TPostStatus; aAccepted, aMailboxAccepted: Boolean): TmaxPostResult;
+    function FindTypedTopic<t>(aKey: PTypeInfo; aUseCache: Boolean): TTypedTopic<t>;
+    function PublishTypedPayload<t>(const aEvent: t; aTryPost: Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
+    function FindGuidTopic<t>(const aGuid: TGuid; aUseCache: Boolean): TTypedTopic<t>;
+    function PublishGuidPayload<t>(const aEvent: t; aTryPost: Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
+    function FindNamedTypedTopic<t>(const aName: TmaxString): TTypedTopic<t>;
+    function PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t; aTryPost: Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
     function TopicSettings(aKey: PTypeInfo): TTopicSettings;
     function GuidSettings(aKey: PTypeInfo): TTopicSettings;
     function NamedSettings(const aName: TmaxString; aKey: PTypeInfo): TTopicSettings;
@@ -5437,313 +5455,273 @@ begin
   Result := SubscribeTypedObjInternal<t>(aHandler, aMode, False);
 end;
 
-procedure TmaxBus.Post<t>(const aEvent: t);
-var
-  lKey: PTypeInfo;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lSubs: TArray<TTypedSubscriber<t>>;
-  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lNeedSchedule: boolean;
-  lHasCoalesce: boolean;
-  lKeyStr: TmaxString;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
+function TmaxBus.QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t): Boolean;
 begin
-  lCreated := False;
+  Result := aTopic.Enqueue(
+    procedure
+    begin
+      DispatchTypedSubscribers<t>(aMetric, aTopic, aSubs, aEvent, True);
+    end);
+end;
 
-  lKey := TypeInfo(t);
-  lMetric := '';
-  lAutoSubs := SnapshotAutoBridgeTyped(lKey);
-  lTopic := nil;
-  if TryGetTypedHotTopic(lKey, lObj) then
-    lTopic := TTypedTopic<t>(lObj)
-  else
+function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
+      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
+var
+  lSubs: TArray<TTypedSubscriber<t>>;
+  lDirectAccepted, lNeedSchedule: Boolean;
+  lKey: TmaxString;
+begin
+  Result := True;
+  aMailboxAccepted := False;
+  if aTopic <> nil then
   begin
-    TMonitor.Enter(fTypedLock);
-    try
-      if fTyped.TryGetValue(lKey, lObj) then
+    aTopic.Cache(aEvent);
+    if aCacheOnly then
+      aTopic.AddPost
+    else if aTopic.HasCoalesce then
+    begin
+      lSubs := aTopic.Snapshot;
+      lKey := aTopic.CoalesceKey(aEvent);
+      lNeedSchedule := aTopic.AddOrUpdatePending(lKey, aEvent);
+      aTopic.AddPost;
+      if Length(lSubs) = 0 then
+        aTopic.ClearPending
+      else if lNeedSchedule then
+        ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs);
+    end else begin
+      aTopic.AddPost;
+      if aTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
       begin
-        lTopic := TTypedTopic<t>(lObj);
-        UpdateTypedHotTopic(lKey, lObj);
-      end;
-    finally
-      TMonitor.Exit(fTypedLock);
+        try
+          DispatchTypedSubscribers<t>(aMetric, aTopic, lSubs, aEvent, True, lDirectAccepted, aMailboxAccepted);
+          Result := lDirectAccepted or (Length(aAutoSubs) <> 0);
+        finally
+          aTopic.EndDirectDispatch;
+        end;
+      end else if Length(lSubs) <> 0 then
+        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aEvent);
     end;
   end;
-  if lTopic <> nil then
-    lMetric := lTopic.MetricName;
+  // Post always reaches the bridge. TryPost first requires queue acceptance.
+  if (Result or not aTryPost) and (Length(aAutoSubs) <> 0) then
+    DispatchAutoBridge<t>(aMetric, aAutoSubs, aEvent);
+end;
 
+function TmaxBus.DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
+begin
+  Result := Default(TPostStatus);
+  DescribeAutoBridgeDispatch(aAutoSubs, Result.HasInline, Result.HasDeferred);
+  if aTopic = nil then
+    Exit;
+  Result.HasLive := HasLiveTypedSubscribers<t>(aTopic);
+  Result.Busy := aTopic.GetStats.CurrentQueueDepth > 0;
+  if aTopic.IsProcessing then
+    Result.Busy := True;
+  Result.Coalesced := aTopic.HasCoalesce;
+end;
+
+function TmaxBus.ClassifyPost(const aStatus: TPostStatus; aAccepted, aMailboxAccepted: Boolean): TmaxPostResult;
+begin
+  if not aAccepted then
+    Exit(TmaxPostResult.Dropped);
+  if aStatus.Coalesced then
+    Exit(TmaxPostResult.Coalesced);
+  if aMailboxAccepted or aStatus.Busy then
+    Exit(TmaxPostResult.Queued);
+  if not (aStatus.HasLive or aStatus.HasInline) and aStatus.HasDeferred then
+    Exit(TmaxPostResult.Queued);
+  Result := TmaxPostResult.DispatchedInline;
+end;
+
+function TmaxBus.FindTypedTopic<t>(aKey: PTypeInfo; aUseCache: Boolean): TTypedTopic<t>;
+var
+  lObj: TmaxTopicBase;
+begin
+  if aUseCache and TryGetTypedHotTopic(aKey, lObj) then
+    Exit(TTypedTopic<t>(lObj));
+  Result := nil;
+  TMonitor.Enter(fTypedLock);
+  try
+    if fTyped.TryGetValue(aKey, lObj) then
+    begin
+      Result := lObj as TTypedTopic<t>;
+      if aUseCache then
+        UpdateTypedHotTopic(aKey, lObj);
+    end;
+  finally
+    TMonitor.Exit(fTypedLock);
+  end;
+end;
+
+function TmaxBus.PublishTypedPayload<t>(const aEvent: t; aTryPost: Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
+var
+  lSettings: TTopicSettings;
+  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+  lTopic: TTypedTopic<t>;
+  lMetric: TmaxString;
+  lCreated, lCacheOnly: Boolean;
+begin
+  lAutoSubs := SnapshotAutoBridgeTyped(TypeInfo(t));
+  lTopic := FindTypedTopic<t>(TypeInfo(t), True);
+  lCacheOnly := False;
   if lTopic = nil then
   begin
-    fConfigLock.BeginWrite;
-    try
-      lSticky := fStickyTypes.ContainsKey(lKey);
-      lPreset := TmaxQueuePreset.Unspecified;
-      fPresetTypes.TryGetValue(lKey, lPreset);
-    finally
-      fConfigLock.EndWrite;
-    end;
-    if not lSticky then
+    lSettings := TopicSettings(TypeInfo(t));
+    lMetric := lSettings.Metric;
+    if lSettings.Sticky then
     begin
-      if Length(lAutoSubs) <> 0 then
-      begin
-        if lMetric = '' then
-          lMetric := TypeMetricName(lKey);
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
+      TMonitor.Enter(fTypedLock);
+      try
+        lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
+      finally
+        TMonitor.Exit(fTypedLock);
       end;
-      exit;
+      UpdateTypedHotTopic(TypeInfo(t), lTopic);
+      if lCreated then
+        PublishMetricTypedTopic(TypeInfo(t), lTopic);
+      lCacheOnly := aTryPost;
     end;
-
-    TMonitor.Enter(fTypedLock);
-    try
-      if not fTyped.TryGetValue(lKey, lObj) then
-      begin
-        if lMetric = '' then
-          lMetric := TypeMetricName(lKey);
-        lTopic := TTypedTopic<t>.Create;
-        lTopic.SetMetricName(lMetric);
-        if lPreset <> TmaxQueuePreset.Unspecified then
-          lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-        lTopic.SetSticky(True);
-        fTyped.Add(lKey, lTopic);
-        lCreated := True;
-      end
-      else
-      begin
-        lTopic := TTypedTopic<t>(lObj);
-        if lMetric = '' then
-          lMetric := lTopic.MetricName;
-      end;
-    finally
-      TMonitor.Exit(fTypedLock);
-    end;
-    UpdateTypedHotTopic(lKey, lTopic);
-
-    if lCreated then
-      PublishMetricTypedTopic(lKey, lTopic);
-  end;
-  if lMetric = '' then
-  begin
+  end else begin
     lMetric := lTopic.MetricName;
     if lMetric = '' then
     begin
-      lMetric := TypeMetricName(lKey);
+      lMetric := TypeMetricName(TypeInfo(t));
       lTopic.SetMetricName(lMetric);
     end;
   end;
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
+end;
 
-  lTopic.Cache(aEvent);
-  lHasCoalesce := lTopic.HasCoalesce;
-  if lHasCoalesce then
-  begin
-    lSubs := lTopic.Snapshot;
-    lKeyStr := lTopic.CoalesceKey(aEvent);
-    lNeedSchedule := lTopic.AddOrUpdatePending(lKeyStr, aEvent);
-    lTopic.AddPost;
-    if Length(lSubs) = 0 then
+function TmaxBus.FindGuidTopic<t>(const aGuid: TGuid; aUseCache: Boolean): TTypedTopic<t>;
+var
+  lObj: TmaxTopicBase;
+begin
+  if aUseCache and TryGetGuidHotTopic(aGuid, lObj) then
+    Exit(TTypedTopic<t>(lObj));
+  Result := nil;
+  TMonitor.Enter(fGuidLock);
+  try
+    if fGuid.TryGetValue(aGuid, lObj) then
     begin
-      lTopic.ClearPending;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
+      Result := lObj as TTypedTopic<t>;
+      if aUseCache then
+        UpdateGuidHotTopic(aGuid, lObj);
     end;
-    if not lNeedSchedule then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    ScheduleTypedCoalesce<t>(lMetric, lTopic, lSubs);
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    Exit;
+  finally
+    TMonitor.Exit(fGuidLock);
   end;
-  lTopic.AddPost;
-  if lTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
+end;
+
+function TmaxBus.PublishGuidPayload<t>(const aEvent: t; aTryPost: Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
+var
+  lGuid: TGuid;
+  lSettings: TTopicSettings;
+  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+  lTopic: TTypedTopic<t>;
+  lMetric: TmaxString;
+  lCreated, lCacheOnly: Boolean;
+begin
+  lGuid := GuidForType(TypeInfo(t));
+  lAutoSubs := SnapshotAutoBridgeGuid(lGuid);
+  lTopic := FindGuidTopic<t>(lGuid, True);
+  lCacheOnly := False;
+  if lTopic = nil then
   begin
-    try
-      DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-    finally
-      lTopic.EndDirectDispatch;
-    end;
-  end
-  else
-  begin
-    if Length(lSubs) = 0 then
+    lSettings := GuidSettings(TypeInfo(t));
+    lMetric := lSettings.Metric;
+    if lSettings.Sticky then
     begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
+      TMonitor.Enter(fGuidLock);
+      try
+        lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
+      finally
+        TMonitor.Exit(fGuidLock);
+      end;
+      UpdateGuidHotTopic(lGuid, lTopic);
+      if lCreated then
+        PublishMetricGuidTopic(lGuid, lTopic);
+      lCacheOnly := aTryPost;
     end;
-    lTopic.Enqueue(
-      procedure
-      begin
-        DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-      end);
+  end else begin
+    lMetric := lTopic.MetricName;
+    if lMetric = '' then
+    begin
+      lMetric := GuidMetricName(lGuid);
+      lTopic.SetMetricName(lMetric);
+    end;
   end;
-  if Length(lAutoSubs) <> 0 then
-    DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
+end;
+
+function TmaxBus.FindNamedTypedTopic<t>(const aName: TmaxString): TTypedTopic<t>;
+var
+  lTypeDict: TmaxTypeTopicDict;
+  lObj: TmaxTopicBase;
+begin
+  Result := nil;
+  TMonitor.Enter(fNamedTypedLock);
+  try
+    if fNamedTyped.TryGetValue(aName, lTypeDict) and lTypeDict.TryGetValue(TypeInfo(t), lObj) then
+    begin
+      Result := lObj as TTypedTopic<t>;
+    end;
+  finally
+    TMonitor.Exit(fNamedTypedLock);
+  end;
+end;
+
+function TmaxBus.PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t; aTryPost: Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
+var
+  lSettings: TTopicSettings;
+  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+  lTopic: TTypedTopic<t>;
+  lMetric: TmaxString;
+  lCreated, lCacheOnly: Boolean;
+begin
+  lAutoSubs := SnapshotAutoBridgeNamedTyped(aName, TypeInfo(t));
+  lSettings := NamedSettings(aName, TypeInfo(t));
+  lTopic := FindNamedTypedTopic<t>(aName);
+  lCacheOnly := False;
+  if lTopic = nil then
+  begin
+    lMetric := lSettings.Metric;
+    if lSettings.Sticky then
+    begin
+      TMonitor.Enter(fNamedTypedLock);
+      try
+        lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
+      finally
+        TMonitor.Exit(fNamedTypedLock);
+      end;
+      if lCreated then
+        PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
+      lCacheOnly := aTryPost and lCreated;
+    end;
+  end else begin
+    lMetric := lTopic.MetricName;
+    if lMetric = '' then
+    begin
+      lMetric := NamedTypeMetricName(aName, TypeInfo(t));
+      lTopic.SetMetricName(lMetric);
+    end;
+  end;
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
+end;
+
+procedure TmaxBus.Post<t>(const aEvent: t);
+var
+  lMailboxAccepted: Boolean;
+begin
+  PublishTypedPayload<t>(aEvent, False, lMailboxAccepted);
 end;
 
 function TmaxBus.TryPostTypedWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
-var
-  lDirectAccepted: Boolean;
-  lKey: PTypeInfo;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lSubs: TArray<TTypedSubscriber<t>>;
-  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lNeedSchedule: boolean;
-  lHasCoalesce: boolean;
-  lKeyStr: TmaxString;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lCreated: boolean;
 begin
-  aMailboxAccepted := False;
-  lCreated := False;
-
-  Result := True;
-  lKey := TypeInfo(t);
-  lMetric := '';
-  lAutoSubs := SnapshotAutoBridgeTyped(lKey);
-  lTopic := nil;
-  if TryGetTypedHotTopic(lKey, lObj) then
-    lTopic := TTypedTopic<t>(lObj)
-  else
-  begin
-    TMonitor.Enter(fTypedLock);
-    try
-      if fTyped.TryGetValue(lKey, lObj) then
-      begin
-        lTopic := TTypedTopic<t>(lObj);
-        UpdateTypedHotTopic(lKey, lObj);
-      end;
-    finally
-      TMonitor.Exit(fTypedLock);
-    end;
-  end;
-  if lTopic <> nil then
-    lMetric := lTopic.MetricName;
-
-  if lTopic = nil then
-  begin
-    fConfigLock.BeginWrite;
-    try
-      lSticky := fStickyTypes.ContainsKey(lKey);
-      lPreset := TmaxQueuePreset.Unspecified;
-      fPresetTypes.TryGetValue(lKey, lPreset);
-    finally
-      fConfigLock.EndWrite;
-    end;
-    if not lSticky then
-    begin
-      if Length(lAutoSubs) <> 0 then
-      begin
-        if lMetric = '' then
-          lMetric := TypeMetricName(lKey);
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      end;
-      exit;
-    end;
-
-    TMonitor.Enter(fTypedLock);
-    try
-      if not fTyped.TryGetValue(lKey, lObj) then
-      begin
-        if lMetric = '' then
-          lMetric := TypeMetricName(lKey);
-        lTopic := TTypedTopic<t>.Create;
-        lTopic.SetMetricName(lMetric);
-        if lPreset <> TmaxQueuePreset.Unspecified then
-          lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-        lTopic.SetSticky(True);
-        fTyped.Add(lKey, lTopic);
-        lCreated := True;
-      end
-      else
-      begin
-        lTopic := TTypedTopic<t>(lObj);
-        if lMetric = '' then
-          lMetric := lTopic.MetricName;
-      end;
-    finally
-      TMonitor.Exit(fTypedLock);
-    end;
-    UpdateTypedHotTopic(lKey, lTopic);
-
-    if lCreated then
-      PublishMetricTypedTopic(lKey, lTopic);
-
-    lTopic.Cache(aEvent);
-    lTopic.AddPost;
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    exit;
-  end;
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := TypeMetricName(lKey);
-      lTopic.SetMetricName(lMetric);
-    end;
-  end;
-
-  lTopic.Cache(aEvent);
-  lHasCoalesce := lTopic.HasCoalesce;
-  if lHasCoalesce then
-  begin
-    lSubs := lTopic.Snapshot;
-    lKeyStr := lTopic.CoalesceKey(aEvent);
-    lNeedSchedule := lTopic.AddOrUpdatePending(lKeyStr, aEvent);
-    lTopic.AddPost;
-    if Length(lSubs) = 0 then
-    begin
-      lTopic.ClearPending;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    if not lNeedSchedule then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    ScheduleTypedCoalesce<t>(lMetric, lTopic, lSubs);
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    Exit;
-  end;
-  lTopic.AddPost;
-  if lTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
-  begin
-    try
-      DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True, lDirectAccepted, aMailboxAccepted);
-      Result := lDirectAccepted or (Length(lAutoSubs) <> 0);
-    finally
-      lTopic.EndDirectDispatch;
-    end;
-  end
-  else
-  begin
-    if Length(lSubs) = 0 then
-      Result := True
-    else
-      Result := lTopic.Enqueue(
-        procedure
-        begin
-          DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-        end);
-  end;
-  if Result and (Length(lAutoSubs) <> 0) then
-    DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
+  Result := PublishTypedPayload<t>(aEvent, True, aMailboxAccepted);
 end;
 
 function TmaxBus.TryPost<t>(const aEvent: t): boolean;
@@ -5756,69 +5734,25 @@ end;
 function TmaxBus.PostResult<t>(const aEvent: t): TmaxPostResult;
 var
   lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lHasDeferredAutoSubs: boolean;
-  lHasInlineAutoSubs: boolean;
-  lHasLiveSubscribers: boolean;
-  lKey: PTypeInfo;
-  lObj: TmaxTopicBase;
-  lMailboxAccepted: Boolean;
   lTopic: TTypedTopic<t>;
-  lSticky: boolean;
-  lAccepted: boolean;
-  lQueueDepth: UInt32;
-  lWasProcessing: boolean;
+  lStatus: TPostStatus;
+  lAccepted, lMailboxAccepted: Boolean;
 begin
-  lKey := TypeInfo(t);
-  lTopic := nil;
-  lAutoSubs := SnapshotAutoBridgeTyped(lKey);
-  DescribeAutoBridgeDispatch(lAutoSubs, lHasInlineAutoSubs, lHasDeferredAutoSubs);
-  lHasLiveSubscribers := False;
-  lMailboxAccepted := False;
-  lQueueDepth := 0;
-  lWasProcessing := False;
-
-  TMonitor.Enter(fTypedLock);
-  try
-    if fTyped.TryGetValue(lKey, lObj) then
-      lTopic := TTypedTopic<t>(lObj);
-  finally
-    TMonitor.Exit(fTypedLock);
-  end;
-
-  if lTopic = nil then
+  lAutoSubs := SnapshotAutoBridgeTyped(TypeInfo(t));
+  lTopic := FindTypedTopic<t>(TypeInfo(t), False);
+  if (lTopic = nil) and (Length(lAutoSubs) = 0) then
   begin
-    fConfigLock.BeginWrite;
+    fConfigLock.BeginRead;
     try
-      lSticky := fStickyTypes.ContainsKey(lKey);
+      if not (fStickyTypes.ContainsKey(TypeInfo(t))) then
+        Exit(TmaxPostResult.NoTopic);
     finally
-      fConfigLock.EndWrite;
+      fConfigLock.EndRead;
     end;
-    if (not lSticky) and (Length(lAutoSubs) = 0) then
-      Exit(TmaxPostResult.NoTopic);
-  end
-  else
-  begin
-    lHasLiveSubscribers := HasLiveTypedSubscribers<t>(lTopic);
-    lQueueDepth := lTopic.GetStats.CurrentQueueDepth;
-    lWasProcessing := lTopic.IsProcessing;
   end;
-
-  if (lTopic <> nil) and lTopic.HasCoalesce then
-  begin
-    lAccepted := TryPostTypedWithMailboxOutcome<t>(aEvent, lMailboxAccepted);
-    if not lAccepted then
-      Exit(TmaxPostResult.Dropped);
-    Exit(TmaxPostResult.Coalesced);
-  end;
-
+  lStatus := DescribePost<t>(lTopic, lAutoSubs);
   lAccepted := TryPostTypedWithMailboxOutcome<t>(aEvent, lMailboxAccepted);
-  if not lAccepted then
-    Exit(TmaxPostResult.Dropped);
-  if lMailboxAccepted or (lQueueDepth > 0) or lWasProcessing then
-    Exit(TmaxPostResult.Queued);
-  if (not lHasLiveSubscribers) and (not lHasInlineAutoSubs) and lHasDeferredAutoSubs then
-    Exit(TmaxPostResult.Queued);
-  Result := TmaxPostResult.DispatchedInline;
+  Result := ClassifyPost(lStatus, lAccepted, lMailboxAccepted);
 end;
 
 function TmaxBus.PostDelayed<t>(const aEvent: t; aDelayMs: Cardinal): ImaxDelayedPost;
@@ -6656,340 +6590,15 @@ end;
 
 procedure TmaxBus.PostNamedOf<t>(const aName: TmaxString; const aEvent: t);
 var
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lSubs: TArray<TTypedSubscriber<t>>;
-  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lNeedSchedule: boolean;
-  lHasCoalesce: boolean;
-  lKeyStr: TmaxString;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lBase: TmaxTopicBase;
-  lKey: PTypeInfo;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lBasePolicy: TmaxQueuePolicy;
-  lHasBasePolicy: boolean;
-  lCreated: boolean;
+  lMailboxAccepted: Boolean;
 begin
-  lCreated := False;
-
-  lKey := TypeInfo(t);
-  lNameKey := aName;
-  lMetric := '';
-  lAutoSubs := SnapshotAutoBridgeNamedTyped(lNameKey, lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
-    lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, lNameKey, lKey);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lHasBasePolicy := False;
-  lBasePolicy := Default(TmaxQueuePolicy);
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(lNameKey, lBase) then
-    begin
-      if lBase.HasExplicitPolicy then
-      begin
-        lBasePolicy := lBase.GetPolicy;
-        lHasBasePolicy := True;
-      end;
-    end;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-
-  lTopic := nil;
-  TMonitor.Enter(fNamedTypedLock);
-  try
-    if not fNamedTyped.TryGetValue(lNameKey, lTypeDict) then
-    begin
-      if not lSticky then
-      begin
-        if Length(lAutoSubs) <> 0 then
-        begin
-          if lMetric = '' then
-            lMetric := NamedTypeMetricName(lNameKey, lKey);
-          DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-        end;
-        exit;
-      end;
-      lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
-      fNamedTyped.Add(lNameKey, lTypeDict);
-    end;
-    if lTypeDict.TryGetValue(lKey, lObj) then
-      lTopic := TTypedTopic<t>(lObj)
-    else
-    begin
-      if not lSticky then
-      begin
-        if Length(lAutoSubs) <> 0 then
-        begin
-          if lMetric = '' then
-            lMetric := NamedTypeMetricName(lNameKey, lKey);
-          DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-        end;
-        exit;
-      end;
-      if lMetric = '' then
-        lMetric := NamedTypeMetricName(lNameKey, lKey);
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lHasBasePolicy then
-        lTopic.SetPolicy(lBasePolicy)
-      else if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      lTopic.SetSticky(True);
-      lTypeDict.Add(lKey, lTopic);
-      lCreated := True;
-    end;
-    if lMetric = '' then
-      lMetric := lTopic.MetricName;
-  finally
-    TMonitor.Exit(fNamedTypedLock);
-  end;
-
-  if lCreated then
-    PublishMetricNamedTypedTopic(lNameKey, lKey, lTopic);
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := NamedTypeMetricName(lNameKey, lKey);
-      lTopic.SetMetricName(lMetric);
-    end;
-  end;
-
-  lTopic.Cache(aEvent);
-  lHasCoalesce := lTopic.HasCoalesce;
-  if lHasCoalesce then
-  begin
-    lSubs := lTopic.Snapshot;
-    lKeyStr := lTopic.CoalesceKey(aEvent);
-    lNeedSchedule := lTopic.AddOrUpdatePending(lKeyStr, aEvent);
-    lTopic.AddPost;
-    if Length(lSubs) = 0 then
-    begin
-      lTopic.ClearPending;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    if not lNeedSchedule then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    ScheduleTypedCoalesce<t>(lMetric, lTopic, lSubs);
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    Exit;
-  end;
-  lTopic.AddPost;
-  if lTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
-  begin
-    try
-      DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-    finally
-      lTopic.EndDirectDispatch;
-    end;
-  end
-  else
-  begin
-    if Length(lSubs) = 0 then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    lTopic.Enqueue(
-      procedure
-      begin
-        DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-      end);
-  end;
-  if Length(lAutoSubs) <> 0 then
-    DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
+  PublishNamedTypedPayload<t>(aName, aEvent, False, lMailboxAccepted);
 end;
 
 function TmaxBus.TryPostNamedOfWithMailboxOutcome<t>(const aName: TmaxString; const aEvent: t;
   out aMailboxAccepted: Boolean): Boolean;
-var
-  lDirectAccepted: Boolean;
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lSubs: TArray<TTypedSubscriber<t>>;
-  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lNeedSchedule: boolean;
-  lHasCoalesce: boolean;
-  lKeyStr: TmaxString;
-  lNameKey: TmaxString;
-  lMetric: TmaxString;
-  lBase: TmaxTopicBase;
-  lKey: PTypeInfo;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lBasePolicy: TmaxQueuePolicy;
-  lHasBasePolicy: boolean;
-  lCreated: boolean;
 begin
-  aMailboxAccepted := False;
-  Result := True;
-  lKey := TypeInfo(t);
-  lNameKey := aName;
-  lMetric := '';
-  lAutoSubs := SnapshotAutoBridgeNamedTyped(lNameKey, lKey);
-  fConfigLock.BeginWrite;
-  try
-    lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
-    lPreset := ResolveNamedOfPreset(fPresetNames, fPresetTypes, lNameKey, lKey);
-  finally
-    fConfigLock.EndWrite;
-  end;
-
-  lHasBasePolicy := False;
-  lBasePolicy := Default(TmaxQueuePolicy);
-  TMonitor.Enter(fNamedLock);
-  try
-    if fNamed.TryGetValue(lNameKey, lBase) then
-    begin
-      if lBase.HasExplicitPolicy then
-      begin
-        lBasePolicy := lBase.GetPolicy;
-        lHasBasePolicy := True;
-      end;
-    end;
-  finally
-    TMonitor.Exit(fNamedLock);
-  end;
-
-  lCreated := False;
-  lTopic := nil;
-  TMonitor.Enter(fNamedTypedLock);
-  try
-    if not fNamedTyped.TryGetValue(lNameKey, lTypeDict) then
-    begin
-      if not lSticky then
-      begin
-        if Length(lAutoSubs) <> 0 then
-        begin
-          if lMetric = '' then
-            lMetric := NamedTypeMetricName(lNameKey, lKey);
-          DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-        end;
-        exit;
-      end;
-      lTypeDict := TmaxTypeTopicDict.Create([doOwnsValues]);
-      fNamedTyped.Add(lNameKey, lTypeDict);
-    end;
-    if lTypeDict.TryGetValue(lKey, lObj) then
-      lTopic := TTypedTopic<t>(lObj)
-    else
-    begin
-      if not lSticky then
-      begin
-        if Length(lAutoSubs) <> 0 then
-        begin
-          if lMetric = '' then
-            lMetric := NamedTypeMetricName(lNameKey, lKey);
-          DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-        end;
-        exit;
-      end;
-      if lMetric = '' then
-        lMetric := NamedTypeMetricName(lNameKey, lKey);
-      lTopic := TTypedTopic<t>.Create;
-      lTopic.SetMetricName(lMetric);
-      if lHasBasePolicy then
-        lTopic.SetPolicy(lBasePolicy)
-      else if lPreset <> TmaxQueuePreset.Unspecified then
-        lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-      lTopic.SetSticky(True);
-      lTypeDict.Add(lKey, lTopic);
-      lCreated := True;
-    end;
-    if lMetric = '' then
-      lMetric := lTopic.MetricName;
-  finally
-    TMonitor.Exit(fNamedTypedLock);
-  end;
-
-  if lCreated then
-  begin
-    PublishMetricNamedTypedTopic(lNameKey, lKey, lTopic);
-    lTopic.Cache(aEvent);
-    lTopic.AddPost;
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    exit;
-  end;
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := NamedTypeMetricName(lNameKey, lKey);
-      lTopic.SetMetricName(lMetric);
-    end;
-  end;
-
-  lTopic.Cache(aEvent);
-  lHasCoalesce := lTopic.HasCoalesce;
-  if lHasCoalesce then
-  begin
-    lSubs := lTopic.Snapshot;
-    lKeyStr := lTopic.CoalesceKey(aEvent);
-    lNeedSchedule := lTopic.AddOrUpdatePending(lKeyStr, aEvent);
-    lTopic.AddPost;
-    if Length(lSubs) = 0 then
-    begin
-      lTopic.ClearPending;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    if not lNeedSchedule then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    ScheduleTypedCoalesce<t>(lMetric, lTopic, lSubs);
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    Exit;
-  end;
-  lTopic.AddPost;
-  if lTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
-  begin
-    try
-      DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True, lDirectAccepted, aMailboxAccepted);
-      Result := lDirectAccepted or (Length(lAutoSubs) <> 0);
-    finally
-      lTopic.EndDirectDispatch;
-    end;
-  end
-  else
-  begin
-    if Length(lSubs) = 0 then
-      Result := True
-    else
-      Result := lTopic.Enqueue(
-        procedure
-        begin
-          DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-        end);
-  end;
-  if Result and (Length(lAutoSubs) <> 0) then
-    DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
+  Result := PublishNamedTypedPayload<t>(aName, aEvent, True, aMailboxAccepted);
 end;
 
 function TmaxBus.TryPostNamedOf<t>(const aName: TmaxString; const aEvent: t): boolean;
@@ -7002,72 +6611,25 @@ end;
 function TmaxBus.PostResultNamedOf<t>(const aName: TmaxString; const aEvent: t): TmaxPostResult;
 var
   lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lHasDeferredAutoSubs: boolean;
-  lHasInlineAutoSubs: boolean;
-  lHasLiveSubscribers: boolean;
-  lTypeDict: TmaxTypeTopicDict;
-  lObj: TmaxTopicBase;
-  lMailboxAccepted: Boolean;
   lTopic: TTypedTopic<t>;
-  lNameKey: TmaxString;
-  lKey: PTypeInfo;
-  lSticky: boolean;
-  lAccepted: boolean;
-  lQueueDepth: UInt32;
-  lWasProcessing: boolean;
+  lStatus: TPostStatus;
+  lAccepted, lMailboxAccepted: Boolean;
 begin
-  lNameKey := aName;
-  lKey := TypeInfo(t);
-  lTopic := nil;
-  lAutoSubs := SnapshotAutoBridgeNamedTyped(lNameKey, lKey);
-  DescribeAutoBridgeDispatch(lAutoSubs, lHasInlineAutoSubs, lHasDeferredAutoSubs);
-  lHasLiveSubscribers := False;
-  lMailboxAccepted := False;
-  lQueueDepth := 0;
-  lWasProcessing := False;
-
-  TMonitor.Enter(fNamedTypedLock);
-  try
-    if fNamedTyped.TryGetValue(lNameKey, lTypeDict) and lTypeDict.TryGetValue(lKey, lObj) then
-      lTopic := TTypedTopic<t>(lObj);
-  finally
-    TMonitor.Exit(fNamedTypedLock);
-  end;
-
-  if lTopic = nil then
+  lAutoSubs := SnapshotAutoBridgeNamedTyped(aName, TypeInfo(t));
+  lTopic := FindNamedTypedTopic<t>(aName);
+  if (lTopic = nil) and (Length(lAutoSubs) = 0) then
   begin
-    fConfigLock.BeginWrite;
+    fConfigLock.BeginRead;
     try
-      lSticky := fStickyNames.ContainsKey(lNameKey) or fStickyTypes.ContainsKey(lKey);
+      if not (fStickyNames.ContainsKey(aName) or fStickyTypes.ContainsKey(TypeInfo(t))) then
+        Exit(TmaxPostResult.NoTopic);
     finally
-      fConfigLock.EndWrite;
+      fConfigLock.EndRead;
     end;
-    if (not lSticky) and (Length(lAutoSubs) = 0) then
-      Exit(TmaxPostResult.NoTopic);
-  end
-  else
-  begin
-    lHasLiveSubscribers := HasLiveTypedSubscribers<t>(lTopic);
-    lQueueDepth := lTopic.GetStats.CurrentQueueDepth;
-    lWasProcessing := lTopic.IsProcessing;
   end;
-
-  if (lTopic <> nil) and lTopic.HasCoalesce then
-  begin
-    lAccepted := TryPostNamedOfWithMailboxOutcome<t>(aName, aEvent, lMailboxAccepted);
-    if not lAccepted then
-      Exit(TmaxPostResult.Dropped);
-    Exit(TmaxPostResult.Coalesced);
-  end;
-
+  lStatus := DescribePost<t>(lTopic, lAutoSubs);
   lAccepted := TryPostNamedOfWithMailboxOutcome<t>(aName, aEvent, lMailboxAccepted);
-  if not lAccepted then
-    Exit(TmaxPostResult.Dropped);
-  if lMailboxAccepted or (lQueueDepth > 0) or lWasProcessing then
-    Exit(TmaxPostResult.Queued);
-  if (not lHasLiveSubscribers) and (not lHasInlineAutoSubs) and lHasDeferredAutoSubs then
-    Exit(TmaxPostResult.Queued);
-  Result := TmaxPostResult.DispatchedInline;
+  Result := ClassifyPost(lStatus, lAccepted, lMailboxAccepted);
 end;
 
 function TmaxBus.PostDelayedNamedOf<t>(const aName: TmaxString; const aEvent: t; aDelayMs: Cardinal): ImaxDelayedPost;
@@ -7194,318 +6756,15 @@ end;
 
 procedure TmaxBus.PostGuidOf<t>(const aEvent: t);
 var
-  lKey: TGuid;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lSubs: TArray<TTypedSubscriber<t>>;
-  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lNeedSchedule: boolean;
-  lHasCoalesce: boolean;
-  lKeyStr: TmaxString;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lTypeKey: PTypeInfo;
-  lCreated: boolean;
+  lMailboxAccepted: Boolean;
 begin
-  lCreated := False;
-
-  lTypeKey := TypeInfo(t);
-  lKey := GuidForType(lTypeKey);
-  lMetric := '';
-  lAutoSubs := SnapshotAutoBridgeGuid(lKey);
-  lTopic := nil;
-  if TryGetGuidHotTopic(lKey, lObj) then
-    lTopic := TTypedTopic<t>(lObj)
-  else
-  begin
-    TMonitor.Enter(fGuidLock);
-    try
-      if fGuid.TryGetValue(lKey, lObj) then
-      begin
-        lTopic := TTypedTopic<t>(lObj);
-        UpdateGuidHotTopic(lKey, lObj);
-      end;
-    finally
-      TMonitor.Exit(fGuidLock);
-    end;
-  end;
-  if lTopic <> nil then
-    lMetric := lTopic.MetricName;
-
-  if lTopic = nil then
-  begin
-    fConfigLock.BeginWrite;
-    try
-      lSticky := fStickyTypes.ContainsKey(lTypeKey);
-      lPreset := TmaxQueuePreset.Unspecified;
-      fPresetGuids.TryGetValue(lKey, lPreset);
-    finally
-      fConfigLock.EndWrite;
-    end;
-    if not lSticky then
-    begin
-      if Length(lAutoSubs) <> 0 then
-      begin
-        if lMetric = '' then
-          lMetric := GuidMetricName(lKey);
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      end;
-      exit;
-    end;
-
-	    TMonitor.Enter(fGuidLock);
-	    try
-	      if not fGuid.TryGetValue(lKey, lObj) then
-	      begin
-          if lMetric = '' then
-            lMetric := GuidMetricName(lKey);
-	        lTopic := TTypedTopic<t>.Create;
-	        lTopic.SetMetricName(lMetric);
-	        if lPreset <> TmaxQueuePreset.Unspecified then
-	          lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-	        lTopic.SetSticky(True);
-	        fGuid.Add(lKey, lTopic);
-	        lCreated := True;
-	      end
-	      else
-        begin
-	        lTopic := TTypedTopic<t>(lObj);
-          if lMetric = '' then
-            lMetric := lTopic.MetricName;
-        end;
-	    finally
-	      TMonitor.Exit(fGuidLock);
-	    end;
-    UpdateGuidHotTopic(lKey, lTopic);
-
-	    if lCreated then
-	      PublishMetricGuidTopic(lKey, lTopic);
-	  end;
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := GuidMetricName(lKey);
-      lTopic.SetMetricName(lMetric);
-    end;
-  end;
-
-  lTopic.Cache(aEvent);
-  lHasCoalesce := lTopic.HasCoalesce;
-  if lHasCoalesce then
-  begin
-    lSubs := lTopic.Snapshot;
-    lKeyStr := lTopic.CoalesceKey(aEvent);
-    lNeedSchedule := lTopic.AddOrUpdatePending(lKeyStr, aEvent);
-    lTopic.AddPost;
-    if Length(lSubs) = 0 then
-    begin
-      lTopic.ClearPending;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    if not lNeedSchedule then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    ScheduleTypedCoalesce<t>(lMetric, lTopic, lSubs);
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    Exit;
-  end;
-  lTopic.AddPost;
-  if lTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
-  begin
-    try
-      DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-    finally
-      lTopic.EndDirectDispatch;
-    end;
-  end
-  else
-  begin
-    if Length(lSubs) = 0 then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    lTopic.Enqueue(
-      procedure
-      begin
-        DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-      end);
-  end;
-  if Length(lAutoSubs) <> 0 then
-    DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-		end;
+  PublishGuidPayload<t>(aEvent, False, lMailboxAccepted);
+end;
 
 function TmaxBus.TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
-var
-  lDirectAccepted: Boolean;
-  lKey: TGuid;
-  lObj: TmaxTopicBase;
-  lTopic: TTypedTopic<t>;
-  lSubs: TArray<TTypedSubscriber<t>>;
-  lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lNeedSchedule: boolean;
-  lHasCoalesce: boolean;
-  lKeyStr: TmaxString;
-  lMetric: TmaxString;
-  lSticky: boolean;
-  lPreset: TmaxQueuePreset;
-  lTypeKey: PTypeInfo;
-  lCreated: boolean;
 begin
-  aMailboxAccepted := False;
-  lCreated := False;
-
-  Result := True;
-  lTypeKey := TypeInfo(t);
-  lKey := GuidForType(lTypeKey);
-  lMetric := '';
-  lAutoSubs := SnapshotAutoBridgeGuid(lKey);
-
-  lTopic := nil;
-  if TryGetGuidHotTopic(lKey, lObj) then
-    lTopic := TTypedTopic<t>(lObj)
-  else
-  begin
-    TMonitor.Enter(fGuidLock);
-    try
-      if fGuid.TryGetValue(lKey, lObj) then
-      begin
-        lTopic := TTypedTopic<t>(lObj);
-        UpdateGuidHotTopic(lKey, lObj);
-      end;
-    finally
-      TMonitor.Exit(fGuidLock);
-    end;
-  end;
-  if lTopic <> nil then
-    lMetric := lTopic.MetricName;
-
-  if lTopic = nil then
-  begin
-    fConfigLock.BeginWrite;
-    try
-      lSticky := fStickyTypes.ContainsKey(lTypeKey);
-      lPreset := TmaxQueuePreset.Unspecified;
-      fPresetGuids.TryGetValue(lKey, lPreset);
-    finally
-      fConfigLock.EndWrite;
-    end;
-    if not lSticky then
-    begin
-      if Length(lAutoSubs) <> 0 then
-      begin
-        if lMetric = '' then
-          lMetric := GuidMetricName(lKey);
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      end;
-      exit;
-    end;
-
-	    TMonitor.Enter(fGuidLock);
-	    try
-	      if not fGuid.TryGetValue(lKey, lObj) then
-	      begin
-          if lMetric = '' then
-            lMetric := GuidMetricName(lKey);
-	        lTopic := TTypedTopic<t>.Create;
-	        lTopic.SetMetricName(lMetric);
-	        if lPreset <> TmaxQueuePreset.Unspecified then
-	          lTopic.SetPolicyImplicit(PolicyForPreset(lPreset));
-	        lTopic.SetSticky(True);
-	        fGuid.Add(lKey, lTopic);
-	        lCreated := True;
-	      end
-	      else
-        begin
-	        lTopic := TTypedTopic<t>(lObj);
-          if lMetric = '' then
-            lMetric := lTopic.MetricName;
-        end;
-	    finally
-	      TMonitor.Exit(fGuidLock);
-	    end;
-    UpdateGuidHotTopic(lKey, lTopic);
-
-	    if lCreated then
-	      PublishMetricGuidTopic(lKey, lTopic);
-
-	    lTopic.Cache(aEvent);
-      lTopic.AddPost;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-	    exit;
-	  end;
-  if lMetric = '' then
-  begin
-    lMetric := lTopic.MetricName;
-    if lMetric = '' then
-    begin
-      lMetric := GuidMetricName(lKey);
-      lTopic.SetMetricName(lMetric);
-    end;
-  end;
-
-  lTopic.Cache(aEvent);
-  lHasCoalesce := lTopic.HasCoalesce;
-  if lHasCoalesce then
-  begin
-    lSubs := lTopic.Snapshot;
-    lKeyStr := lTopic.CoalesceKey(aEvent);
-    lNeedSchedule := lTopic.AddOrUpdatePending(lKeyStr, aEvent);
-    lTopic.AddPost;
-    if Length(lSubs) = 0 then
-    begin
-      lTopic.ClearPending;
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    if not lNeedSchedule then
-    begin
-      if Length(lAutoSubs) <> 0 then
-        DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-      Exit;
-    end;
-    ScheduleTypedCoalesce<t>(lMetric, lTopic, lSubs);
-    if Length(lAutoSubs) <> 0 then
-      DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-    Exit;
-  end;
-
-  lTopic.AddPost;
-  if lTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
-  begin
-    try
-      DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True, lDirectAccepted, aMailboxAccepted);
-      Result := lDirectAccepted or (Length(lAutoSubs) <> 0);
-    finally
-      lTopic.EndDirectDispatch;
-    end;
-  end
-  else
-  begin
-    if Length(lSubs) = 0 then
-      Result := True
-    else
-      Result := lTopic.Enqueue(
-        procedure
-        begin
-          DispatchTypedSubscribers<t>(lMetric, lTopic, lSubs, aEvent, True);
-        end);
-  end;
-  if Result and (Length(lAutoSubs) <> 0) then
-    DispatchAutoBridge<t>(lMetric, lAutoSubs, aEvent);
-		end;
+  Result := PublishGuidPayload<t>(aEvent, True, aMailboxAccepted);
+end;
 
 function TmaxBus.TryPostGuidOf<t>(const aEvent: t): boolean;
 var
@@ -7516,72 +6775,28 @@ end;
 
 function TmaxBus.PostResultGuidOf<t>(const aEvent: t): TmaxPostResult;
 var
+  lGuid: TGuid;
   lAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
-  lHasDeferredAutoSubs: boolean;
-  lHasInlineAutoSubs: boolean;
-  lHasLiveSubscribers: boolean;
-  lKey: TGuid;
-  lObj: TmaxTopicBase;
-  lMailboxAccepted: Boolean;
   lTopic: TTypedTopic<t>;
-  lTypeKey: PTypeInfo;
-  lSticky: boolean;
-  lAccepted: boolean;
-  lQueueDepth: UInt32;
-  lWasProcessing: boolean;
+  lStatus: TPostStatus;
+  lAccepted, lMailboxAccepted: Boolean;
 begin
-  lTypeKey := TypeInfo(t);
-  lKey := GuidForType(lTypeKey);
-  lTopic := nil;
-  lAutoSubs := SnapshotAutoBridgeGuid(lKey);
-  DescribeAutoBridgeDispatch(lAutoSubs, lHasInlineAutoSubs, lHasDeferredAutoSubs);
-  lHasLiveSubscribers := False;
-  lMailboxAccepted := False;
-  lQueueDepth := 0;
-  lWasProcessing := False;
-
-  TMonitor.Enter(fGuidLock);
-  try
-    if fGuid.TryGetValue(lKey, lObj) then
-      lTopic := TTypedTopic<t>(lObj);
-  finally
-    TMonitor.Exit(fGuidLock);
-  end;
-
-  if lTopic = nil then
+  lGuid := GuidForType(TypeInfo(t));
+  lAutoSubs := SnapshotAutoBridgeGuid(lGuid);
+  lTopic := FindGuidTopic<t>(lGuid, False);
+  if (lTopic = nil) and (Length(lAutoSubs) = 0) then
   begin
-    fConfigLock.BeginWrite;
+    fConfigLock.BeginRead;
     try
-      lSticky := fStickyTypes.ContainsKey(lTypeKey);
+      if not (fStickyTypes.ContainsKey(TypeInfo(t))) then
+        Exit(TmaxPostResult.NoTopic);
     finally
-      fConfigLock.EndWrite;
+      fConfigLock.EndRead;
     end;
-    if (not lSticky) and (Length(lAutoSubs) = 0) then
-      Exit(TmaxPostResult.NoTopic);
-  end
-  else
-  begin
-    lHasLiveSubscribers := HasLiveTypedSubscribers<t>(lTopic);
-    lQueueDepth := lTopic.GetStats.CurrentQueueDepth;
-    lWasProcessing := lTopic.IsProcessing;
   end;
-
-  if (lTopic <> nil) and lTopic.HasCoalesce then
-  begin
-    lAccepted := TryPostGuidOfWithMailboxOutcome<t>(aEvent, lMailboxAccepted);
-    if not lAccepted then
-      Exit(TmaxPostResult.Dropped);
-    Exit(TmaxPostResult.Coalesced);
-  end;
-
+  lStatus := DescribePost<t>(lTopic, lAutoSubs);
   lAccepted := TryPostGuidOfWithMailboxOutcome<t>(aEvent, lMailboxAccepted);
-  if not lAccepted then
-    Exit(TmaxPostResult.Dropped);
-  if lMailboxAccepted or (lQueueDepth > 0) or lWasProcessing then
-    Exit(TmaxPostResult.Queued);
-  if (not lHasLiveSubscribers) and (not lHasInlineAutoSubs) and lHasDeferredAutoSubs then
-    Exit(TmaxPostResult.Queued);
-  Result := TmaxPostResult.DispatchedInline;
+  Result := ClassifyPost(lStatus, lAccepted, lMailboxAccepted);
 end;
 
 function TmaxBus.PostDelayedGuidOf<t>(const aEvent: t; aDelayMs: Cardinal): ImaxDelayedPost;
