@@ -422,6 +422,10 @@ EventNexus dispatch paths make heavy use of closures/managed values under async 
 
 ## Metrics
 
+Use the maxSet functions for concurrent scheduler and callback changes.
+An invocation already in progress can finish on the previous instance. Direct
+access to the legacy callback variables requires external synchronization.
+
 Trace and metric callbacks run outside topic monitors. If either raises, the
 bus increments `maxObserverFailureCount` and calls the async error handler when
 installed. A failing error handler increments the same process-wide counter.

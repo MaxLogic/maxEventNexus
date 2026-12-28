@@ -705,7 +705,8 @@ type
             aTrackWeakTarget: boolean): ImaxSubscription;
     procedure ScheduleDelaySlice(aDelayMs: Cardinal; aHandle: ImaxDelayedPost; aInvoke: TmaxProc);
           function ScheduleDelayedPost(const aTopic: TmaxString; const aPostProc: TmaxProc; aDelayMs: Cardinal): ImaxDelayedPost;
-			    procedure SetAsyncScheduler(const aAsync: IEventNexusScheduler);
+    function Scheduler: IEventNexusScheduler;
+    procedure SetAsyncScheduler(const aAsync: IEventNexusScheduler);
     procedure ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
       aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>;
       const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aEpoch: Int64; aWindowUs: Integer);
@@ -918,7 +919,6 @@ const
 
 var
   gMetricSample: TOnMetricSample = nil;
-  gMetricSampleIntervalMs: Cardinal = 1000;
   gMetricSampleIntervalTicks: UInt64 = 0;
   gBusLock: TmaxMonitorObject = nil;
   gAsyncLock: TmaxMonitorObject = nil;
@@ -1227,6 +1227,7 @@ end;
 
 var
   gObserverFailures: Int64;
+  gHookLock: TLightweightMREW;
 
 threadvar
   gReportingError: Boolean;
@@ -1244,7 +1245,12 @@ var
 begin
   if gReportingError then
     Exit;
-  lHandler := gAsyncError;
+  gHookLock.BeginRead;
+  try
+    lHandler := gAsyncError;
+  finally
+    gHookLock.EndRead;
+  end;
   if not Assigned(lHandler) then
     Exit;
   gReportingError := True;
@@ -1266,7 +1272,12 @@ var
 begin
   if gTracing then
     Exit;
-  lHandler := gDispatchTrace;
+  gHookLock.BeginRead;
+  try
+    lHandler := gDispatchTrace;
+  finally
+    gHookLock.EndRead;
+  end;
   if not Assigned(lHandler) then
     Exit;
   gTracing := True;
@@ -1893,14 +1904,20 @@ end;
 
 procedure TmaxTopicBase.TouchMetrics;
 var
-  lNow: UInt64;
+  lNow, lInterval: UInt64;
   lHandler: TOnMetricSample;
   lName: string;
   lStats: TmaxTopicStats;
 begin
   if gSampling or not Assigned(gMetricSample) then
     Exit;
-  lHandler := gMetricSample;
+  gHookLock.BeginRead;
+  try
+    lHandler := gMetricSample;
+    lInterval := gMetricSampleIntervalTicks;
+  finally
+    gHookLock.EndRead;
+  end;
   if not Assigned(lHandler) then
     Exit;
   TMonitor.Enter(Self);
@@ -1908,10 +1925,10 @@ begin
     lName := fMetricName;
     if lName = '' then
       Exit;
-    if gMetricSampleIntervalTicks <> 0 then
+    if lInterval <> 0 then
     begin
       lNow := UInt64(TMaxStopwatch.GetTimeStamp);
-      if (fLastMetricSample <> 0) and ((lNow - fLastMetricSample) < gMetricSampleIntervalTicks) then
+      if (fLastMetricSample <> 0) and ((lNow - fLastMetricSample) < lInterval) then
         Exit;
       fLastMetricSample := lNow;
     end;
@@ -3296,30 +3313,59 @@ begin
 end;
 
 procedure maxSetAsyncErrorHandler(const aHandler: TOnAsyncError);
+var
+  lPrevious: TOnAsyncError;
 begin
-  gAsyncError := aHandler;
+  gHookLock.BeginWrite;
+  try
+    lPrevious := gAsyncError;
+    gAsyncError := aHandler;
+  finally
+    gHookLock.EndWrite;
+  end;
+  lPrevious := nil;
 end;
 
 procedure maxSetDispatchTrace(const aHandler: TOnDispatchTrace);
+var
+  lPrevious: TOnDispatchTrace;
 begin
-  gDispatchTrace := aHandler;
+  gHookLock.BeginWrite;
+  try
+    lPrevious := gDispatchTrace;
+    gDispatchTrace := aHandler;
+  finally
+    gHookLock.EndWrite;
+  end;
+  lPrevious := nil;
 end;
 
 procedure maxSetMetricCallback(const aSampler: TOnMetricSample);
+var
+  lPrevious: TOnMetricSample;
 begin
-  gMetricSample := aSampler;
+  gHookLock.BeginWrite;
+  try
+    lPrevious := gMetricSample;
+    gMetricSample := aSampler;
+  finally
+    gHookLock.EndWrite;
+  end;
+  lPrevious := nil;
 end;
 
 procedure maxSetMetricSampleInterval(aIntervalMs: Cardinal);
+var
+  lTicks: UInt64;
 begin
-  gMetricSampleIntervalMs := aIntervalMs;
-  if aIntervalMs = 0 then
-    gMetricSampleIntervalTicks := 0
-  else
-  begin
-    gMetricSampleIntervalTicks := (UInt64(aIntervalMs) * UInt64(TMaxStopwatch.Frequency)) div 1000;
-    if gMetricSampleIntervalTicks = 0 then
-      gMetricSampleIntervalTicks := 1;
+  lTicks := (UInt64(aIntervalMs) * UInt64(TMaxStopwatch.Frequency)) div 1000;
+  if (aIntervalMs <> 0) and (lTicks = 0) then
+    lTicks := 1;
+  gHookLock.BeginWrite;
+  try
+    gMetricSampleIntervalTicks := lTicks;
+  finally
+    gHookLock.EndWrite;
   end;
 end;
 
@@ -3361,12 +3407,13 @@ end;
 procedure maxSetAsyncScheduler(const aScheduler: IEventNexusScheduler);
 var
   lBusImpl: ImaxBusImpl;
-  lAsync: IEventNexusScheduler;
+  lAsync, lPrevious: IEventNexusScheduler;
 begin
   TMonitor.Enter(gBusLock);
   try
     TMonitor.Enter(gAsyncLock);
     try
+      lPrevious := gAsyncScheduler;
       gAsyncScheduler := aScheduler;
       if gAsyncScheduler <> nil then
         lAsync := gAsyncScheduler
@@ -3388,6 +3435,7 @@ begin
   finally
     TMonitor.Exit(gBusLock);
   end;
+  lPrevious := nil;
 end;
 
 function maxGetAsyncScheduler: IEventNexusScheduler;
@@ -3889,14 +3937,14 @@ begin
       Result := False;
     Main:
       begin
-        if (TThread.CurrentThread.ThreadID = fMainThreadId) or fAsync.IsMainThread() then
+        if (TThread.CurrentThread.ThreadID = fMainThreadId) or Scheduler.IsMainThread() then
           Exit(True);
         if not IsConsole then
           Exit(False);
         Result := gMainThreadPolicy = TmaxMainThreadPolicy.DegradeToPosting;
       end;
     Background:
-      Result := (TThread.CurrentThread.ThreadID <> fMainThreadId) and (not fAsync.IsMainThread());
+      Result := (TThread.CurrentThread.ThreadID <> fMainThreadId) and (not Scheduler.IsMainThread());
   else
     Result := False;
   end;
@@ -4069,7 +4117,7 @@ begin
   if lDelayUs <= 0 then
     lDelayUs := 1;
   try
-    fAsync.RunDelayed(aScheduled, lDelayUs);
+    Scheduler.RunDelayed(aScheduled, lDelayUs);
   except
     try
       StartDelayedFallback(aScheduled, CeilDelayMs(lDelayUs));
@@ -4616,7 +4664,7 @@ begin
     lCallback := aInvoke;
   end;
   try
-    fAsync.RunDelayed(lCallback, lSlice * 1000);
+    Scheduler.RunDelayed(lCallback, lSlice * 1000);
   except
     StartDelayedFallback(lCallback, lSlice);
   end;
@@ -4652,6 +4700,16 @@ begin
     end;
   ScheduleDelaySlice(aDelayMs, lHandle, lInvokePost);
   Result := lHandle;
+end;
+
+function TmaxBus.Scheduler: IEventNexusScheduler;
+begin
+  fConfigLock.BeginRead;
+  try
+    Result := fAsync;
+  finally
+    fConfigLock.EndRead;
+  end;
 end;
 
 procedure TmaxBus.SetAsyncScheduler(const aAsync: IEventNexusScheduler);
@@ -4885,14 +4943,18 @@ begin
 end;
 
 procedure TmaxBus.Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc);
+var
+  lScheduler: IEventNexusScheduler;
 begin
+  if aDelivery <> Posting then
+    lScheduler := Scheduler;
   case aDelivery of
     Main:
-      if (TThread.CurrentThread.ThreadID <> fMainThreadId) and not fAsync.IsMainThread then
+      if (TThread.CurrentThread.ThreadID <> fMainThreadId) and not lScheduler.IsMainThread then
       begin
         if not IsConsole then
         begin
-          fAsync.RunOnMain(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+          lScheduler.RunOnMain(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
           Exit;
         end;
         case gMainThreadPolicy of
@@ -4902,20 +4964,20 @@ begin
               [aTopic, TThread.CurrentThread.ThreadID]);
           TmaxMainThreadPolicy.DegradeToAsync:
             begin
-              fAsync.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+              lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
               Exit;
             end;
         end;
       end;
     Async:
       begin
-        fAsync.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+        lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
         Exit;
       end;
     Background:
-      if (TThread.CurrentThread.ThreadID = fMainThreadId) or fAsync.IsMainThread then
+      if (TThread.CurrentThread.ThreadID = fMainThreadId) or lScheduler.IsMainThread then
       begin
-        fAsync.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+        lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
         Exit;
       end;
   end;
@@ -7005,14 +7067,7 @@ end;
 initialization
   gBusLock := TmaxMonitorObject.Create;
   gAsyncLock := TmaxMonitorObject.Create;
-  if gMetricSampleIntervalMs = 0 then
-    gMetricSampleIntervalTicks := 0
-  else
-  begin
-    gMetricSampleIntervalTicks := (UInt64(gMetricSampleIntervalMs) * UInt64(TMaxStopwatch.Frequency)) div 1000;
-    if gMetricSampleIntervalTicks = 0 then
-      gMetricSampleIntervalTicks := 1;
-  end;
+  maxSetMetricSampleInterval(1000);
   gDelphiWeakRegistry := TDelphiWeakRegistry.Create;
 
 finalization

@@ -33,6 +33,7 @@ uses
   MaxEventNexus.AutoAdmission.Tests in 'src\MaxEventNexus.AutoAdmission.Tests.pas',
   MaxEventNexus.DrainRecovery.Tests in 'src\MaxEventNexus.DrainRecovery.Tests.pas',
   MaxEventNexus.ObserverRecovery.Tests in 'src\MaxEventNexus.ObserverRecovery.Tests.pas',
+  MaxEventNexus.HookSwap.Tests in 'src\MaxEventNexus.HookSwap.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type
