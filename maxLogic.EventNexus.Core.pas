@@ -514,6 +514,12 @@ type
       public
         destructor Destroy; override;
       end;
+      TInvokeTrace = record
+        Event: TmaxDispatchTrace;
+        Started: Int64;
+        procedure Start(const aTopic: string; aMode: TmaxDelivery; aToken: UInt64; aIndex: Integer);
+        procedure Finish(aError: Exception = nil);
+      end;
       TTypedDispatch = record
         Delivered: Integer;
         MailboxAccepted, DeferredAccepted, RaiseMainThreadRequired: Boolean;
@@ -584,13 +590,12 @@ type
       aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: Integer; const aException: Exception): TmaxDispatchErrorDetail; static;
     class procedure AddDispatchError(const aDetail: TmaxDispatchErrorDetail; var aErrors: TmaxExceptionList;
       var aDetails: TArray<TmaxDispatchErrorDetail>); static;
-			    class procedure EmitInvokeTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; aKind: TmaxTraceKind;
-			      aDurationUs: Int64; const aException: Exception); static;
-			    class procedure InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+    procedure DispatchSubscriber(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+      const aHandler, aOnException: TmaxProc);
+    class procedure InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
       const aHandler, aOnException: TmaxProc; aDeferred: Boolean); static;
     class function DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
       const aHandler, aOnException: TmaxProc): TmaxProc; static;
-    class procedure InvokeWithTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc); static;
 			    class function WildcardPrefixMatches(const aPrefix: TmaxString; const aName: TmaxString): boolean; static;
 			    class function TryParseWildcardPattern(const aPattern: TmaxString; out aPrefix: TmaxString): boolean; static;
 			    class procedure MergeDispatchError(const aSource: EmaxDispatchError; var aErrors: TmaxExceptionList;
@@ -661,7 +666,7 @@ type
       out aCacheOnly: Boolean): TNamedTopic;
     procedure PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
     procedure InvokeNamedPosting(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
-      aKind: TmaxDispatchSubscriberKind);
+      aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
     procedure DispatchNamedSubscriber(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
     procedure DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
@@ -675,7 +680,8 @@ type
     procedure CollectDeferred<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
       const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; var aDispatch: TTypedDispatch);
     procedure RunCoalesceFlush(const aScheduled: TmaxProc; aWindowUs: Integer);
-    procedure InvokeAutoBridge<t>(const aTopic: TmaxString; aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t);
+    procedure InvokeAutoBridge<t>(const aTopic: TmaxString; aOwner: TmaxTopicBase;
+      aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t; aIndex: Integer);
     function SnapshotNamedTypedTopics: TArray<TmaxTopicBase>;
     procedure SnapshotResetSettings(aSettings: TResetSettings);
     procedure ResetTypedTopics(aSettings: TResetSettings);
@@ -1341,71 +1347,37 @@ begin
   aDetails[lCount] := aDetail;
 end;
 
-class procedure TmaxBus.EmitInvokeTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; aKind: TmaxTraceKind;
-  aDurationUs: Int64; const aException: Exception);
-var
-  lTrace: TmaxDispatchTrace;
+procedure TmaxBus.TInvokeTrace.Start(const aTopic: string; aMode: TmaxDelivery; aToken: UInt64; aIndex: Integer);
 begin
-  if not Assigned(gDispatchTrace) then
+  Started := 0;
+  if gTracing or not Assigned(gDispatchTrace) then
     Exit;
-  lTrace.Kind := aKind;
-  lTrace.Topic := aTopic;
-  lTrace.Delivery := aDelivery;
-  lTrace.QueueDepth := 0;
-  lTrace.DurationUs := aDurationUs;
-  lTrace.SubscriberToken := 0;
-  lTrace.SubscriberIndex := -1;
-  if aException <> nil then
-  begin
-    lTrace.ExceptionClassName := aException.ClassName;
-    lTrace.ExceptionMessage := aException.Message;
-  end
-  else
-  begin
-    lTrace.ExceptionClassName := '';
-    lTrace.ExceptionMessage := '';
-  end;
-  TmaxTopicBase.NotifyTrace(lTrace);
+  Event := Default(TmaxDispatchTrace);
+  Event.Kind := TraceInvokeStart;
+  Event.Topic := aTopic;
+  Event.Delivery := aMode;
+  Event.SubscriberToken := aToken;
+  Event.SubscriberIndex := aIndex;
+  TmaxTopicBase.NotifyTrace(Event);
+  Started := TMaxStopwatch.GetTimeStamp;
 end;
 
-class procedure TmaxBus.InvokeWithTrace(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc);
-var
-  lTraceEnabled: boolean;
-  lStartTicks: Int64;
-  lDurationUs: Int64;
+procedure TmaxBus.TInvokeTrace.Finish(aError: Exception);
 begin
-  lTraceEnabled := Assigned(gDispatchTrace);
-  if lTraceEnabled then
-  begin
-    EmitInvokeTrace(aTopic, aDelivery, TmaxTraceKind.TraceInvokeStart, 0, nil);
-    lStartTicks := TMaxStopwatch.GetTimeStamp;
-  end
+  if Started = 0 then
+    Exit;
+  if TMaxStopwatch.Frequency > 0 then
+    Event.DurationUs := ((TMaxStopwatch.GetTimeStamp - Started) * 1000000) div TMaxStopwatch.Frequency;
+  Started := 0;
+  if aError = nil then
+    Event.Kind := TraceInvokeEnd
   else
-    lStartTicks := 0;
-  try
-    aHandler();
-    if lTraceEnabled then
-    begin
-      if TMaxStopwatch.Frequency <> 0 then
-        lDurationUs := ((TMaxStopwatch.GetTimeStamp - lStartTicks) * 1000000) div TMaxStopwatch.Frequency
-      else
-        lDurationUs := 0;
-      EmitInvokeTrace(aTopic, aDelivery, TmaxTraceKind.TraceInvokeEnd, lDurationUs, nil);
-    end;
-  except
-    on e: Exception do
-    begin
-      if lTraceEnabled then
-      begin
-        if TMaxStopwatch.Frequency <> 0 then
-          lDurationUs := ((TMaxStopwatch.GetTimeStamp - lStartTicks) * 1000000) div TMaxStopwatch.Frequency
-        else
-          lDurationUs := 0;
-        EmitInvokeTrace(aTopic, aDelivery, TmaxTraceKind.TraceInvokeError, lDurationUs, e);
-      end;
-      raise;
-    end;
+  begin
+    Event.Kind := TraceInvokeError;
+    Event.ExceptionClassName := aError.ClassName;
+    Event.ExceptionMessage := aError.Message;
   end;
+  TmaxTopicBase.NotifyTrace(Event);
 end;
 
 class function TmaxBus.WildcardPrefixMatches(const aPrefix: TmaxString; const aName: TmaxString): boolean;
@@ -3472,6 +3444,7 @@ end;
 function TMailboxTypedDispatchItem<T>.Invoke: Boolean;
 var
   lFrame: TmaxInvocation;
+  lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
   if not fState.TryEnter(lFrame) then
@@ -3479,12 +3452,15 @@ begin
 
   try
     try
+      lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
       fHandler(fValue);
+      lTrace.Finish;
       fTopic.AddDelivered(1);
       Result := True;
     except
       on e: Exception do
       begin
+        lTrace.Finish(e);
         fTopic.AddException;
         if (e is EAccessViolation) or (e is EInvalidPointer) then
         begin
@@ -3522,6 +3498,7 @@ end;
 function TMailboxNamedDispatchItem.Invoke: Boolean;
 var
   lFrame: TmaxInvocation;
+  lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
   if not fState.TryEnter(lFrame) then
@@ -3529,12 +3506,15 @@ begin
 
   try
     try
+      lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
       fHandler();
+      lTrace.Finish;
       fTopic.AddDelivered(1);
       Result := True;
     except
       on e: Exception do
       begin
+        lTrace.Finish(e);
         fTopic.AddException;
         if (e is EAccessViolation) or (e is EInvalidPointer) then
         begin
@@ -3622,17 +3602,21 @@ procedure TDeferredBatchRunner<T>.Invoke(aIndex: Integer);
 var
   lSub: TTypedSubscriber<T>;
   lFrame: TmaxInvocation;
+  lTrace: TmaxBus.TInvokeTrace;
 begin
   lSub := fItems[aIndex].Subscriber;
   if not fBus.EnterTypedSubscriber<T>(fTopic, lSub, lFrame) then
     Exit;
   try
     try
+      lTrace.Start(fTopicName, lSub.Mode, lSub.Token, fItems[aIndex].SubscriberIndex);
       lSub.Handler(fItems[aIndex].Value);
+      lTrace.Finish;
       RecordResult(True);
     except
       on e: Exception do
       begin
+        lTrace.Finish(e);
         RecordResult(False);
         if not (lSub.Target.AutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
           raise;
@@ -3671,7 +3655,7 @@ begin
   lMode := fItems[aIndex].Subscriber.Mode;
   lDispatchState := 0;
   try
-    fBus.Dispatch(fTopicName, lMode,
+    fBus.DispatchSubscriber(fTopicName, lMode,
       procedure
       begin
         try
@@ -3703,22 +3687,26 @@ begin
   RunNext(0);
 end;
 
-function MakeNamedHandlerProc(aTopic: TNamedTopic; aSub: TNamedSubscriber): TmaxProc;
+function MakeNamedHandlerProc(aTopic: TNamedTopic; aSub: TNamedSubscriber; aIndex: Integer): TmaxProc;
 begin
   Result :=
     procedure
     var
       lFrame: TmaxInvocation;
+      lTrace: TmaxBus.TInvokeTrace;
     begin
       if not aSub.State.TryEnter(lFrame) then
         Exit;
       try
         try
+          lTrace.Start(aTopic.MetricName, aSub.Mode, aSub.Token, aIndex);
           aSub.Handler();
+          lTrace.Finish;
           aTopic.AddDelivered(1);
         except
           on e: Exception do
           begin
+            lTrace.Finish(e);
             aTopic.AddException;
             if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
               raise;
@@ -3988,17 +3976,21 @@ procedure TmaxBus.InvokeTypedPosting<t>(const aTopicName: TmaxString; const aTop
       const aSub: TTypedSubscriber<t>; const aValue: t; aIndex: Integer; var aDispatch: TTypedDispatch);
 var
   lFrame: TmaxInvocation;
+  lTrace: TmaxBus.TInvokeTrace;
 begin
   if not EnterTypedSubscriber<t>(aTopic, aSub, lFrame) then
     Exit;
   try
     try
       try
+        lTrace.Start(aTopicName, Posting, aSub.Token, aIndex);
         aSub.Handler(aValue);
+        lTrace.Finish;
         Inc(aDispatch.Delivered);
       except
         on e: Exception do
         begin
+          lTrace.Finish(e);
           aTopic.AddException;
           if aSub.Target.AutoRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer)) then
           begin
@@ -4130,34 +4122,59 @@ begin
   end;
 end;
 
-procedure TmaxBus.InvokeAutoBridge<t>(const aTopic: TmaxString; aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t);
+procedure TmaxBus.InvokeAutoBridge<t>(const aTopic: TmaxString; aOwner: TmaxTopicBase;
+      aSnapshot: TmaxAutoBridgeSnapshot; aEvent: t; aIndex: Integer);
 type
   TBridgeObjProc = procedure(const aValue: t) of object;
 var
   lHandler: TBridgeObjProc;
   lScheduled: TmaxProc;
+  lFailed: Boolean;
 begin
+  lFailed := False;
   TMethod(lHandler) := aSnapshot.MethodPtr;
   lScheduled :=
     procedure
     var
       lFrame: TmaxInvocation;
+      lTrace: TInvokeTrace;
     begin
       if not aSnapshot.State.TryEnter(lFrame) then
         Exit;
       try
-        if aSnapshot.Target.IsAlive then
-          lHandler(aEvent)
-        else
+        if not aSnapshot.Target.IsAlive then
+        begin
           RemoveAutoBridgeByToken(aSnapshot.Token);
+          Exit;
+        end;
+        lTrace.Start(aTopic, aSnapshot.Mode, aSnapshot.Token, aIndex);
+        try
+          lHandler(aEvent);
+          lTrace.Finish;
+        except
+          on e: Exception do
+          begin
+            lTrace.Finish(e);
+            lFailed := True;
+            aOwner.AddException;
+            raise;
+          end;
+        end;
       finally
         aSnapshot.State.Leave;
       end;
     end;
-  if aSnapshot.Mode = Posting then
-    lScheduled()
-  else
-    Dispatch(aTopic, aSnapshot.Mode, lScheduled, nil);
+  try
+    if aSnapshot.Mode = Posting then
+      lScheduled()
+    else
+      DispatchSubscriber(aTopic, aSnapshot.Mode, lScheduled, nil);
+  except
+    // A scheduler rejection never reached the invocation above.
+    if not lFailed then
+      aOwner.AddException;
+    raise;
+  end;
 end;
 
 procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; aOwner: TmaxTopicBase; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
@@ -4180,7 +4197,7 @@ begin
     end;
 
     try
-      InvokeAutoBridge<t>(aTopic, aSnapshots[lIdx], aEvent);
+      InvokeAutoBridge<t>(aTopic, aOwner, aSnapshots[lIdx], aEvent, aOffset + lIdx);
       if aSnapshots[lIdx].Mode = Posting then
         Inc(aDispatch.Delivered)
       else
@@ -4188,7 +4205,6 @@ begin
     except
       on e: Exception do
       begin
-        aOwner.AddException;
         if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) and (aDispatch.Errors = nil) then
           raise;
         AddDispatchError(DispatchErrorDetail(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact, aOffset + lIdx, e),
@@ -4918,7 +4934,7 @@ class procedure TmaxBus.InvokeDelivery(const aTopic: TmaxString; aDelivery: Tmax
   const aHandler, aOnException: TmaxProc; aDeferred: Boolean);
 begin
   try
-    InvokeWithTrace(aTopic, aDelivery, aHandler);
+    aHandler();
   except
     on e: Exception do
     begin
@@ -4942,7 +4958,30 @@ begin
     end;
 end;
 
-procedure TmaxBus.Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc);
+procedure TmaxBus.Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc;
+  const aOnException: TmaxProc);
+begin
+  DispatchSubscriber(aTopic, aDelivery,
+    procedure
+    var
+      lTrace: TInvokeTrace;
+    begin
+      lTrace.Start(aTopic, aDelivery, 0, -1);
+      try
+        aHandler();
+        lTrace.Finish;
+      except
+        on e: Exception do
+        begin
+          lTrace.Finish(e);
+          raise;
+        end;
+      end;
+    end, aOnException);
+end;
+
+procedure TmaxBus.DispatchSubscriber(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+  const aHandler, aOnException: TmaxProc);
 var
   lScheduler: IEventNexusScheduler;
 begin
@@ -5087,20 +5126,24 @@ begin
         if not lState.IsActive then
           Exit;
         try
-          Dispatch(aMetric, aMode,
+          DispatchSubscriber(aMetric, aMode,
             procedure
             var
               lFrame: TmaxInvocation;
+              lTrace: TmaxBus.TInvokeTrace;
             begin
               if not lState.TryEnter(lFrame) then
                 Exit;
               try
                 try
+                  lTrace.Start(aMetric, aMode, lToken, -1);
                   aHandler(lLast);
+                  lTrace.Finish;
                   aTopic.AddDelivered(1);
                 except
                   on e: Exception do
                   begin
+                    lTrace.Finish(e);
                     if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
                       raise;
                     aTopic.RemoveByToken(lToken);
@@ -5685,20 +5728,24 @@ begin
         if not lState.IsActive then
           exit;
         try
-          Dispatch(aMetric, aMode,
+          DispatchSubscriber(aMetric, aMode,
             procedure
             var
               lFrame: TmaxInvocation;
+              lTrace: TmaxBus.TInvokeTrace;
             begin
               if not lState.TryEnter(lFrame) then
                 Exit;
               try
                 try
+                  lTrace.Start(aMetric, aMode, lToken, -1);
                   aHandler();
+                  lTrace.Finish;
                   aTopic.AddDelivered(1);
                 except
                   on e: Exception do
                   begin
+                    lTrace.Finish(e);
                     if (e is EAccessViolation) or (e is EInvalidPointer) then
                     begin
                       aTopic.RemoveByToken(lToken);
@@ -5844,16 +5891,21 @@ begin
 end;
 
 procedure TmaxBus.InvokeNamedPosting(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
-      aKind: TmaxDispatchSubscriberKind);
+      aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
+var
+  lTrace: TmaxBus.TInvokeTrace;
 begin
   try
     try
+      lTrace.Start(aDispatch.Metric, Posting, aSub.Token, aIndex);
       aSub.Handler();
+      lTrace.Finish;
       aDispatch.Accepted := True;
       aDispatch.Topic.AddDelivered(1);
     except
       on e: Exception do
       begin
+        lTrace.Finish(e);
         aDispatch.Topic.AddException;
         if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
           raise;
@@ -5890,10 +5942,10 @@ begin
     if aSub.Mode = Posting then
     begin
       if aSub.State.TryEnter(lFrame) then
-        InvokeNamedPosting(aDispatch, aSub, aKind);
+        InvokeNamedPosting(aDispatch, aSub, aKind, aIndex);
     end else begin
       aDispatch.Accepted := True;
-      Dispatch(aDispatch.Metric, aSub.Mode, MakeNamedHandlerProc(aDispatch.Topic, aSub), nil);
+      DispatchSubscriber(aDispatch.Metric, aSub.Mode, MakeNamedHandlerProc(aDispatch.Topic, aSub, aIndex), nil);
     end;
   except
     on e: EmaxMainThreadRequired do

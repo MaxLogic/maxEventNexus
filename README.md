@@ -447,6 +447,7 @@ maxSetMetricCallback(
 
 ## Dispatch tracing
 
+- Mailbox callbacks report `Posting` on the pumping thread. Cancelled items emit no invocation events. A token identifies a subscription within its registry. An index of -1 means no snapshot position is available.
 - `maxSetDispatchTrace` emits `TraceEnqueue`, `TraceInvokeStart`, `TraceInvokeEnd`, and `TraceInvokeError`.
 - `TraceEnqueue` is a topic-queue signal, not a per-subscriber delivery report. Its `Delivery` value reflects topic-level queue semantics and is currently emitted as `Posting`.
 - `TraceInvoke*` events are per-invocation and carry the subscriber delivery mode actually used for that handler.
