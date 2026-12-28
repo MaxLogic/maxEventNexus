@@ -35,6 +35,7 @@ uses
   MaxEventNexus.ObserverRecovery.Tests in 'src\MaxEventNexus.ObserverRecovery.Tests.pas',
   MaxEventNexus.HookSwap.Tests in 'src\MaxEventNexus.HookSwap.Tests.pas',
   MaxEventNexus.InvocationTrace.Tests in 'src\MaxEventNexus.InvocationTrace.Tests.pas',
+  MaxEventNexus.WildcardFault.Tests in 'src\MaxEventNexus.WildcardFault.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

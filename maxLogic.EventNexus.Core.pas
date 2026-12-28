@@ -665,8 +665,10 @@ type
     function ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean;
       out aCacheOnly: Boolean): TNamedTopic;
     procedure PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
-    procedure InvokeNamedPosting(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
-      aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
+    function InvokeNamedSubscriber(aTopic: TNamedTopic; const aSub: TNamedSubscriber;
+      aKind: TmaxDispatchSubscriberKind; aIndex: Integer): Boolean;
+    function NamedHandler(aTopic: TNamedTopic; aSub: TNamedSubscriber;
+      aKind: TmaxDispatchSubscriberKind; aIndex: Integer): TmaxProc;
     procedure DispatchNamedSubscriber(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
     procedure DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
@@ -3687,35 +3689,13 @@ begin
   RunNext(0);
 end;
 
-function MakeNamedHandlerProc(aTopic: TNamedTopic; aSub: TNamedSubscriber; aIndex: Integer): TmaxProc;
+function TmaxBus.NamedHandler(aTopic: TNamedTopic; aSub: TNamedSubscriber;
+  aKind: TmaxDispatchSubscriberKind; aIndex: Integer): TmaxProc;
 begin
   Result :=
     procedure
-    var
-      lFrame: TmaxInvocation;
-      lTrace: TmaxBus.TInvokeTrace;
     begin
-      if not aSub.State.TryEnter(lFrame) then
-        Exit;
-      try
-        try
-          lTrace.Start(aTopic.MetricName, aSub.Mode, aSub.Token, aIndex);
-          aSub.Handler();
-          lTrace.Finish;
-          aTopic.AddDelivered(1);
-        except
-          on e: Exception do
-          begin
-            lTrace.Finish(e);
-            aTopic.AddException;
-            if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
-              raise;
-            aTopic.RemoveByToken(aSub.Token);
-          end;
-        end;
-      finally
-        aSub.State.Leave;
-      end;
+      InvokeNamedSubscriber(aTopic, aSub, aKind, aIndex);
     end;
 end;
 
@@ -5890,41 +5870,42 @@ begin
     aSub.MailboxInternal.PurgeOwner(Self, CurrentMailboxGeneration);
 end;
 
-procedure TmaxBus.InvokeNamedPosting(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
-      aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
+function TmaxBus.InvokeNamedSubscriber(aTopic: TNamedTopic; const aSub: TNamedSubscriber;
+  aKind: TmaxDispatchSubscriberKind; aIndex: Integer): Boolean;
 var
-  lTrace: TmaxBus.TInvokeTrace;
+  lFrame: TmaxInvocation;
+  lTrace: TInvokeTrace;
 begin
+  Result := False;
+  if not aSub.State.TryEnter(lFrame) then
+    Exit;
   try
     try
-      lTrace.Start(aDispatch.Metric, Posting, aSub.Token, aIndex);
+      lTrace.Start(aTopic.MetricName, aSub.Mode, aSub.Token, aIndex);
       aSub.Handler();
       lTrace.Finish;
-      aDispatch.Accepted := True;
-      aDispatch.Topic.AddDelivered(1);
+      Result := True;
+      aTopic.AddDelivered(1);
     except
       on e: Exception do
       begin
         lTrace.Finish(e);
-        aDispatch.Topic.AddException;
+        aTopic.AddException;
         if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
           raise;
         if aKind = TmaxDispatchSubscriberKind.Wildcard then
           RemoveNamedWildcardByToken(aSub.Token)
         else
-          aDispatch.Topic.RemoveByToken(aSub.Token);
+          aTopic.RemoveByToken(aSub.Token);
       end;
     end;
   finally
-    if aSub.State <> nil then
-      aSub.State.Leave;
+    aSub.State.Leave;
   end;
 end;
 
 procedure TmaxBus.DispatchNamedSubscriber(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber;
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
-var
-  lFrame: TmaxInvocation;
 begin
   if aSub.MailboxInternal <> nil then
   begin
@@ -5941,11 +5922,11 @@ begin
   try
     if aSub.Mode = Posting then
     begin
-      if aSub.State.TryEnter(lFrame) then
-        InvokeNamedPosting(aDispatch, aSub, aKind, aIndex);
+      if InvokeNamedSubscriber(aDispatch.Topic, aSub, aKind, aIndex) then
+        aDispatch.Accepted := True;
     end else begin
       aDispatch.Accepted := True;
-      DispatchSubscriber(aDispatch.Metric, aSub.Mode, MakeNamedHandlerProc(aDispatch.Topic, aSub, aIndex), nil);
+      DispatchSubscriber(aDispatch.Metric, aSub.Mode, NamedHandler(aDispatch.Topic, aSub, aKind, aIndex), nil);
     end;
   except
     on e: EmaxMainThreadRequired do
