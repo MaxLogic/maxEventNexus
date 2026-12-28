@@ -496,6 +496,7 @@ Review the changes, run the tests and quality checks below, and commit the updat
 - Stress runner: `./run-stress.sh`
 - Binary: `tests/MaxEventNexusTests.exe`
 - Coverage depth (current suite): the DUnitX compatibility fixture executes the active published-method regression suite from `tests/src`, including dedicated scheduler-contract coverage.
+- Prepare the two [benchmark prerequisites](bench/readme.md#benchmark-prerequisites) before running default verification.
 - Default verification also runs a lightweight `bench/SchedulerCompare` smoke profile plus a framework-only async smoke, and validates the documented benchmark CSV contract.
 - Diagnostics policy gate: build scripts enforce `build/diagnostics-policy.regex` and fail on untriaged warnings/hints.
 - API coverage proxy: `./build/report-api-test-coverage.sh --enforce-target` (target in `build/api-test-coverage-target.txt`, report in `build/analysis/test-api-coverage.md`).

@@ -223,4 +223,8 @@
     </ProjectExtensions>
     <Import Project="$(BDS)\Bin\CodeGear.Delphi.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Delphi.Targets')"/>
     <Import Project="$(APPDATA)\Embarcadero\$(BDSAPPDATABASEDIR)\$(PRODUCTVERSION)\UserTools.proj" Condition="Exists('$(APPDATA)\Embarcadero\$(BDSAPPDATABASEDIR)\$(PRODUCTVERSION)\UserTools.proj')"/>
+    <Target Name="CheckBenchmarkPeers" BeforeTargets="PreBuildEvent">
+        <Error Condition="!Exists('..\reference\iPub.Rtl.Messaging.pas')" Text="Missing reference\iPub.Rtl.Messaging.pas. Follow Benchmark prerequisites in bench/readme.md."/>
+        <Error Condition="!Exists('..\reference\NX.Horizon.pas')" Text="Missing reference\NX.Horizon.pas. Follow Benchmark prerequisites in bench/readme.md."/>
+    </Target>
 </Project>

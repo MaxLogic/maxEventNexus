@@ -2,6 +2,15 @@
 
 This folder contains Delphi benchmark programs for EventNexus.
 
+## Benchmark prerequisites
+
+From the repository root, initialize the pinned foundation with `git submodule update --init lib/MaxLogicFoundation`. Use Delphi 12 for Windows. The default verification script builds SchedulerCompare, which also needs two MIT-licensed source files. Only the comparison programs use them. The bus and BenchHarness build without either peer.
+
+Create the ignored `reference` directory. Save each linked raw file there under its original filename, without changing line endings. Verify the SHA-256 values with `Get-FileHash reference/*.pas` before building. Keep both upstream license notices with any local copies or distributed comparison binaries.
+
+- [iPub.Rtl.Messaging.pas](https://raw.githubusercontent.com/viniciusfbb/ipub-messaging/505c3603ae035cb311e813fb5adab50660770b07/iPub.Rtl.Messaging.pas) ([MIT](https://github.com/viniciusfbb/ipub-messaging/blob/505c3603ae035cb311e813fb5adab50660770b07/LICENSE)), SHA-256 `17756F7F474F08CBB4F80DA2E1983C32D77FCC5446B142F36BA05FCBAAD53F0A`.
+- [NX.Horizon.pas](https://raw.githubusercontent.com/dalijap/nx-horizon/53e6c63028fc637fc282b599bfb1fcc68e1beca3/source/NX.Horizon.pas) ([MIT](https://github.com/dalijap/nx-horizon/blob/53e6c63028fc637fc282b599bfb1fcc68e1beca3/LICENSE.md)), SHA-256 `696485663DB658160CAAB6E2E18DEFFE47C067DDBA33143E6C73D17123BE3F1D`.
+
 ## Build
 
 - `./build-delphi.sh bench/SchedulerCompare.dproj -config Release`
