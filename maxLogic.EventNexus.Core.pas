@@ -622,11 +622,13 @@ type
           function DeliveryRunsInline(aDelivery: TmaxDelivery): boolean;
           class function HasLiveTypedSubscribers<t>(const aTopic: TTypedTopic<t>): boolean; static;
           procedure DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
-            const aEvent: t);
+            const aEvent: t; aOffset: Integer; var aDispatch: TTypedDispatch);
           procedure DispatchTypedSubscribers<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
-            const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: boolean); overload;
+            const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+    const aValue: t; aRaiseMainThreadRequired: boolean); overload;
           procedure DispatchTypedSubscribers<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
-            const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: boolean;
+            const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+    const aValue: t; aRaiseMainThreadRequired: boolean;
             out aAnyAccepted, aMailboxAccepted: Boolean); overload;
           function TryPostMailboxTypedDispatchItem<t>(const aMailbox: ImaxBusMailbox; aTopic: TTypedTopic<t>;
             const aHandler: TmaxProcOf<t>; const aValue: t; aToken: TmaxSubscriptionToken;
@@ -637,9 +639,10 @@ type
             out aMailboxAccepted: Boolean): Boolean;
           function TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
     function QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
-      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; aHasAuto: Boolean; out aQueued: Boolean): Boolean;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+      const aEvent: t; out aQueued: Boolean): Boolean;
     function DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
-      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
+      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
     function DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
     function ClassifyPost(const aStatus: TPostStatus; aAccepted, aMailboxAccepted: Boolean): TmaxPostResult;
     function FindTypedTopic<t>(aKey: PTypeInfo; aUseCache: Boolean): TTypedTopic<t>;
@@ -702,7 +705,8 @@ type
           function ScheduleDelayedPost(const aTopic: TmaxString; const aPostProc: TmaxProc; aDelayMs: Cardinal): ImaxDelayedPost;
 			    procedure SetAsyncScheduler(const aAsync: IEventNexusScheduler);
     procedure ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
-      aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>; aEpoch: Int64; aWindowUs: Integer);
+      aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>;
+      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aEpoch: Int64; aWindowUs: Integer);
 		    procedure PublishMetricTypedTopic(const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricNamedTopic(const aNameKey: TmaxString; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricNamedTypedTopic(const aNameKey: TmaxString; const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
@@ -4045,17 +4049,13 @@ begin
 end;
 
 procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
-  const aEvent: t);
+  const aEvent: t; aOffset: Integer; var aDispatch: TTypedDispatch);
 var
   lIdx: Integer;
   lStateObj: TmaxSubscriptionState;
-  lErrors: TmaxExceptionList;
-  lDetails: TArray<TmaxDispatchErrorDetail>;
 begin
   if Length(aSnapshots) = 0 then
     Exit;
-  lErrors := nil;
-  lDetails := nil;
   for lIdx := 0 to High(aSnapshots) do
   begin
     lStateObj := aSnapshots[lIdx].StateObj;
@@ -4069,16 +4069,20 @@ begin
 
     try
       InvokeAutoBridge<t>(aTopic, aSnapshots[lIdx], aEvent);
+      if aSnapshots[lIdx].Mode = Posting then
+        Inc(aDispatch.Delivered)
+      else
+        aDispatch.DeferredAccepted := True;
     except
-      on e: EmaxMainThreadRequired do
-        raise;
       on e: Exception do
-        AddDispatchError(DispatchErrorDetail(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact, lIdx, e),
-          lErrors, lDetails);
+      begin
+        if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
+          raise;
+        AddDispatchError(DispatchErrorDetail(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact, aOffset + lIdx, e),
+          aDispatch.Errors, aDispatch.Details);
+      end;
     end;
   end;
-  if lErrors <> nil then
-    raise EmaxDispatchError.Create(lErrors, lDetails);
 end;
 
 procedure TmaxBus.RememberAutoSubscription(const aInstance: TObject; const aSub: ImaxSubscription);
@@ -4300,17 +4304,19 @@ begin
 end;
 
 procedure TmaxBus.DispatchTypedSubscribers<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
-  const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: boolean);
+  const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+    const aValue: t; aRaiseMainThreadRequired: boolean);
 var
   lAnyAccepted: Boolean;
   lMailboxAccepted: Boolean;
 begin
-  DispatchTypedSubscribers<t>(aTopicName, aTopic, aSubs, aValue, aRaiseMainThreadRequired, lAnyAccepted,
+  DispatchTypedSubscribers<t>(aTopicName, aTopic, aSubs, aAutoSubs, aValue, aRaiseMainThreadRequired, lAnyAccepted,
     lMailboxAccepted);
 end;
 
 procedure TmaxBus.DispatchTypedSubscribers<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
-  const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: boolean;
+  const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+    const aValue: t; aRaiseMainThreadRequired: boolean;
   out aAnyAccepted, aMailboxAccepted: Boolean);
 var
   i: Integer;
@@ -4325,6 +4331,8 @@ begin
       InvokeTypedPosting<t>(aTopicName, aTopic, aSubs[i], aValue, i, lDispatch);
   if lHasDeferred then
     CollectDeferred<t>(aTopicName, aTopic, aSubs, aValue, lDispatch);
+  if Length(aAutoSubs) <> 0 then
+    DispatchAutoBridge<t>(aTopicName, aAutoSubs, aValue, Length(aSubs), lDispatch);
   if lDispatch.Delivered > 0 then
     aTopic.AddDelivered(lDispatch.Delivered);
   aMailboxAccepted := lDispatch.MailboxAccepted;
@@ -4334,7 +4342,8 @@ begin
 end;
 
 procedure TmaxBus.ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
-		  aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>; aEpoch: Int64; aWindowUs: Integer);
+		  aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>;
+      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aEpoch: Int64; aWindowUs: Integer);
 var
   lSubsCopy: TArray<TTypedSubscriber<t>>;
   lScheduled: TmaxProc;
@@ -4359,7 +4368,7 @@ begin
           begin
             lEvt := lEvents[lEvtIdx];
             try
-              DispatchTypedSubscribers<t>(aTopicName, aTopic, lSubsCopy, lEvt, False);
+              DispatchTypedSubscribers<t>(aTopicName, aTopic, lSubsCopy, aAutoSubs, lEvt, False);
             except
               on e: EmaxDispatchError do
               begin
@@ -5188,29 +5197,29 @@ begin
 end;
 
 function TmaxBus.QueuePayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
-      const aSubs: TArray<TTypedSubscriber<t>>; const aEvent: t; aHasAuto: Boolean; out aQueued: Boolean): Boolean;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
+      const aEvent: t; out aQueued: Boolean): Boolean;
 var
   lInline, lAccepted, lMailbox: Boolean;
 begin
   Result := aTopic.EnqueueWithDispatchFlag(
     procedure
     begin
-      DispatchTypedSubscribers<t>(aMetric, aTopic, aSubs, aEvent, True, lAccepted, lMailbox);
+      DispatchTypedSubscribers<t>(aMetric, aTopic, aSubs, aAutoSubs, aEvent, True, lAccepted, lMailbox);
     end, lInline);
   // A later drain owns its result. Only the inline owner may read these fields.
   if lInline then
   begin
-    Result := lAccepted or aHasAuto;
+    Result := lAccepted;
     aQueued := lMailbox;
   end else
     aQueued := Result;
 end;
 
 function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
-      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aTryPost, aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
+      const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>; aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
 var
   lSubs: TArray<TTypedSubscriber<t>>;
-  lDirectAccepted: Boolean;
   lEpoch: Int64;
   lWindowUs: Integer;
 begin
@@ -5225,25 +5234,21 @@ begin
     begin
       lSubs := aTopic.Snapshot;
       aTopic.AddPost;
-      if (Length(lSubs) <> 0) and aTopic.AddPending(aEvent, lEpoch, lWindowUs) then
-        ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs, lEpoch, lWindowUs);
+      if ((Length(lSubs) <> 0) or (Length(aAutoSubs) <> 0)) and aTopic.AddPending(aEvent, lEpoch, lWindowUs) then
+        ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs, aAutoSubs, lEpoch, lWindowUs);
     end else begin
       aTopic.AddPost;
       if aTopic.SnapshotAndTryBeginDirectDispatch(lSubs) then
       begin
         try
-          DispatchTypedSubscribers<t>(aMetric, aTopic, lSubs, aEvent, True, lDirectAccepted, aMailboxAccepted);
-          Result := lDirectAccepted or (Length(aAutoSubs) <> 0);
+          DispatchTypedSubscribers<t>(aMetric, aTopic, lSubs, aAutoSubs, aEvent, True, Result, aMailboxAccepted);
         finally
           aTopic.EndDirectDispatch;
         end;
-      end else if Length(lSubs) <> 0 then
-        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aEvent, Length(aAutoSubs) <> 0, aMailboxAccepted);
+      end else if (Length(lSubs) <> 0) or (Length(aAutoSubs) <> 0) then
+        Result := QueuePayload<t>(aTopic, aMetric, lSubs, aAutoSubs, aEvent, aMailboxAccepted);
     end;
   end;
-  // Post always reaches the bridge. TryPost first requires queue acceptance.
-  if (Result or not aTryPost) and (Length(aAutoSubs) <> 0) then
-    DispatchAutoBridge<t>(aMetric, aAutoSubs, aEvent);
 end;
 
 function TmaxBus.DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
@@ -5305,7 +5310,7 @@ begin
   begin
     lSettings := TopicSettings(TypeInfo(t));
     lMetric := lSettings.Metric;
-    if lSettings.Sticky then
+    if lSettings.Sticky or (Length(lAutoSubs) <> 0) then
     begin
       TMonitor.Enter(fTypedLock);
       try
@@ -5316,7 +5321,7 @@ begin
       end;
       if lCreated then
         PublishMetricTypedTopic(TypeInfo(t), lTopic);
-      lCacheOnly := aTryPost;
+      lCacheOnly := aTryPost and (Length(lAutoSubs) = 0);
     end;
   end else begin
     lMetric := lTopic.MetricName;
@@ -5326,7 +5331,7 @@ begin
       lTopic.SetMetricName(lMetric);
     end;
   end;
-  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, lCacheOnly, aMailboxAccepted);
 end;
 
 function TmaxBus.FindGuidTopic<t>(const aGuid: TGuid; aUseCache: Boolean): TTypedTopic<t>;
@@ -5367,7 +5372,7 @@ begin
   begin
     lSettings := GuidSettings(TypeInfo(t));
     lMetric := lSettings.Metric;
-    if lSettings.Sticky then
+    if lSettings.Sticky or (Length(lAutoSubs) <> 0) then
     begin
       TMonitor.Enter(fGuidLock);
       try
@@ -5378,7 +5383,7 @@ begin
       end;
       if lCreated then
         PublishMetricGuidTopic(lGuid, lTopic);
-      lCacheOnly := aTryPost;
+      lCacheOnly := aTryPost and (Length(lAutoSubs) = 0);
     end;
   end else begin
     lMetric := lTopic.MetricName;
@@ -5388,7 +5393,7 @@ begin
       lTopic.SetMetricName(lMetric);
     end;
   end;
-  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, lCacheOnly, aMailboxAccepted);
 end;
 
 function TmaxBus.FindNamedTypedTopic<t>(const aName: TmaxString): TTypedTopic<t>;
@@ -5431,7 +5436,7 @@ begin
   end else begin
     lSettings := NamedSettings(aName, TypeInfo(t));
     lMetric := lSettings.Metric;
-    if lSettings.Sticky then
+    if lSettings.Sticky or (Length(lAutoSubs) <> 0) then
     begin
       TMonitor.Enter(fNamedTypedLock);
       try
@@ -5441,10 +5446,10 @@ begin
       end;
       if lCreated then
         PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
-      lCacheOnly := aTryPost and lCreated;
+      lCacheOnly := aTryPost and lCreated and (Length(lAutoSubs) = 0);
     end;
   end;
-  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, aTryPost, lCacheOnly, aMailboxAccepted);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lAutoSubs, lCacheOnly, aMailboxAccepted);
 end;
 
 procedure TmaxBus.Post<t>(const aEvent: t);

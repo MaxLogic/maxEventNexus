@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Route attributed payload handlers through topic admission, coalescing and aggregate error collection. (NEXUS-1178)
 - Report actual mailbox acceptance and queue handoff for bounded payload topics. (NEXUS-1175)
 - Honor positive coalescing windows on a fallback worker when delayed scheduling fails. (NEXUS-1182)
 - Rearm coalescing after configuration changes. Pending keys from the previous configuration are discarded. (NEXUS-1177)

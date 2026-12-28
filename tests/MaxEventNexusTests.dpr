@@ -30,6 +30,7 @@ uses
   MaxEventNexus.CoalesceReconfigure.Tests in 'src\MaxEventNexus.CoalesceReconfigure.Tests.pas',
   MaxEventNexus.CoalesceFallback.Tests in 'src\MaxEventNexus.CoalesceFallback.Tests.pas',
   MaxEventNexus.BoundedAdmission.Tests in 'src\MaxEventNexus.BoundedAdmission.Tests.pas',
+  MaxEventNexus.AutoAdmission.Tests in 'src\MaxEventNexus.AutoAdmission.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type
