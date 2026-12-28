@@ -15,6 +15,9 @@ type
     procedure AutoOnlyUsesWindow;
     procedure MixedReceiversShareAdmission;
     procedure MixedFailuresAggregate;
+    procedure FailureStillDrains;
+    procedure StrictRejectionKeepsManualFailure;
+    procedure OtherFamiliesRejectTogether;
   end;
 
 implementation
@@ -22,8 +25,8 @@ implementation
 type
   TAutoProbe = class
   public
-    Order, NamedValue, GuidValue: Integer;
-    Fail: Boolean;
+    Order, NamedValue, GuidValue, NamedHits, GuidHits: Integer;
+    Fail, Reenter: Boolean;
     [maxSubscribe]
     procedure Receive(const aValue: Integer);
     [maxSubscribe('auto.admission')]
@@ -32,20 +35,38 @@ type
     procedure ReceiveGuid(const aValue: IIntEvent);
   end;
 
+  TMainProbe = class
+  public
+    [maxSubscribe(TmaxDelivery.Main)]
+    procedure Receive(const aValue: Integer);
+  end;
+
+procedure TMainProbe.Receive(const aValue: Integer);
+begin
+  raise Exception.Create('Unexpected Main callback');
+end;
+
 procedure TAutoProbe.Receive(const aValue: Integer);
 begin
   Order := Order * 10 + aValue;
+  if Reenter and (aValue = 1) then
+  begin
+    maxBusObj.Post<Integer>(2);
+    raise Exception.Create('first');
+  end;
   if Fail then
     raise Exception.Create('attributed');
 end;
 
 procedure TAutoProbe.ReceiveName(const aValue: Integer);
 begin
+  Inc(NamedHits);
   NamedValue := aValue;
 end;
 
 procedure TAutoProbe.ReceiveGuid(const aValue: IIntEvent);
 begin
+  Inc(GuidHits);
   GuidValue := aValue.GetValue;
 end;
 
@@ -179,6 +200,160 @@ begin
     CheckEquals(2, lCount);
     CheckEquals(7, lTarget.Order);
   finally
+    lManual := nil;
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestAutoAdmission.FailureStillDrains;
+var
+  lBus: ImaxBus;
+  lTarget: TAutoProbe;
+  lPrevious, lPolicy: TmaxQueuePolicy;
+  lErrors, i: Integer;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := maxBusObj(lBus).GetPolicyFor<Integer>;
+  lTarget := TAutoProbe.Create;
+  try
+    AutoSubscribe(lTarget);
+    lTarget.Reenter := True;
+    lPolicy := Default(TmaxQueuePolicy);
+    for i := 0 to 1 do
+    begin
+      lPolicy.MaxDepth := i;
+      maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
+      lTarget.Order := 0;
+      lErrors := 0;
+      try
+        maxBusObj(lBus).Post<Integer>(1);
+      except
+        on e: EmaxDispatchError do
+          lErrors := e.Inner.Count;
+      end;
+      CheckEquals(1, lErrors);
+      CheckEquals(12, lTarget.Order);
+      CheckEquals(i + 1, maxBusObj(lBus).GetStatsFor<Integer>.ExceptionsTotal);
+    end;
+  finally
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+    maxBusObj(lBus).SetPolicyFor<Integer>(lPrevious);
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestAutoAdmission.OtherFamiliesRejectTogether;
+const
+  cName = 'auto.admission';
+var
+  lBus: ImaxBus;
+  lTarget: TAutoProbe;
+  lPolicy, lOldNamed, lOldGuid: TmaxQueuePolicy;
+  s1, s2: ImaxSubscription;
+  lNamed, lGuid: Integer;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lNamed := 0;
+  lGuid := 0;
+  lOldNamed := maxBusObj(lBus).GetPolicyNamed(cName);
+  lOldGuid := maxBusObj(lBus).GetPolicyGuidOf<IIntEvent>;
+  lTarget := TAutoProbe.Create;
+  try
+    AutoSubscribe(lTarget);
+    s1 := maxBusObj(lBus).SubscribeNamedOf<Integer>(cName,
+      procedure(const aValue: Integer)
+      begin
+        lNamed := lNamed * 10 + aValue;
+        if aValue = 1 then
+        begin
+          maxBusObj(lBus).PostNamedOf<Integer>(cName, 2);
+          maxBusObj(lBus).PostNamedOf<Integer>(cName, 3);
+        end;
+      end);
+    s2 := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+      procedure(const aValue: IIntEvent)
+      begin
+        lGuid := lGuid * 10 + aValue.GetValue;
+        if aValue.GetValue = 1 then
+        begin
+          maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(2));
+          maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(3));
+        end;
+      end);
+    lPolicy := Default(TmaxQueuePolicy);
+    lPolicy.MaxDepth := 1;
+    lPolicy.Overflow := DropNewest;
+    maxBusObj(lBus).SetPolicyNamed(cName, lPolicy);
+    maxBusObj(lBus).SetPolicyGuidOf<IIntEvent>(lPolicy);
+    maxBusObj(lBus).PostNamedOf<Integer>(cName, 1);
+    maxBusObj(lBus).PostGuidOf<IIntEvent>(TIntEvent.Create(1));
+    CheckEquals(12, lNamed);
+    CheckEquals(12, lGuid);
+    CheckEquals(2, lTarget.NamedHits);
+    CheckEquals(2, lTarget.GuidHits);
+    CheckEquals(2, lTarget.NamedValue);
+    CheckEquals(2, lTarget.GuidValue);
+  finally
+    s1 := nil;
+    s2 := nil;
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+    maxBusObj(lBus).SetPolicyNamed(cName, lOldNamed);
+    maxBusObj(lBus).SetPolicyGuidOf<IIntEvent>(lOldGuid);
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestAutoAdmission.StrictRejectionKeepsManualFailure;
+var
+  lBus: ImaxBus;
+  lTarget: TMainProbe;
+  lManual: ImaxSubscription;
+  lThread: TThread;
+  lErrors: Integer;
+  lPrevious: TmaxMainThreadPolicy;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := gMainThreadPolicy;
+  lTarget := TMainProbe.Create;
+  lErrors := 0;
+  try
+    maxSetMainThreadPolicy(Strict);
+    AutoSubscribe(lTarget);
+    lManual := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        raise Exception.Create('manual');
+      end);
+    lThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        try
+          maxBusObj(lBus).Post<Integer>(1);
+        except
+          on e: EmaxDispatchError do
+            if (Length(e.Details) = 2) and (e.Details[0].ExceptionMessage = 'manual') and
+              (e.Details[1].ExceptionClassName = 'EmaxMainThreadRequired') then
+              lErrors := e.Inner.Count;
+        end;
+      end);
+    lThread.FreeOnTerminate := False;
+    try
+      lThread.Start;
+      lThread.WaitFor;
+      Check(lThread.FatalException = nil, 'Manual failure lost to strict rejection');
+      CheckEquals(2, lErrors);
+    finally
+      lThread.Free;
+    end;
+  finally
+    maxSetMainThreadPolicy(lPrevious);
     lManual := nil;
     AutoUnsubscribe(lTarget);
     lTarget.Free;

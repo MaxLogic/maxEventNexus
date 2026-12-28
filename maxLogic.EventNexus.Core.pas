@@ -620,7 +620,7 @@ type
             out aHasInline, aHasDeferred: boolean);
           function DeliveryRunsInline(aDelivery: TmaxDelivery): boolean;
           class function HasLiveTypedSubscribers<t>(const aTopic: TTypedTopic<t>): boolean; static;
-          procedure DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
+          procedure DispatchAutoBridge<t>(const aTopic: TmaxString; aOwner: TmaxTopicBase; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
             const aEvent: t; aOffset: Integer; var aDispatch: TTypedDispatch);
           procedure DispatchTypedSubscribers<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
             const aSubs: TArray<TTypedSubscriber<t>>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>;
@@ -4024,7 +4024,7 @@ begin
     Dispatch(aTopic, aSnapshot.Mode, lScheduled, nil);
 end;
 
-procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
+procedure TmaxBus.DispatchAutoBridge<t>(const aTopic: TmaxString; aOwner: TmaxTopicBase; const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
   const aEvent: t; aOffset: Integer; var aDispatch: TTypedDispatch);
 var
   lIdx: Integer;
@@ -4052,7 +4052,8 @@ begin
     except
       on e: Exception do
       begin
-        if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
+        aOwner.AddException;
+        if aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired) and (aDispatch.Errors = nil) then
           raise;
         AddDispatchError(DispatchErrorDetail(aTopic, aSnapshots[lIdx].Mode, aSnapshots[lIdx].Token, TmaxDispatchSubscriberKind.Exact, aOffset + lIdx, e),
           aDispatch.Errors, aDispatch.Details);
@@ -4308,7 +4309,7 @@ begin
   if lHasDeferred then
     CollectDeferred<t>(aTopicName, aTopic, aSubs, aValue, lDispatch);
   if Length(aAutoSubs) <> 0 then
-    DispatchAutoBridge<t>(aTopicName, aAutoSubs, aValue, Length(aSubs), lDispatch);
+    DispatchAutoBridge<t>(aTopicName, aTopic, aAutoSubs, aValue, Length(aSubs), lDispatch);
   if lDispatch.Delivered > 0 then
     aTopic.AddDelivered(lDispatch.Delivered);
   aMailboxAccepted := lDispatch.MailboxAccepted;
