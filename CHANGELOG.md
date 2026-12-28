@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Release scheduler benchmark buses and join metric readers before freeing each run's state, including failure paths. (NEXUS-1196)
 - Reduce first-post costs for many names by copying only the affected metrics bucket and its directory. (NEXUS-1191)
 - Route named posts once and report the actual queue admission result. Avoid copying obviously different prefixes and allocating result arrays on wildcard misses. (NEXUS-1190)
 - Pin benchmark peer sources in the setup guide and diagnose missing comparison units before compiling. (NEXUS-1189)

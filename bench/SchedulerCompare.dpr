@@ -651,6 +651,28 @@ begin
   Result := StringReplace(aText, ',', ';', [rfReplaceAll]);
 end;
 
+function StopReaders(aStop: TEvent; var aTasks: TArray<IFuture<Int64>>): Int64;
+var
+  i: Integer;
+  lFailure: string;
+begin
+  Result := 0;
+  aStop.SetEvent;
+  for i := 0 to High(aTasks) do
+    if aTasks[i] <> nil then
+    begin
+      try
+        Inc(Result, aTasks[i].Value);
+      except
+        on e: Exception do
+          lFailure := lFailure + e.ClassName + ': ' + e.Message + sLineBreak;
+      end;
+    end;
+  aTasks := nil;
+  if lFailure <> '' then
+    raise Exception.Create(lFailure);
+end;
+
 procedure BenchmarkScheduler(const aEntry: TSchedulerEntry; const aCfg: TBenchmarkConfig; out aSamples: TArray<TRunSample>);
 var
   lRun: Integer;
@@ -678,14 +700,17 @@ begin
   for lRun := 0 to aCfg.Runs - 1 do
   begin
     lScheduler := aEntry.Factory;
-    lBusObj := TmaxBus.Create(lScheduler);
-    lDone := TEvent.Create(nil, True, False, '');
-    lStopReaders := TEvent.Create(nil, True, False, '');
-    lRemainingLock := TCriticalSection.Create;
-    lMetricReads := 0;
+    lBusObj := nil;
+    lDone := nil;
+    lStopReaders := nil;
+    lRemainingLock := nil;
     lPhase := 'setup';
     try
       try
+        lBusObj := TmaxBus.Create(lScheduler);
+        lDone := TEvent.Create(nil, True, False, '');
+        lStopReaders := TEvent.Create(nil, True, False, '');
+        lRemainingLock := TCriticalSection.Create;
         if aCfg.QueueMaxDepth > 0 then
         begin
           lPolicy.MaxDepth := aCfg.QueueMaxDepth;
@@ -769,19 +794,15 @@ begin
         end;
 
         lPhase := 'wait-drain';
-        if (lRemaining > 0) and (not WaitForSignal(lDone, 60000)) then
+        if not WaitForSignal(lDone, 60000) then
           raise Exception.CreateFmt('%s failed to drain queue on run %d', [aEntry.Name, lRun + 1]);
 
         lWatch.Stop;
         lElapsedUs := ElapsedUs(lWatch);
         lDelivered := lTotalExpected;
 
-        lStopReaders.SetEvent;
-        for lI := 0 to High(lReaderTasks) do
-        begin
-          if lReaderTasks[lI] <> nil then
-            Inc(lMetricReads, lReaderTasks[lI].Value);
-        end;
+        lPhase := 'join-readers';
+        lMetricReads := StopReaders(lStopReaders, lReaderTasks);
 
         aSamples[lRun].ElapsedUs := lElapsedUs;
         aSamples[lRun].ThroughputPerSec := (lDelivered * 1000000) div lElapsedUs;
@@ -796,12 +817,18 @@ begin
             [aEntry.Name, lRun + 1, lPhase, E.ClassName, E.Message]);
       end;
     finally
-      lStopReaders.Free;
-      lRemainingLock.Free;
-      lDone.Free;
-      lScheduler := nil;
-      SetLength(lSubs, 0);
-      SetLength(lReaderTasks, 0);
+      try
+        if Length(lReaderTasks) <> 0 then
+          StopReaders(lStopReaders, lReaderTasks);
+      finally
+        SetLength(lSubs, 0);
+        // Manual bus destruction waits for admitted handlers before we free their state.
+        lBusObj.Free;
+        lScheduler := nil;
+        lStopReaders.Free;
+        lRemainingLock.Free;
+        lDone.Free;
+      end;
     end;
   end;
 end;
