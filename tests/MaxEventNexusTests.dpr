@@ -37,6 +37,7 @@ uses
   MaxEventNexus.InvocationTrace.Tests in 'src\MaxEventNexus.InvocationTrace.Tests.pas',
   MaxEventNexus.WildcardFault.Tests in 'src\MaxEventNexus.WildcardFault.Tests.pas',
   MaxEventNexus.WeakDispatch.Tests in 'src\MaxEventNexus.WeakDispatch.Tests.pas',
+  MaxEventNexus.BusLifetime.Tests in 'src\MaxEventNexus.BusLifetime.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

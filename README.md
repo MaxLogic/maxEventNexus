@@ -137,6 +137,20 @@ Delphi does not allow generic methods on interfaces (`E2535`), so the public API
 - `TmaxBus` exposes generic typed/named/GUID methods.
 - Typed bridge `maxBusObj(...)` gives access to `TmaxBus` when we start from an interface.
 
+### Isolated bus lifetime
+
+Keep an `ImaxBus` reference while calling the bus or using its `maxBusObj` bridge.
+Pending scheduler and mailbox entries do not keep an isolated bus alive. When
+destruction starts, subscription handles become inactive, delayed handles stop
+being pending and queued callbacks are skipped. The scheduler or mailbox releases
+the captured payload when it discards or processes the entry. Use `Clear` first
+to purge pending mailbox items immediately.
+
+An admitted asynchronous or mailbox callback holds the interface-owned bus
+through completion. For a manually owned `TmaxBus`, call `Free` from outside
+its callbacks after callers have stopped. It waits for admitted work. Avoid
+capturing a strong reference to the bus in its own subscriptions.
+
 ### Interface-first example (named topic)
 
 ```pascal

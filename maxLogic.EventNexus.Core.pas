@@ -209,8 +209,16 @@ procedure AutoSubscribe(const aInstance: TObject);
 procedure AutoUnsubscribe(const aInstance: TObject);
 
 type
+  ImaxBusLifetime = interface
+    function TryEnter(out aPin: ImaxBus): Boolean;
+    procedure Leave(const aPin: ImaxBus);
+    function Attached: Boolean;
+    procedure Close;
+  end;
+
   TmaxTopicBase = class(TmaxMonitorObject)
   private
+    fLifetime: ImaxBusLifetime;
     function WaitUntilDeadlineLocked: Boolean;
     function AdmitQueuedItemLocked: Boolean;
     function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
@@ -454,6 +462,7 @@ type
       fGeneration: Int64;
       fHandler: TmaxProcOf<T>;
       fOwner: TObject;
+      fLifetime: ImaxBusLifetime;
       fState: ImaxSubscriptionState;
       fToken: TmaxSubscriptionToken;
       fTopic: TTypedTopic<T>;
@@ -549,6 +558,7 @@ type
       end;
   private
     fAsync: IEventNexusScheduler;
+    fLifetime: ImaxBusLifetime;
 	    fTypedLock: TmaxMonitorObject;
 	    fNamedLock: TmaxMonitorObject;
 	    fNamedTypedLock: TmaxMonitorObject;
@@ -589,6 +599,8 @@ type
         fGuidHotKey: TGuid;
         fGuidHotTopic: TmaxTopicBase;
 			    fMainThreadId: TThreadID;
+    function PinOwner(out aPin: ImaxBus): Boolean;
+    function Guarded(const aHandler: TmaxProc): TmaxProc;
     class function DispatchErrorDetail(const aTopic: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
       aSubscriberKind: TmaxDispatchSubscriberKind; aSubscriberIndex: Integer; const aException: Exception): TmaxDispatchErrorDetail; static;
     class procedure AddDispatchError(const aDetail: TmaxDispatchErrorDetail; var aErrors: TmaxExceptionList;
@@ -597,8 +609,8 @@ type
       const aHandler, aOnException: TmaxProc);
     class procedure InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
       const aHandler, aOnException: TmaxProc; aDeferred: Boolean); static;
-    class function DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
-      const aHandler, aOnException: TmaxProc): TmaxProc; static;
+    function DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+      const aHandler, aOnException: TmaxProc): TmaxProc;
 			    class function WildcardPrefixMatches(const aPrefix: TmaxString; const aName: TmaxString): boolean; static;
 			    class function TryParseWildcardPattern(const aPattern: TmaxString; out aPrefix: TmaxString): boolean; static;
 			    class procedure MergeDispatchError(const aSource: EmaxDispatchError; var aErrors: TmaxExceptionList;
@@ -803,6 +815,7 @@ type
   public
     function GetSelf: TObject;
     constructor Create(const aAsync: IEventNexusScheduler);
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
     procedure Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc; const aOnException: TmaxProc = nil); reintroduce;
   end;
@@ -835,6 +848,7 @@ type
     fGeneration: Int64;
     fHandler: TmaxProc;
     fOwner: TObject;
+    fLifetime: ImaxBusLifetime;
     fState: ImaxSubscriptionState;
     fToken: TmaxSubscriptionToken;
     fTopic: TNamedTopic;
@@ -848,6 +862,7 @@ type
   TmaxSubscriptionBase = class(TInterfacedObject, ImaxSubscription)
   protected
     fDetached: Integer;
+    fLifetime: ImaxBusLifetime;
     fState: ImaxSubscriptionState;
     procedure Detach; virtual; abstract;
   public
@@ -897,6 +912,7 @@ type
   TmaxDelayedPostHandle = class(TInterfacedObject, ImaxDelayedPost)
   private
     fBus: TmaxBus;
+    fLifetime: ImaxBusLifetime;
     fEpoch: Int64;
     // 0 = pending, 1 = consumed (canceled, executed, or dropped)
     fState: integer;
@@ -945,6 +961,18 @@ var
 
 
 type
+  TBusLifetime = class(TInterfacedObject, ImaxBusLifetime)
+  private
+    fOwner: TmaxBus;
+    fManualUsers: Integer;
+  public
+    constructor Create(aOwner: TmaxBus);
+    function TryEnter(out aPin: ImaxBus): Boolean;
+    procedure Leave(const aPin: ImaxBus);
+    function Attached: Boolean;
+    procedure Close;
+  end;
+
   PDelphiWeakState = ^TDelphiWeakState;
   TDelphiWeakState = record
     Generation: integer;
@@ -3179,12 +3207,22 @@ begin
 end;
 
 procedure TmaxSubscriptionBase.Unsubscribe;
+var
+  lPin: ImaxBus;
 begin
   if fState = nil then
     Exit;
   fState.Deactivate;
-  if TInterlocked.Exchange(fDetached, 1) = 0 then
+  if TInterlocked.Exchange(fDetached, 1) <> 0 then
+    Exit;
+  if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
+    Exit;
+  try
     Detach;
+  finally
+    if fLifetime <> nil then
+      fLifetime.Leave(lPin);
+  end;
 end;
 
 function TmaxSubscriptionBase.WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean;
@@ -3195,7 +3233,7 @@ end;
 
 function TmaxSubscriptionBase.IsActive: boolean;
 begin
-  Result := fState.IsActive;
+  Result := fState.IsActive and ((fLifetime = nil) or fLifetime.Attached);
 end;
 
 { TmaxTypedSubscription<T> }
@@ -3203,6 +3241,7 @@ end;
 constructor TmaxTypedSubscription<t>.Create(aTopic: TTypedTopic<t>; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
 begin
   inherited Create(aState);
+  fLifetime := aTopic.fLifetime;
   fTopic := aTopic;
   fToken := aToken;
 end;
@@ -3217,6 +3256,7 @@ end;
 constructor TmaxNamedSubscription.Create(aTopic: TNamedTopic; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
 begin
   inherited Create(aState);
+  fLifetime := aTopic.fLifetime;
   fTopic := aTopic;
   fToken := aToken;
 end;
@@ -3232,6 +3272,7 @@ constructor TmaxNamedWildcardSubscription.Create(const aBus: TmaxBus; aToken: Tm
   const aState: ImaxSubscriptionState);
 begin
   inherited Create(aState);
+  fLifetime := aBus.fLifetime;
   fBus := aBus;
   fToken := aToken;
 end;
@@ -3247,6 +3288,7 @@ constructor TmaxAutoBridgeSubscription.Create(const aBus: TmaxBus; aToken: TmaxS
   const aState: ImaxSubscriptionState);
 begin
   inherited Create(aState);
+  fLifetime := aBus.fLifetime;
   fBus := aBus;
   fToken := aToken;
 end;
@@ -3262,14 +3304,26 @@ constructor TmaxDelayedPostHandle.Create(const aBus: TmaxBus; aEpoch: Int64);
 begin
   inherited Create;
   fBus := aBus;
+  fLifetime := aBus.fLifetime;
   fEpoch := aEpoch;
   fState := 0;
 end;
 
 procedure TmaxDelayedPostHandle.SyncEpoch;
+var
+  lPin: ImaxBus;
 begin
-  if (fBus <> nil) and (TInterlocked.CompareExchange(fBus.fDelayedPostEpoch, 0, 0) <> fEpoch) then
+  if not fLifetime.TryEnter(lPin) then
+  begin
     TInterlocked.CompareExchange(fState, 1, 0);
+    Exit;
+  end;
+  try
+    if TInterlocked.CompareExchange(fBus.fDelayedPostEpoch, 0, 0) <> fEpoch then
+      TInterlocked.CompareExchange(fState, 1, 0);
+  finally
+    fLifetime.Leave(lPin);
+  end;
 end;
 
 function TmaxDelayedPostHandle.Cancel: boolean;
@@ -3459,6 +3513,7 @@ begin
   fGeneration := aGeneration;
   fHandler := aHandler;
   fOwner := aOwner;
+  fLifetime := aTopic.fLifetime;
   fState := aState;
   fToken := aToken;
   fTopic := aTopic;
@@ -3472,36 +3527,42 @@ end;
 
 function TMailboxTypedDispatchItem<T>.Invoke: Boolean;
 var
+  lPin: ImaxBus;
   lFrame: TmaxInvocation;
   lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
-  if not fState.TryEnter(lFrame) then
+  if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
     Exit;
-
   try
+    if not fState.TryEnter(lFrame) then
+      Exit;
     try
-      lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
-      fHandler(fValue);
-      lTrace.Finish;
-      fTopic.AddDelivered(1);
-      Result := True;
-    except
-      on e: Exception do
-      begin
-        lTrace.Finish(e);
-        fTopic.AddException;
-        if (e is EAccessViolation) or (e is EInvalidPointer) then
+      try
+        lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
+        fHandler(fValue);
+        lTrace.Finish;
+        fTopic.AddDelivered(1);
+        Result := True;
+      except
+        on e: Exception do
         begin
-          fTopic.RemoveByToken(fToken);
-          Exit(False);
+          lTrace.Finish(e);
+          fTopic.AddException;
+          if (e is EAccessViolation) or (e is EInvalidPointer) then
+          begin
+            fTopic.RemoveByToken(fToken);
+            Exit(False);
+          end;
+          raise;
         end;
-        raise;
       end;
+    finally
+      fState.Leave;
     end;
   finally
-    if fState <> nil then
-      fState.Leave;
+    if fLifetime <> nil then
+      fLifetime.Leave(lPin);
   end;
 end;
 
@@ -3514,6 +3575,7 @@ begin
   fGeneration := aGeneration;
   fHandler := aHandler;
   fOwner := aOwner;
+  fLifetime := aTopic.fLifetime;
   fState := aState;
   fToken := aToken;
   fTopic := aTopic;
@@ -3526,36 +3588,42 @@ end;
 
 function TMailboxNamedDispatchItem.Invoke: Boolean;
 var
+  lPin: ImaxBus;
   lFrame: TmaxInvocation;
   lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
-  if not fState.TryEnter(lFrame) then
+  if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
     Exit;
-
   try
+    if not fState.TryEnter(lFrame) then
+      Exit;
     try
-      lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
-      fHandler();
-      lTrace.Finish;
-      fTopic.AddDelivered(1);
-      Result := True;
-    except
-      on e: Exception do
-      begin
-        lTrace.Finish(e);
-        fTopic.AddException;
-        if (e is EAccessViolation) or (e is EInvalidPointer) then
+      try
+        lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
+        fHandler();
+        lTrace.Finish;
+        fTopic.AddDelivered(1);
+        Result := True;
+      except
+        on e: Exception do
         begin
-          fTopic.RemoveByToken(fToken);
-          Exit(False);
+          lTrace.Finish(e);
+          fTopic.AddException;
+          if (e is EAccessViolation) or (e is EInvalidPointer) then
+          begin
+            fTopic.RemoveByToken(fToken);
+            Exit(False);
+          end;
+          raise;
         end;
-        raise;
       end;
+    finally
+      fState.Leave;
     end;
   finally
-    if fState <> nil then
-      fState.Leave;
+    if fLifetime <> nil then
+      fLifetime.Leave(lPin);
   end;
 end;
 
@@ -4512,7 +4580,7 @@ begin
           end;
         end);
     end;
-  RunCoalesceFlush(lScheduled, aWindowUs);
+  RunCoalesceFlush(Guarded(lScheduled), aWindowUs);
 end;
 
 procedure TmaxBus.PublishMetricTypedTopic(const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
@@ -4621,11 +4689,106 @@ begin
   end;
 end;
 
+{ TBusLifetime }
+
+constructor TBusLifetime.Create(aOwner: TmaxBus);
+begin
+  inherited Create;
+  fOwner := aOwner;
+end;
+
+function TmaxBus.PinOwner(out aPin: ImaxBus): Boolean;
+var
+  lCount: Integer;
+begin
+  // The lifetime monitor excludes teardown. A concurrent final _Release
+  // may already have reached zero, so never increment from zero.
+  aPin := nil;
+  repeat
+    lCount := TInterlocked.CompareExchange(fRefCount, 0, 0);
+    if lCount <= 0 then
+      Exit(lCount = 0);
+  until TInterlocked.CompareExchange(fRefCount, lCount + 1, lCount) = lCount;
+  aPin := Self;
+  TInterlocked.Decrement(fRefCount);
+  Result := True;
+end;
+
+function TBusLifetime.TryEnter(out aPin: ImaxBus): Boolean;
+begin
+  TMonitor.Enter(Self);
+  try
+    Result := (fOwner <> nil) and fOwner.PinOwner(aPin);
+    // A manually owned TmaxBus has no interface reference to retain.
+    if Result and (aPin = nil) then
+      Inc(fManualUsers);
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+procedure TBusLifetime.Leave(const aPin: ImaxBus);
+begin
+  if aPin <> nil then
+    Exit;
+  TMonitor.Enter(Self);
+  try
+    Dec(fManualUsers);
+    if fManualUsers = 0 then
+      TMonitor.PulseAll(Self);
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+function TBusLifetime.Attached: Boolean;
+begin
+  TMonitor.Enter(Self);
+  try
+    Result := fOwner <> nil;
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+procedure TBusLifetime.Close;
+begin
+  TMonitor.Enter(Self);
+  try
+    fOwner := nil;
+    while fManualUsers <> 0 do
+      TMonitor.Wait(Self, Cardinal(-1));
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+function TmaxBus.Guarded(const aHandler: TmaxProc): TmaxProc;
+var
+  lLifetime: ImaxBusLifetime;
+begin
+  lLifetime := fLifetime;
+  Result :=
+    procedure
+    var
+      lPin: ImaxBus;
+    begin
+      if not lLifetime.TryEnter(lPin) then
+        Exit;
+      try
+        aHandler();
+      finally
+        lLifetime.Leave(lPin);
+      end;
+    end;
+end;
+
 { TmaxBus }
 
 constructor TmaxBus.Create(const aAsync: IEventNexusScheduler);
 begin
   inherited Create;
+  fLifetime := TBusLifetime.Create(Self);
   fAsync := aAsync;
   fTypedLock := TmaxMonitorObject.Create;
   fNamedLock := TmaxMonitorObject.Create;
@@ -4687,6 +4850,7 @@ begin
     lSlice := Integer(aDelayMs);
     lCallback := aInvoke;
   end;
+  lCallback := Guarded(lCallback);
   try
     Scheduler.RunDelayed(lCallback, lSlice * 1000);
   except
@@ -4744,6 +4908,13 @@ begin
   finally
     fConfigLock.EndWrite;
   end;
+end;
+
+procedure TmaxBus.BeforeDestruction;
+begin
+  inherited;
+  if fLifetime <> nil then
+    fLifetime.Close;
 end;
 
 destructor TmaxBus.Destroy;
@@ -4956,14 +5127,14 @@ begin
   end;
 end;
 
-class function TmaxBus.DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
+function TmaxBus.DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
   const aHandler, aOnException: TmaxProc): TmaxProc;
 begin
-  Result :=
+  Result := Guarded(
     procedure
     begin
       InvokeDelivery(aTopic, aDelivery, aHandler, aOnException, True);
-    end;
+    end);
 end;
 
 procedure TmaxBus.Dispatch(const aTopic: TmaxString; aDelivery: TmaxDelivery; const aHandler: TmaxProc;
@@ -5100,6 +5271,7 @@ end;
 
 procedure TmaxBus.ConfigureTopic(aTopic: TmaxTopicBase; const aSettings: TTopicSettings);
 begin
+  aTopic.fLifetime := fLifetime;
   aTopic.SetMetricName(aSettings.Metric);
   if aSettings.HasPolicy then
     aTopic.SetPolicy(aSettings.Policy)
@@ -6833,6 +7005,7 @@ begin
     if not fTyped.TryGetValue(lKey, lObj) then
     begin
       lTopic := TTypedTopic<t>.Create;
+      lTopic.fLifetime := fLifetime;
       lTopic.SetMetricName(lMetric);
       fTyped.Add(lKey, lTopic);
       lCreated := True;
@@ -6865,6 +7038,7 @@ begin
     if not fNamed.TryGetValue(lNameKey, lTopic) then
     begin
       lTopic := TNamedTopic.Create;
+      lTopic.fLifetime := fLifetime;
       TNamedTopic(lTopic).SetMetricName(lMetric);
       fNamed.Add(lNameKey, lTopic);
       lCreated := True;
@@ -6909,6 +7083,7 @@ begin
     if not fGuid.TryGetValue(lGuid, lObj) then
     begin
       lTopic := TTypedTopic<t>.Create;
+      lTopic.fLifetime := fLifetime;
       lTopic.SetMetricName(lMetric);
       fGuid.Add(lGuid, lTopic);
       lCreated := True;
