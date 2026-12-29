@@ -20,11 +20,13 @@ type
     procedure ProducersStayOrderedOnMaxAsync;
     procedure ProducersStayOrderedOnRawThread;
     procedure SubmissionFailureReachesThePoster;
+    procedure PartialRejectionReachesThePoster;
     procedure LongHandlerGivesUpItsWorker;
     procedure InlineSchedulerKeepsOrder;
     procedure MixedDeliveryKeepsPostOrder;
     procedure ClearReleasesWaitingPayloads;
     procedure BusReleaseStopsTheBacklog;
+    procedure BusReleaseStopsParallelLanes;
     procedure SchedulerSwapMovesTheBacklog;
     procedure UnsubscribeSkipsTheBacklog;
     procedure HandlerFailureKeepsTheLaneRunning;
@@ -39,6 +41,8 @@ type
     procedure ClearDuringDispatchKeepsTheRunningClosure;
     procedure SubscriberChurnLosesNothing;
     procedure NewAsyncSubscriberNeverRunsInline;
+    procedure EarlierAsyncSubscriberMissesNothing;
+    procedure ClearNeverReentersAHandler;
     procedure ClearChurnReleasesEverything;
   end;
 
@@ -51,6 +55,7 @@ type
   TInlineScheduler = class(TInterfacedObject, IEventNexusScheduler)
   public
     Failing: Boolean;
+    RejectNext: Integer;
     procedure RunAsync(const aProc: TmaxProc); virtual;
     procedure RunDelayed(const aProc: TmaxProc; aDelayUs: Integer);
     procedure RunOnMain(const aProc: TmaxProc);
@@ -69,7 +74,8 @@ end;
 
 procedure TInlineScheduler.RunAsync(const aProc: TmaxProc);
 begin
-  if Failing then
+  Dec(RejectNext);
+  if Failing or (RejectNext >= 0) then
     raise EInvalidOpException.Create('scheduler rejected the work');
   aProc();
 end;
@@ -95,6 +101,17 @@ var
 begin
   for i := aFirst to aLast do
     maxBusObj(aBus).Post<Integer>(i);
+end;
+
+function CountPostErrors(const aBus: ImaxBus): Integer;
+begin
+  Result := 0;
+  try
+    PostRange(aBus, 1, 1);
+  except
+    on e: EmaxDispatchError do
+      Result := Length(e.Details);
+  end;
 end;
 
 procedure PostPayload(const aBus: ImaxBus; var aReleased: Integer);
@@ -166,7 +183,7 @@ procedure TTestAsyncLane.OneScheduledTaskDrainsTheBacklog;
 const
   cPosts = 100;
 var
-  i, lEvent: Integer;
+  i, lEvent, lSteps: Integer;
   lBus: ImaxBus;
   lHeld: THeldScheduler;
   lSeen: TList<Integer>;
@@ -184,8 +201,15 @@ begin
           lSeen.Add(aValue * 10 + aIndex);
         end), TmaxDelivery.Async);
     PostRange(lBus, 0, cPosts - 1);
-    CheckEquals(1, lHeld.Queue.Count, 'One task must serve the whole backlog');
-    lHeld.Drain;
+    CheckEquals(1, lHeld.Queue.Count);
+    lSteps := 0;
+    while lHeld.Queue.Count > 0 do
+    begin
+      lHeld.Step;
+      Inc(lSteps);
+    end;
+    // A busy machine can use up a few time slices.
+    Check(lSteps < cPosts div 4, Format('%d tasks served the backlog', [lSteps]));
     CheckEquals(cPosts * Length(lSubs), lSeen.Count);
     for lEvent := 0 to cPosts - 1 do
       for i := 0 to High(lSubs) do
@@ -265,11 +289,10 @@ end;
 procedure TTestAsyncLane.SubmissionFailureReachesThePoster;
 var
   lBus: ImaxBus;
-  lDetails, lHits: Integer;
+  lHits: Integer;
   lScheduler: TInlineScheduler;
   lSubs: array[1..2] of ImaxSubscription;
 begin
-  lDetails := 0;
   lHits := 0;
   lScheduler := TInlineScheduler.Create;
   lBus := TmaxBus.Create(lScheduler);
@@ -284,17 +307,46 @@ begin
       Inc(lHits);
     end, TmaxDelivery.Async);
   lScheduler.Failing := True;
-  try
-    PostRange(lBus, 1, 1);
-  except
-    on e: EmaxDispatchError do
-      lDetails := Length(e.Details);
-  end;
-  CheckEquals(2, lDetails, 'Each undelivered subscriber needs its own error');
+  CheckEquals(2, CountPostErrors(lBus), 'Each undelivered subscriber needs its own error');
   CheckEquals(0, lHits);
   lScheduler.Failing := False;
   PostRange(lBus, 2, 2);
   CheckEquals(2, lHits, 'A rejected post must not block the topic');
+end;
+
+procedure TTestAsyncLane.PartialRejectionReachesThePoster;
+var
+  i, lAsyncErrors, lHits, lRejected: Integer;
+  lBus: ImaxBus;
+  lScheduler: TInlineScheduler;
+  lSubs: array[0..2] of ImaxSubscription;
+begin
+  lAsyncErrors := 0;
+  lScheduler := TInlineScheduler.Create;
+  lBus := TmaxBus.Create(lScheduler);
+  for i := 0 to High(lSubs) do
+    lSubs[i] := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits);
+      end, TmaxDelivery.Async);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      Inc(lAsyncErrors);
+    end);
+  try
+    for lRejected := 1 to 3 do
+    begin
+      lHits := 0;
+      lScheduler.RejectNext := lRejected;
+      CheckEquals(lRejected, CountPostErrors(lBus), 'The poster must see every rejection');
+      CheckEquals(3 - lRejected, lHits, 'Later subscribers must still run');
+    end;
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+  CheckEquals(0, lAsyncErrors);
 end;
 
 procedure TTestAsyncLane.LongHandlerGivesUpItsWorker;
@@ -445,6 +497,48 @@ begin
     Check(CountReached(lReleased, 50), 'An abandoned bus must release its backlog');
     CheckEquals(1, lHits);
     Check(lSub.WaitAndUnsubscribe(cWaitMs));
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.BusReleaseStopsParallelLanes;
+var
+  i, lHits, lReleased: Integer;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lSubs: array[1..2] of ImaxSubscription;
+begin
+  lHits := 0;
+  lReleased := 0;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+    lSubs[1] := maxBusObj(lBus).Subscribe<IInterface>(
+      procedure(const aValue: IInterface)
+      begin
+        TInterlocked.Increment(lHits);
+        lGate.Release.WaitFor(cWaitMs);
+      end, TmaxDelivery.Async);
+    lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        TInterlocked.Increment(lHits);
+        lGate.Release.WaitFor(cWaitMs);
+      end, TmaxDelivery.Async);
+    try
+      for i := 1 to 2000 do
+        PostPayload(lBus, lReleased);
+      PostRange(lBus, 1, 2000);
+      Check(CountReached(lHits, 2), 'Both topics must be running');
+      lBus := nil;
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(CountReached(lReleased, 2000));
+    Check(lSubs[1].WaitAndUnsubscribe(cWaitMs));
+    Check(lSubs[2].WaitAndUnsubscribe(cWaitMs));
+    CheckEquals(2, lHits, 'One running topic must not keep the backlog of another alive');
   finally
     lGate.Free;
   end;
@@ -798,34 +892,168 @@ begin
   lKeep.Unsubscribe;
 end;
 
+// A handler records the first event it saw.
+function FirstEventHandler(var aFirst: Integer): TmaxProcOf<Integer>;
+var
+  lFirst: PInteger;
+begin
+  lFirst := @aFirst;
+  Result :=
+    procedure(const aValue: Integer)
+    begin
+      TInterlocked.CompareExchange(lFirst^, aValue, 0);
+    end;
+end;
+
+procedure TTestTopicClaim.EarlierAsyncSubscriberMissesNothing;
+const
+  cRounds = 20000;
+var
+  i, lBad, lBusy: Integer;
+  lBus: ImaxBus;
+  lFirst: array[1..2] of Integer;
+  lKeep: ImaxSubscription;
+  lSubs: array[1..2] of ImaxSubscription;
+  lWorkers: TObjectList<TThread>;
+begin
+  lBad := 0;
+  lBusy := 1;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  lKeep := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end);
+  lWorkers := StartWorkers(1,
+    procedure(aProducer: Integer)
+    var
+      lId: Integer;
+    begin
+      lId := 0;
+      while TInterlocked.CompareExchange(lBusy, 0, 0) <> 0 do
+      begin
+        Inc(lId);
+        PostRange(lBus, lId, lId);
+      end;
+    end);
+  try
+    for i := 1 to cRounds do
+    begin
+      lFirst[1] := 0;
+      lFirst[2] := 0;
+      lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(FirstEventHandler(lFirst[1]), TmaxDelivery.Async);
+      lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(FirstEventHandler(lFirst[2]));
+      while (TInterlocked.CompareExchange(lFirst[1], 0, 0) = 0) or (TInterlocked.CompareExchange(lFirst[2], 0, 0) = 0) do
+        TThread.Yield;
+      if lFirst[1] > lFirst[2] then
+        Inc(lBad);
+      lSubs[1].WaitAndUnsubscribe(cWaitMs);
+      lSubs[2].WaitAndUnsubscribe(cWaitMs);
+    end;
+  finally
+    TInterlocked.Exchange(lBusy, 0);
+    FinishWorkers(lWorkers);
+  end;
+  CheckEquals(0, lBad, 'A later subscriber got an event that an earlier one missed');
+  lKeep.Unsubscribe;
+end;
+
+function CountingHandler(var aHits: Integer): TmaxProcOf<IInterface>;
+var
+  lHits: PInteger;
+begin
+  lHits := @aHits;
+  Result :=
+    procedure(const aValue: IInterface)
+    begin
+      TInterlocked.Increment(lHits^);
+    end;
+end;
+
+// Every subscription counts its own callers.
+function ExclusiveHandler(var aBad, aHits: Integer): TmaxProcOf<Integer>;
+var
+  lBad, lHits: PInteger;
+  lInside: Integer;
+begin
+  lBad := @aBad;
+  lHits := @aHits;
+  lInside := 0;
+  Result :=
+    procedure(const aValue: Integer)
+    begin
+      if TInterlocked.Increment(lInside) <> 1 then
+        TInterlocked.Increment(lBad^);
+      TThread.SpinWait(20);
+      TInterlocked.Increment(lHits^);
+      TInterlocked.Decrement(lInside);
+    end;
+end;
+
+function SubscribeExclusive(const aBus: ImaxBus; aCount: Integer; var aBad, aHits: Integer): TArray<ImaxSubscription>;
+var
+  i: Integer;
+begin
+  SetLength(Result, aCount);
+  for i := 0 to High(Result) do
+    Result[i] := maxBusObj(aBus).Subscribe<Integer>(ExclusiveHandler(aBad, aHits));
+end;
+
+procedure TTestTopicClaim.ClearNeverReentersAHandler;
+const
+  cRounds = 20000;
+  cSubscribers = 16;
+var
+  i, lBad, lBusy, lHits: Integer;
+  lBus: ImaxBus;
+  lSubs: TArray<ImaxSubscription>;
+  lWorkers: TObjectList<TThread>;
+begin
+  lBad := 0;
+  lBusy := 1;
+  lHits := 0;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  lWorkers := StartWorkers(3,
+    procedure(aProducer: Integer)
+    begin
+      while TInterlocked.CompareExchange(lBusy, 0, 0) <> 0 do
+        PostRange(lBus, 1, 100);
+    end);
+  try
+    for i := 1 to cRounds do
+    begin
+      TInterlocked.Exchange(lHits, 0);
+      lSubs := SubscribeExclusive(lBus, cSubscribers, lBad, lHits);
+      while TInterlocked.CompareExchange(lHits, 0, 0) = 0 do
+        TThread.SpinWait(5);
+      lBus.Clear;
+    end;
+  finally
+    TInterlocked.Exchange(lBusy, 0);
+    FinishWorkers(lWorkers);
+  end;
+  CheckEquals(0, lBad, 'Clear let a second thread into a running handler');
+end;
+
 procedure TTestTopicClaim.ClearChurnReleasesEverything;
 const
   cPosts = 20000;
   cProducers = 3;
 var
   lBus: ImaxBus;
-  lBusy, lCreated, lFresh, lReleased: Integer;
+  lBusy, lCreated, lHits, lReleased, lStart: Integer;
+  lSubs: array[1..2] of ImaxSubscription;
   lWorkers: TObjectList<TThread>;
 
   procedure Resubscribe;
   begin
-    // The bus keeps these subscriptions until the next Clear.
-    maxBusObj(lBus).Subscribe<IInterface>(
-      procedure(const aValue: IInterface)
-      begin
-        TThread.SpinWait(5);
-      end);
-    maxBusObj(lBus).Subscribe<IInterface>(
-      procedure(const aValue: IInterface)
-      begin
-        TThread.SpinWait(5);
-      end, TmaxDelivery.Async);
+    lSubs[1] := maxBusObj(lBus).Subscribe<IInterface>(CountingHandler(lHits));
+    lSubs[2] := maxBusObj(lBus).Subscribe<IInterface>(CountingHandler(lHits), TmaxDelivery.Async);
   end;
 
 begin
   lBusy := cProducers;
   lCreated := cPosts * cProducers;
-  lFresh := 0;
+  lHits := 0;
   lReleased := 0;
   lBus := TmaxBus.Create(CreateTTaskScheduler);
   Resubscribe;
@@ -844,6 +1072,9 @@ begin
   try
     while TInterlocked.CompareExchange(lBusy, 0, 0) <> 0 do
     begin
+      lStart := TInterlocked.CompareExchange(lHits, 0, 0);
+      while (TInterlocked.CompareExchange(lHits, 0, 0) = lStart) and (TInterlocked.CompareExchange(lBusy, 0, 0) <> 0) do
+        TThread.SpinWait(5);
       lBus.Clear;
       Resubscribe;
     end;
@@ -852,13 +1083,12 @@ begin
   end;
   lBus.Clear;
   Check(CountReached(lReleased, lCreated), 'Payloads leaked or were released twice');
-  maxBusObj(lBus).Subscribe<IInterface>(
-    procedure(const aValue: IInterface)
-    begin
-      TInterlocked.Increment(lFresh);
-    end, TmaxDelivery.Async);
+  Check(lHits > 0, 'The churn never delivered anything');
+  Resubscribe;
+  Check(lSubs[1].WaitAndUnsubscribe(cWaitMs));
+  lHits := 0;
   PostPayload(lBus, lReleased);
-  Check(CountReached(lFresh, 1), 'The topic must still work after repeated resets');
+  Check(CountReached(lHits, 1), 'The topic must still work after repeated resets');
   Check(CountReached(lReleased, lCreated + 1));
 end;
 

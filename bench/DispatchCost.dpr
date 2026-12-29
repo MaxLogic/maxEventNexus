@@ -49,7 +49,7 @@ type
     fKeep: TArray<IInterface>;
     fLatency: TArray<Int64>;
     fOptions: TOptions;
-    fPending: Integer;
+    fPending, fUnrecorded: Integer;
     fPost: TPostEvent;
     fReceivers: TArray<TReceiver>;
     procedure CheckSum(aExpected: Int64);
@@ -104,7 +104,8 @@ begin
   lIndex := TInterlocked.Decrement(gBench.fPending);
   if lIndex >= 0 then
     gBench.fLatency[lIndex] := lNow - aEvent.GetPostedAt;
-  if lIndex = 0 then
+  // Another callback may still be storing its sample, so count the finished ones separately.
+  if TInterlocked.Decrement(gBench.fUnrecorded) = 0 then
     gBench.fDone.SetEvent;
 end;
 
@@ -336,6 +337,7 @@ var
 begin
   fDone.ResetEvent;
   fPending := fOptions.Events * fOptions.Subscribers;
+  fUnrecorded := fPending;
   SetLength(fLatency, fPending);
   lGapTicks := fOptions.GapUs * TStopwatch.Frequency div 1000000;
   lWatch := TStopwatch.StartNew;
