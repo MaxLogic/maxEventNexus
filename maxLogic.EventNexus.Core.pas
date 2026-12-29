@@ -600,9 +600,9 @@ type
     class procedure AddDispatchError(const aDetail: TmaxDispatchErrorDetail; var aErrors: TmaxExceptionList;
       var aDetails: TArray<TmaxDispatchErrorDetail>); static;
     procedure DispatchSubscriber(const aTopic: TmaxString; aDelivery: TmaxDelivery;
-      const aHandler, aOnException: TmaxProc);
+      const aHandler, aOnException: TmaxProc; aReplayOwner: TmaxTopicBase = nil);
     class procedure InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
-      const aHandler, aOnException: TmaxProc; aDeferred: Boolean); static;
+      const aHandler, aOnException: TmaxProc; aContainFailure: Boolean); static;
     function DeferredDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
       const aHandler, aOnException: TmaxProc): TmaxProc;
 			    class function WildcardPrefixMatches(const aPrefix: TmaxString; const aName: TmaxString): boolean; static;
@@ -5153,7 +5153,7 @@ begin
 end;
 
 class procedure TmaxBus.InvokeDelivery(const aTopic: TmaxString; aDelivery: TmaxDelivery;
-  const aHandler, aOnException: TmaxProc; aDeferred: Boolean);
+  const aHandler, aOnException: TmaxProc; aContainFailure: Boolean);
 begin
   try
     aHandler();
@@ -5164,7 +5164,7 @@ begin
         aOnException();
       if aDelivery <> Posting then
         TmaxTopicBase.ReportAsyncError(aTopic, e);
-      if not aDeferred then
+      if not aContainFailure then
         raise;
     end;
   end;
@@ -5203,46 +5203,59 @@ begin
 end;
 
 procedure TmaxBus.DispatchSubscriber(const aTopic: TmaxString; aDelivery: TmaxDelivery;
-  const aHandler, aOnException: TmaxProc);
+  const aHandler, aOnException: TmaxProc; aReplayOwner: TmaxTopicBase);
 var
   lScheduler: IEventNexusScheduler;
 begin
-  if aDelivery <> Posting then
-    lScheduler := Scheduler;
-  case aDelivery of
-    Main:
-      if (TThread.CurrentThread.ThreadID <> fMainThreadId) and not lScheduler.IsMainThread then
-      begin
-        if not IsConsole then
+  // Keep the scheduler alive through inline Background calls on its own worker.
+  try
+    if aDelivery <> Posting then
+      lScheduler := Scheduler;
+    case aDelivery of
+      Main:
+        if (TThread.CurrentThread.ThreadID <> fMainThreadId) and not lScheduler.IsMainThread then
         begin
-          lScheduler.RunOnMain(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+          if not IsConsole then
+          begin
+            lScheduler.RunOnMain(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+            Exit;
+          end;
+          case gMainThreadPolicy of
+            TmaxMainThreadPolicy.Strict:
+              raise EmaxMainThreadRequired.CreateFmt(
+                'Main delivery requires a UI main thread (topic=%s, postingTid=%d)',
+                [aTopic, TThread.CurrentThread.ThreadID]);
+            TmaxMainThreadPolicy.DegradeToAsync:
+              begin
+                lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+                Exit;
+              end;
+          end;
+        end;
+      Async:
+        begin
+          lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
           Exit;
         end;
-        case gMainThreadPolicy of
-          TmaxMainThreadPolicy.Strict:
-            raise EmaxMainThreadRequired.CreateFmt(
-              'Main delivery requires a UI main thread (topic=%s, postingTid=%d)',
-              [aTopic, TThread.CurrentThread.ThreadID]);
-          TmaxMainThreadPolicy.DegradeToAsync:
-            begin
-              lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
-              Exit;
-            end;
+      Background:
+        if (TThread.CurrentThread.ThreadID = fMainThreadId) or lScheduler.IsMainThread then
+        begin
+          lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
+          Exit;
         end;
-      end;
-    Async:
-      begin
-        lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
-        Exit;
-      end;
-    Background:
-      if (TThread.CurrentThread.ThreadID = fMainThreadId) or lScheduler.IsMainThread then
-      begin
-        lScheduler.RunAsync(DeferredDelivery(aTopic, aDelivery, aHandler, aOnException));
-        Exit;
-      end;
+    end;
+  except
+    on e: Exception do
+    begin
+      if aReplayOwner = nil then
+        raise;
+      // A rejected replay never reaches the handler's exception counter.
+      aReplayOwner.AddException;
+      TmaxTopicBase.ReportAsyncError(aTopic, e);
+      Exit;
+    end;
   end;
-  InvokeDelivery(aTopic, aDelivery, aHandler, aOnException, False);
+  InvokeDelivery(aTopic, aDelivery, aHandler, aOnException, aReplayOwner <> nil);
 end;
 
 function TmaxBus.TopicSettings(aKey: PTypeInfo): TTopicSettings;
@@ -5325,42 +5338,38 @@ begin
       begin
         if not lSub.State.IsActive then
           Exit;
-        try
-          DispatchSubscriber(aMetric, aMode,
-            procedure
-            var
-              lFrame: TmaxInvocation;
-              lTrace: TmaxBus.TInvokeTrace;
-            begin
-              if not EnterTypedSubscriber<t>(aTopic, lSub, lFrame) then
-                Exit;
+        DispatchSubscriber(aMetric, aMode,
+          procedure
+          var
+            lFrame: TmaxInvocation;
+            lTrace: TmaxBus.TInvokeTrace;
+          begin
+            if not EnterTypedSubscriber<t>(aTopic, lSub, lFrame) then
+              Exit;
+            try
               try
-                try
-                  lTrace.Start(aMetric, aMode, lSub.Token, -1);
-                  lSub.Handler(lLast);
-                  lTrace.Finish;
-                  aTopic.AddDelivered(1);
-                except
-                  on e: Exception do
-                  begin
-                    lTrace.Finish(e);
-                    if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
-                      raise;
-                    aTopic.RemoveByToken(lSub.Token);
-                    aTopic.AddException;
-                  end;
+                lTrace.Start(aMetric, aMode, lSub.Token, -1);
+                lSub.Handler(lLast);
+                lTrace.Finish;
+                aTopic.AddDelivered(1);
+              except
+                on e: Exception do
+                begin
+                  lTrace.Finish(e);
+                  if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
+                    raise;
+                  aTopic.RemoveByToken(lSub.Token);
+                  aTopic.AddException;
                 end;
-              finally
-                lSub.State.Leave;
               end;
-            end,
-            procedure
-            begin
-              aTopic.AddException;
-            end);
-        except
-          on e: Exception do ; // Sticky replay reports faults through the dispatch error callback.
-        end;
+            finally
+              lSub.State.Leave;
+            end;
+          end,
+          procedure
+          begin
+            aTopic.AddException;
+          end, aTopic);
       end);
   end;
   Result := TmaxTypedSubscription<t>.Create(aTopic, lSub.Token, lSub.State);
@@ -5939,12 +5948,8 @@ begin
       begin
         if not lSub.State.IsActive then
           Exit;
-        try
-          DispatchSubscriber(aMetric, aMode,
-            NamedHandler(aTopic, lSub, TmaxDispatchSubscriberKind.Exact, -1), nil);
-        except
-          on e: Exception do ; // InvokeNamedSubscriber counted the sticky replay failure.
-        end;
+        DispatchSubscriber(aMetric, aMode,
+          NamedHandler(aTopic, lSub, TmaxDispatchSubscriberKind.Exact, -1), nil, aTopic);
       end);
   Result := TmaxNamedSubscription.Create(aTopic, lSub.Token, lSub.State);
 end;

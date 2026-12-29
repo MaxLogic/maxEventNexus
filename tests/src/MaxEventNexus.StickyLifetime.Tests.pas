@@ -12,6 +12,8 @@ type
   [TestFixture]
   TTestStickyLifetime = class(TmaxTestCase)
   published
+    procedure ReplaySubmissionFailure;
+    procedure ReplayHandlerFailure;
     procedure ClearReleasesPayload;
     procedure DisableReleasesPayload;
     procedure FreshReplayAfterReset;
@@ -26,6 +28,11 @@ type
 implementation
 
 type
+  TRejectReplayScheduler = class(TmaxRawThreadScheduler)
+  protected
+    function CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread; override;
+  end;
+
   INoGuid = interface
     procedure Signal;
   end;
@@ -40,6 +47,89 @@ type
     OnRelease: TmaxProc;
     destructor Destroy; override;
   end;
+
+function TRejectReplayScheduler.CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread;
+begin
+  raise Exception.Create('replay rejected');
+end;
+
+procedure TTestStickyLifetime.ReplaySubmissionFailure;
+var
+  lBus: ImaxBus;
+  lTyped, lNamed: ImaxSubscription;
+  lErrors: string;
+  lHits: Integer;
+begin
+  lBus := TmaxBus.Create(TRejectReplayScheduler.Create);
+  lHits := 0;
+  lErrors := '';
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  maxBusObj(lBus).EnableStickyNamed('signal', True);
+  maxBusObj(lBus).Post<Integer>(1);
+  lBus.PostNamed('signal');
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      lErrors := lErrors + aTopic + '=' + aError.Message + '/';
+    end);
+  try
+    lTyped := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits);
+      end, Async);
+    lNamed := lBus.SubscribeNamed('signal',
+      procedure
+      begin
+        Inc(lHits);
+      end, Async);
+    Check(lNamed.IsActive and lTyped.IsActive);
+    CheckEquals(0, lHits);
+    CheckEquals('Integer=replay rejected/SIGNAL=replay rejected/', lErrors);
+    CheckEquals(1, maxBusObj(lBus).GetStatsNamed('signal').ExceptionsTotal);
+    CheckEquals(2, maxBusObj(lBus).GetTotals.ExceptionsTotal);
+  finally
+    maxSetAsyncErrorHandler(nil);
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestStickyLifetime.ReplayHandlerFailure;
+var
+  lBus: ImaxBus;
+  lTyped, lNamed: ImaxSubscription;
+  lErrors: Integer;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lErrors := 0;
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  maxBusObj(lBus).EnableStickyNamed('signal', True);
+  maxBusObj(lBus).Post<Integer>(1);
+  lBus.PostNamed('signal');
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      Inc(lErrors);
+    end);
+  try
+    lTyped := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        raise Exception.Create('typed replay');
+      end, Main);
+    lNamed := lBus.SubscribeNamed('signal',
+      procedure
+      begin
+        raise Exception.Create('named replay');
+      end, Main);
+    Check(lNamed.IsActive and lTyped.IsActive);
+    CheckEquals(2, maxBusObj(lBus).GetTotals.ExceptionsTotal);
+    CheckEquals(2, lErrors);
+  finally
+    maxSetAsyncErrorHandler(nil);
+    lBus.Clear;
+  end;
+end;
 
 destructor TTracked.Destroy;
 begin
