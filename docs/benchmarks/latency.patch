@@ -1,0 +1,43 @@
+--- a/bench/SchedulerCompare.dpr
++++ b/bench/SchedulerCompare.dpr
+@@ -55,2 +55,3 @@
+     fRemainingLock: TCriticalSection;
++    fStarts, fLatency: TArray<Int64>;
+   public
+@@ -190,8 +191,6 @@
+ procedure TFrameworkRunState.Handle(const aEvent: IBenchmarkEvent);
+-begin
+-  if aEvent <> nil then
+-  begin
+-    aEvent.GetValue;
+-  end;
+-
++var
++  lArrival: Int64;
++begin
++  lArrival := TStopwatch.GetTimeStamp;
+   fRemainingLock.Enter;
+@@ -199,2 +198,5 @@
+     Dec(fRemaining);
++    if fRemaining < 0 then
++      raise Exception.Create('Excess delivery');
++    fLatency[fRemaining] := lArrival - fStarts[aEvent.GetValue];
+     if fRemaining = 0 then
+@@ -857,2 +859,4 @@
+         lState := TFrameworkRunState.Create(lDone, lRemainingLock, aCfg.Events * aCfg.Consumers);
++        SetLength(lState.fStarts, aCfg.Events + 1);
++        SetLength(lState.fLatency, aCfg.Events * aCfg.Consumers);
+         lPostedDeliveries := 0;
+@@ -884,2 +888,3 @@
+           lEvent := TBenchmarkEvent.Create(i);
++          lState.fStarts[i] := TStopwatch.GetTimeStamp;
+           lBus.Post(lEvent);
+@@ -900,2 +905,8 @@
+         aSamples[lRun].ThroughputPerSec := (lTotalExpected * 1000000) div lElapsedUs;
++        if lState.Remaining <> 0 then
++          raise Exception.Create('Unexpected delivery count');
++        Writeln('ticks ', TStopwatch.Frequency, ' ', Length(lState.fLatency), ' ',
++          PercentileNearestRank(lState.fLatency, 50), ' ',
++          PercentileNearestRank(lState.fLatency, 95), ' ',
++          PercentileNearestRank(lState.fLatency, 99));
+         aSamples[lRun].MetricReads := 0;

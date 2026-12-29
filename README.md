@@ -270,7 +270,7 @@ Use the `maxSet*` functions to replace diagnostic callbacks concurrently. A call
 
 - [Build and run the samples](samples/readme.md) for console, VCL, mailbox and maxCron projects.
 - [Run DUnitX](tests/readme.md) on Windows or [run the native Linux64 suite in WSL](tests/readme.md#native-linux64-in-wsl). The integrated Windows checks also require the [comparison sources](bench/readme.md#benchmark-prerequisites).
-- [Run the benchmarks](bench/readme.md) or inspect the [named routing measurements](bench/readme.md#named-routing-measurements).
+- [Run the benchmarks](bench/readme.md), compare [framework throughput and latency](docs/benchmarks/framework-comparison-current.md) or inspect the [named routing measurements](bench/readme.md#named-routing-measurements).
 - See the [change log](CHANGELOG.md) for release history and the [license](LICENSE) for terms of use.
 
 ### MaxLogicFoundation updates
