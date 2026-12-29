@@ -75,7 +75,7 @@ Names use Foundation's `TFastCaseAwareComparer.OrdinalIgnoreCase`. Posting `ŁOD
 
 For a group of methods on one object, enable method RTTI and call `AutoSubscribe(lReceiver)`. An instance procedure marked `[maxSubscribe]` takes one value or `const` parameter. The parameter type selects the route. An interface with a GUID uses the GUID route. With `[maxSubscribe('orders.ready')]`, a parameterless procedure handles the signal and a procedure with one parameter handles a named payload.
 
-Calling `AutoSubscribe` again replaces the object's previous automatic registrations. Call `AutoUnsubscribe(lReceiver)` before destroying it. See [AutoSubscribeSample](samples/AutoSubscribeSample.dpr) for the RTTI directive and [receiver shutdown](#receiver-shutdown) for the limits of automatic registration.
+Calling `AutoSubscribe` again replaces the object's previous automatic registrations. Call `AutoUnsubscribe(lReceiver)` before destroying it. See [AutoSubscribeSample](samples/AutoSubscribeSample.dpr) for the RTTI directive and [receiver shutdown](#receiver-shutdown) for waitable registration.
 
 ### Shared and isolated buses
 
@@ -163,7 +163,7 @@ if lOrders.WaitAndUnsubscribe(5000) and lPrices.WaitAndUnsubscribe(5000) then
 
 Each wait has its own timeout in milliseconds. If either call returns `False`, keep the receiver, bus and handles alive and retry later. The subscriptions stay inactive. A timeout of zero polls. A handler trying to wait for itself, even through a nested post, gets `False` immediately.
 
-Waiting never pumps a mailbox or the main thread. Avoid blocking a thread that an active handler needs. Pending callbacks and sticky replays skip inactive subscriptions. `AutoUnsubscribe` cannot wait for an attributed method already in progress. Use explicit handles if teardown can overlap a callback.
+Waiting never pumps a mailbox or the main thread. Avoid blocking a thread that an active handler needs. Pending callbacks and sticky replays skip inactive subscriptions. `AutoUnsubscribe` cannot wait for an attributed method already in progress. If teardown can overlap a callback, use `lGroup := AutoSubscribeWaitable(lReceiver)` in place of `AutoSubscribe`. Keep that handle and call `lGroup.WaitAndUnsubscribe(5000)` before freeing the receiver. The group stops every method before waiting and shares one timeout across them. A timed-out handle remains usable after `Clear` or a rebind. It covers only its own registration. Serialize registration and teardown for the same object and drain the old group before replacing it.
 
 ### Object-method lifetime modes
 

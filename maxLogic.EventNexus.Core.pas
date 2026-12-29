@@ -206,6 +206,7 @@ type
   end;
 
 procedure AutoSubscribe(const aInstance: TObject);
+function AutoSubscribeWaitable(const aInstance: TObject): ImaxSubscription;
 procedure AutoUnsubscribe(const aInstance: TObject);
 
 type
@@ -731,7 +732,7 @@ type
 		    procedure PublishMetricNamedTypedTopic(const aNameKey: TmaxString; const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricGuidTopic(const aKey: TGuid; const aTopic: TmaxTopicBase);
     procedure RememberAutoSubscription(const aInstance: TObject; const aSub: ImaxSubscription);
-    procedure AutoSubscribeInstance(const aInstance: TObject);
+    procedure AutoSubscribeInstance(const aInstance: TObject; const aMembers: TmaxSubList = nil);
     procedure AutoUnsubscribeInstance(const aInstance: TObject);
 	  public
 	    class function PolicyForPreset(aPreset: TmaxQueuePreset): TmaxQueuePolicy; static;
@@ -1803,6 +1804,120 @@ end;
 
 threadvar
   gInvocation: PmaxInvocation;
+
+type
+  TmaxAutoGroup = class(TInterfacedObject, ImaxSubscription)
+  private
+    fBus: TmaxBus;
+    fLifetime: ImaxBusLifetime;
+    fTarget: TObject;
+    fMembers: TmaxSubList;
+    function OnCurrentStack: Boolean;
+  public
+    constructor Create(aBus: TmaxBus; aTarget: TObject);
+    destructor Destroy; override;
+    procedure Unsubscribe;
+    function WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean;
+    function IsActive: Boolean;
+  end;
+
+function AutoSubscribeWaitable(const aInstance: TObject): ImaxSubscription;
+begin
+  if aInstance = nil then
+    Exit(nil);
+  Result := TmaxAutoGroup.Create(maxBusObj, aInstance);
+end;
+
+constructor TmaxAutoGroup.Create(aBus: TmaxBus; aTarget: TObject);
+begin
+  inherited Create;
+  fLifetime := aBus.fLifetime;
+  fBus := aBus;
+  fTarget := aTarget;
+  fMembers := TmaxSubList.Create;
+  aBus.AutoSubscribeInstance(aTarget, fMembers);
+end;
+
+destructor TmaxAutoGroup.Destroy;
+begin
+  if fMembers <> nil then
+    Unsubscribe;
+  fMembers.Free;
+  inherited;
+end;
+
+procedure TmaxAutoGroup.Unsubscribe;
+var
+  lMember: ImaxSubscription;
+  lPin: ImaxBus;
+  lRegistered: TmaxSubList;
+begin
+  for lMember in fMembers do
+    lMember.Unsubscribe;
+  if (fMembers.Count = 0) or not fLifetime.TryEnter(lPin) then
+    Exit;
+  try
+    TMonitor.Enter(fBus.fAutoSubsLock);
+    try
+      // A retry can outlive a rebind or even the receiver's address.
+      if fBus.fAutoSubs.TryGetValue(fTarget, lRegistered) and
+        (lRegistered.Count = fMembers.Count) and (lRegistered[0] = fMembers[0]) then
+        fBus.fAutoSubs.Remove(fTarget);
+    finally
+      TMonitor.Exit(fBus.fAutoSubsLock);
+    end;
+  finally
+    fLifetime.Leave(lPin);
+  end;
+end;
+
+function TmaxAutoGroup.IsActive: Boolean;
+var
+  lMember: ImaxSubscription;
+begin
+  for lMember in fMembers do
+    if lMember.IsActive then
+      Exit(True);
+  Result := False;
+end;
+
+function TmaxAutoGroup.OnCurrentStack: Boolean;
+var
+  lFrame: PmaxInvocation;
+  lMember: ImaxSubscription;
+begin
+  lFrame := gInvocation;
+  while lFrame <> nil do
+  begin
+    for lMember in fMembers do
+      if lFrame.State = ((lMember as TmaxSubscriptionBase).fState as TObject) then
+        Exit(True);
+    lFrame := lFrame.Previous;
+  end;
+  Result := False;
+end;
+
+function TmaxAutoGroup.WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean;
+var
+  lMember: ImaxSubscription;
+  lRemaining: Int64;
+  lWatch: TStopwatch;
+begin
+  lWatch := TStopwatch.StartNew;
+  Unsubscribe;
+  // Detect self-wait before blocking on a sibling that may need this handler.
+  if OnCurrentStack then
+    Exit(False);
+  for lMember in fMembers do
+  begin
+    lRemaining := Int64(aTimeoutMs) - lWatch.ElapsedMilliseconds;
+    if lRemaining < 0 then
+      lRemaining := 0;
+    if not lMember.WaitAndUnsubscribe(Cardinal(lRemaining)) then
+      Exit(False);
+  end;
+  Result := True;
+end;
 
 { TmaxSubscriptionState }
 
@@ -4376,7 +4491,7 @@ begin
       lSubs[i].Unsubscribe;
 end;
 
-procedure TmaxBus.AutoSubscribeInstance(const aInstance: TObject);
+procedure TmaxBus.AutoSubscribeInstance(const aInstance: TObject; const aMembers: TmaxSubList);
 const
   cRttiMethodFlagAbstract = 1 shl 7;
 var
@@ -4492,6 +4607,8 @@ var
 
       if lSub = nil then
         raise EmaxInvalidSubscription.CreateFmt('Failed to subscribe %s.%s', [aType.ToString, lMethod.Name]);
+      if aMembers <> nil then
+        aMembers.Add(lSub);
       RememberAutoSubscription(aInstance, lSub);
     end;
   end;

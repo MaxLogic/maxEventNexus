@@ -19,6 +19,10 @@ type
     procedure SelfUnsubscribe;
     procedure CancelNamedReplay;
     procedure CancelAttributed;
+    procedure AttributedDrain;
+    procedure AttributedRebind;
+    procedure AttributedSelfWait;
+    procedure AttributedRelease;
     procedure ReentrantFailure;
     procedure ConcurrentWaiters;
     procedure AsyncCompletion;
@@ -33,6 +37,150 @@ type
     [maxSubscribe(TmaxDelivery.Async)]
     procedure Receive(const aValue: Integer);
   end;
+
+  TGroupReceiver = class
+  public
+    Gate: TTestGate;
+    Handle: ImaxSubscription;
+    Joined: Boolean;
+    Hits: Integer;
+    [maxSubscribe('group.active')]
+    procedure Hold;
+    [maxSubscribe('group.self')]
+    procedure Join;
+    [maxSubscribe(TmaxDelivery.Async)]
+    procedure Receive(const aValue: Integer);
+  end;
+
+procedure TGroupReceiver.Hold;
+begin
+  Gate.Started.SetEvent;
+  Gate.Release.WaitFor(15000);
+end;
+
+procedure TGroupReceiver.Join;
+begin
+  Inc(Hits);
+  if Handle <> nil then
+    Joined := Handle.WaitAndUnsubscribe(5000);
+end;
+
+procedure TGroupReceiver.Receive(const aValue: Integer);
+begin
+  Inc(Hits);
+end;
+
+procedure TTestShutdown.AttributedDrain;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lPrevious: IEventNexusScheduler;
+  lTarget: TGroupReceiver;
+  lWorker: TThread;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := maxGetAsyncScheduler;
+  lHeld := THeldScheduler.Create;
+  maxSetAsyncScheduler(lHeld);
+  lTarget := TGroupReceiver.Create;
+  lTarget.Gate := TTestGate.Create;
+  lWorker := NewTestWorker(
+    procedure
+    begin
+      lBus.PostNamed('group.active');
+    end);
+  try
+    lTarget.Handle := AutoSubscribeWaitable(lTarget);
+    lWorker.Start;
+    Check(lTarget.Gate.Started.WaitFor(5000) = wrSignaled);
+    maxBusObj(lBus).Post<Integer>(17);
+    CheckEquals(1, lHeld.Queue.Count);
+    Check(not lTarget.Handle.WaitAndUnsubscribe(0), 'Running method reported idle');
+    Check(not lTarget.Handle.IsActive);
+    lHeld.Drain;
+    CheckEquals(0, lTarget.Hits);
+    lBus.Clear;
+    Check(not lTarget.Handle.WaitAndUnsubscribe(10), 'Clear lost the active method');
+    lTarget.Gate.Release.SetEvent;
+    Check(lTarget.Handle.WaitAndUnsubscribe(5000));
+  finally
+    lTarget.Gate.Release.SetEvent;
+    lWorker.Free;
+    AutoUnsubscribe(lTarget);
+    lTarget.Gate.Free;
+    lTarget.Free;
+    maxSetAsyncScheduler(lPrevious);
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestShutdown.AttributedRebind;
+var
+  lOld: ImaxSubscription;
+  lTarget: TGroupReceiver;
+begin
+  lTarget := TGroupReceiver.Create;
+  try
+    lOld := AutoSubscribeWaitable(lTarget);
+    Check(lOld.IsActive);
+    lTarget.Handle := AutoSubscribeWaitable(lTarget);
+    Check(not lOld.IsActive, 'Old registration still active');
+    Check(lOld.WaitAndUnsubscribe(0));
+    Check(lTarget.Handle.IsActive);
+    AutoUnsubscribe(lTarget);
+    Check(not lTarget.Handle.IsActive);
+    Check(lTarget.Handle.WaitAndUnsubscribe(0));
+  finally
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+  end;
+end;
+
+procedure TTestShutdown.AttributedSelfWait;
+var
+  lTarget: TGroupReceiver;
+  lWatch: TStopwatch;
+begin
+  lTarget := TGroupReceiver.Create;
+  try
+    lTarget.Handle := AutoSubscribeWaitable(lTarget);
+    lTarget.Joined := True;
+    lWatch := TStopwatch.StartNew;
+    maxBus.PostNamed('group.self');
+    Check(not lTarget.Joined, 'Self-wait reported idle');
+    Check(lWatch.ElapsedMilliseconds < 3000);
+    Check(lTarget.Handle.WaitAndUnsubscribe(0));
+  finally
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+  end;
+end;
+
+procedure TTestShutdown.AttributedRelease;
+var
+  lTarget: TGroupReceiver;
+
+  procedure BindAndRelease;
+  var
+    lHandle: ImaxSubscription;
+  begin
+    lHandle := AutoSubscribeWaitable(lTarget);
+    Check(lHandle.IsActive);
+  end;
+
+begin
+  lTarget := TGroupReceiver.Create;
+  try
+    // Finish the scope so the compiler also releases any temporary interface.
+    BindAndRelease;
+    maxBus.PostNamed('group.self');
+    CheckEquals(0, lTarget.Hits, 'Final release left methods registered');
+  finally
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+  end;
+end;
 
 procedure TDeferredReceiver.Receive(const aValue: Integer);
 begin

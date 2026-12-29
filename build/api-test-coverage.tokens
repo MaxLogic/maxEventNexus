@@ -41,6 +41,7 @@ GetTotals
 UnsubscribeAllFor(
 lBus.Clear
 AutoSubscribe(
+AutoSubscribeWaitable(
 AutoUnsubscribe(
 maxSetQueuePresetForType(
 maxSetQueuePresetNamed(
