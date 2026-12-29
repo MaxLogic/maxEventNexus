@@ -1,5 +1,7 @@
 # Framework comparison, 29 December 2026
 
+These measurements predate the [TTask pool adjustment](async-profile.md). Use the follow-up for current Win64 async results.
+
 **The largest difference was how long an async event waited for its receiver.** In a burst of 2,000 posts to four Win64 subscribers, the median p95 across five runs was 87.7 ms for EventNexus weak and 91.6 ms for strong. iPub and EventHorizon recorded 49.0 and 64.7 microseconds. The peak working sets of all four were within 0.2 MiB of each other.
 
 EventNexus queues deferred batches per topic and uses a private TTask pool. The other adapters submit async work to the default pool. With one hot topic and no limit on outstanding work, our publisher can get far ahead of delivery. The next measurement should separate queue wait from task scheduling, and compare a warm pool with a bounded burst. These results alone cannot attribute the gap to one of those costs.

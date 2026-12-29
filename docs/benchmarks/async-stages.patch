@@ -1,0 +1,159 @@
+--- a/maxLogic.EventNexus.Threading.TTask.pas
++++ b/maxLogic.EventNexus.Threading.TTask.pas
+@@ -5,3 +5,3 @@
+ uses
+-  System.Classes, System.SysUtils, System.Threading,
++  System.Classes, System.Diagnostics, System.SyncObjs, System.SysUtils, System.Threading,
+   maxLogic.EventNexus.Threading.Adapter;
+@@ -24,3 +24,13 @@
+ function CreateTTaskScheduler: IEventNexusScheduler;
+-
++
++type
++  TDeliveryProbe = record
++    Submitted, Started, Entered, Handled: Int64;
++    Worker, Workers, Idle, Queued, EventID, Consumer: Integer;
++  end;
++
++var
++  gSamples: TArray<TDeliveryProbe>;
++  gSubmitted: Integer;
++
+ implementation
+@@ -66,2 +76,4 @@
+ procedure TmaxTTaskScheduler.RunAsync(const aProc: TmaxProc);
++var
++  lSlot: Integer;
+ begin
+@@ -69,2 +81,10 @@
+     Exit;
++  lSlot := -1;
++  if Length(gSamples) > 0 then
++  begin
++    lSlot := TInterlocked.Increment(gSubmitted) - 1;
++    if lSlot >= Length(gSamples) then
++      raise Exception.Create('Unexpected scheduler submission');
++    gSamples[lSlot].Submitted := TStopwatch.GetTimeStamp;
++  end;
+   try
+@@ -72,3 +92,14 @@
+       procedure
++      var
++        lStats: TThreadPoolStats;
+       begin
++        if lSlot >= 0 then
++        begin
++          gSamples[lSlot].Started := TStopwatch.GetTimeStamp;
++          gSamples[lSlot].Worker := Integer(TThread.CurrentThread.ThreadID);
++          lStats := TThreadPoolStats.Current;
++          gSamples[lSlot].Workers := lStats.WorkerThreadCount;
++          gSamples[lSlot].Idle := lStats.IdleWorkerThreadCount;
++          gSamples[lSlot].Queued := lStats.QueuedRequestCount;
++        end;
+         aProc();
+--- a/bench/SchedulerCompare.dpr
++++ b/bench/SchedulerCompare.dpr
+@@ -58,3 +58,3 @@
+     constructor Create(aDone: TEvent; aRemainingLock: TCriticalSection; aRemaining: Integer);
+-    procedure Handle(const aEvent: IBenchmarkEvent);
++    procedure Handle(const aEvent: IBenchmarkEvent; aIndex: Integer);
+     function Remaining: Integer;
+@@ -65,2 +65,3 @@
+     fState: TFrameworkRunState;
++    fIndex: Integer;
+   public
+@@ -178,3 +179,3 @@
+   begin
+-    fState.Handle(aEvent);
++    fState.Handle(aEvent, fIndex);
+   end;
+@@ -189,6 +190,7 @@
+ end;
+-
++
+-procedure TFrameworkRunState.Handle(const aEvent: IBenchmarkEvent);
++procedure TFrameworkRunState.Handle(const aEvent: IBenchmarkEvent; aIndex: Integer);
+ var
+   lArrival: Int64;
++  lSlot: Integer;
+ begin
+@@ -200,3 +202,8 @@
+       raise Exception.Create('Excess delivery');
++    lSlot := Length(fLatency) - fRemaining - 1;
++    gSamples[lSlot].Entered := lArrival;
++    gSamples[lSlot].EventID := aEvent.GetValue;
++    gSamples[lSlot].Consumer := aIndex;
+     fLatency[fRemaining] := lArrival - fStarts[aEvent.GetValue];
++    gSamples[lSlot].Handled := TStopwatch.GetTimeStamp;
+     if fRemaining = 0 then
+@@ -262,4 +269,23 @@
++end;
++
++procedure WarmPool(const aScheduler: IEventNexusScheduler);
++var
++  lReady: Integer;
++  lWatch: TStopwatch;
++begin
++  lReady := 0;
++  lWatch := TStopwatch.StartNew;
++  aScheduler.RunAsync(procedure begin TInterlocked.Exchange(lReady, 1); end);
++  while TInterlocked.CompareExchange(lReady, 0, 0) = 0 do
++  begin
++    if lWatch.ElapsedMilliseconds > 10000 then
++      raise Exception.Create('Warmup timed out');
++    Sleep(1);
++  end;
++  Sleep(100);
+ end;
+-
++
+ constructor TEventNexusFrameworkBus.Create(aDelivery: TmaxDelivery; aUseStrongSubscriptions: Boolean);
++var
++  lScheduler: IEventNexusScheduler;
+ begin
+@@ -268,3 +294,6 @@
+   fUseStrongSubscriptions := aUseStrongSubscriptions;
+-  fBus := TmaxBus.Create(CreateTTaskScheduler);
++  lScheduler := CreateTTaskScheduler;
++  if GetEnvironmentVariable('NEXUS_WARM') = '1' then
++    WarmPool(lScheduler);
++  fBus := TmaxBus.Create(lScheduler);
+   fConsumers := TObjectList<TFrameworkConsumer>.Create(True);
+@@ -288,2 +317,3 @@
+   lConsumer := TFrameworkConsumer.Create(aState);
++  lConsumer.fIndex := fConsumers.Count;
+   fConsumers.Add(lConsumer);
+@@ -835,2 +865,4 @@
+   lEvent: IBenchmarkEvent;
++  lBegin, lPublished: Int64;
++  lSample: TDeliveryProbe;
+   lDone: TEvent;
+@@ -859,2 +891,3 @@
+         lState := TFrameworkRunState.Create(lDone, lRemainingLock, aCfg.Events * aCfg.Consumers);
++        SetLength(gSamples, aCfg.Events * aCfg.Consumers);
+         SetLength(lState.fStarts, aCfg.Events + 1);
+@@ -870,2 +903,3 @@
+         lPhase := 'post';
++        lBegin := TStopwatch.GetTimeStamp;
+         lWatch := TStopwatch.StartNew;
+@@ -892,3 +926,4 @@
+         end;
++        lPublished := TStopwatch.GetTimeStamp;
+-
++
+         lPhase := 'wait-drain';
+@@ -907,2 +942,14 @@
+           raise Exception.Create('Unexpected delivery count');
++        if gSubmitted <> Length(gSamples) then
++          raise Exception.Create('Missing submission');
++        Writeln('publish ', lBegin, ' ', lPublished);
++        for i := 0 to High(gSamples) do
++        begin
++          lSample := gSamples[i];
++          if (lSample.EventID <> i div aCfg.Consumers + 1) or (lSample.Consumer <> i mod aCfg.Consumers) then
++            raise Exception.CreateFmt('Delivery order mismatch at %d', [i]);
++          Writeln('step ', lState.fStarts[lSample.EventID], ' ', lSample.Submitted, ' ',
++            lSample.Started, ' ', lSample.Entered, ' ', lSample.Handled, ' ', lSample.Worker,
++            ' ', lSample.Workers, ' ', lSample.Idle, ' ', lSample.Queued);
++        end;
+         Writeln('ticks ', TStopwatch.Frequency, ' ', Length(lState.fLatency), ' ',

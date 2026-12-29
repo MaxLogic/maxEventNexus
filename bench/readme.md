@@ -89,7 +89,7 @@ Both modes use one receiver thread and one mailbox. The timer includes draining 
 
 ## Scheduler and framework comparisons
 
-`SchedulerCompare` runs three EventNexus schedulers, then compares the TTask-backed weak and strong subscriptions with iPub and NX Horizon. The comparison covers basic subscription and posting. See the [current throughput, latency and memory measurements](../docs/benchmarks/framework-comparison-current.md) for one and four subscribers. For the original measurements and retry counts, see the [March 2026 results](../docs/benchmarks/framework-comparison-2026-03-21.md).
+`SchedulerCompare` runs three EventNexus schedulers, then compares the TTask-backed weak and strong subscriptions with iPub and NX Horizon. The comparison covers basic subscription and posting. See the [current throughput, latency and memory measurements](../docs/benchmarks/framework-comparison-current.md) for one and four subscribers. The [async profile](../docs/benchmarks/async-profile.md) breaks down queueing and worker costs on Win64. For the original measurements and retry counts, see the [March 2026 results](../docs/benchmarks/framework-comparison-2026-03-21.md).
 
 Start with a synchronous run to check the setup.
 

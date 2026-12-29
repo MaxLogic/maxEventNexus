@@ -17,11 +17,14 @@ uses
 type
   {$M+}
   TTestSchedulerContracts = class(TmaxTestCase)
+  private
+    procedure CheckPoolLimits(const aPool: IEventNexusScheduler);
   published
     procedure MaxAsyncEnqueueFailureFallsBackOffThread;
     procedure RejectedDueThreadStillDelivers;
     procedure ReleaseLastDeadline;
     procedure ReplaceDelayedPool;
+    procedure PoolStartsSmallAndGrows;
     procedure MaxAsyncDelayedSubmissionFailureFallsBackOffThread;
     procedure RawThreadCreatesDedicatedThreadsForAsyncAndDelayedWork;
     procedure RawThreadRuntimeDelayConversionRoundsUpSubMillisecondWork;
@@ -370,6 +373,77 @@ begin
   lItem.Notify := aNotify;
   lPayload := lItem;
   maxBusObj(aBus).PostDelayed<IInterface>(lPayload, 5);
+end;
+
+procedure TTestSchedulerContracts.CheckPoolLimits(const aPool: IEventNexusScheduler);
+var
+  lMinimum, lMaximum, lReady: Integer;
+begin
+  lReady := 0;
+  aPool.RunAsync(
+    procedure
+    var
+      lStats: TThreadPoolStats;
+    begin
+      lStats := TThreadPoolStats.Current;
+      lMinimum := lStats.MinLimitWorkerThreadCount;
+      lMaximum := lStats.MaxLimitWorkerThreadCount;
+      TInterlocked.Exchange(lReady, 1);
+    end);
+  Check(AwaitFlag(lReady));
+  CheckEquals(2, lMinimum, 'A single callback must not start a worker per CPU');
+  if TThread.ProcessorCount >= 2 then
+    CheckEquals(2 * TThread.ProcessorCount, lMaximum);
+end;
+
+procedure TTestSchedulerContracts.PoolStartsSmallAndGrows;
+var
+  lPool: IEventNexusScheduler;
+  lStarted, lRelease, lThird, lBoth, lTimeout: Integer;
+  lBlock: TmaxProc;
+begin
+  lStarted := 0;
+  lRelease := 0;
+  lThird := 0;
+  lBoth := 0;
+  lTimeout := 0;
+  lPool := CreateTTaskScheduler;
+  CheckPoolLimits(lPool);
+  if TThread.ProcessorCount < 2 then
+    Exit;
+  lBlock :=
+    procedure
+    var
+      lWatch: TStopwatch;
+    begin
+      lWatch := TStopwatch.StartNew;
+      if TInterlocked.Increment(lStarted) = 2 then
+        TInterlocked.Exchange(lBoth, 1);
+      while TInterlocked.CompareExchange(lRelease, 0, 0) = 0 do
+      begin
+        if lWatch.ElapsedMilliseconds > 20000 then
+        begin
+          TInterlocked.Exchange(lTimeout, 1);
+          Exit;
+        end;
+        TThread.Sleep(1);
+      end;
+    end;
+  try
+    lPool.RunAsync(lBlock);
+    lPool.RunAsync(lBlock);
+    Check(AwaitFlag(lBoth));
+    lPool.RunAsync(
+      procedure
+      begin
+        if TTask.CurrentTask <> nil then
+          TInterlocked.Exchange(lThird, 1);
+      end);
+    Check(AwaitFlag(lThird), 'Independent work stalled behind two workers');
+    CheckEquals(0, TInterlocked.CompareExchange(lTimeout, 0, 0));
+  finally
+    TInterlocked.Exchange(lRelease, 1);
+  end;
 end;
 
 procedure TTestSchedulerContracts.ReleaseLastDeadline;

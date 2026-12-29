@@ -32,7 +32,6 @@ constructor TmaxTTaskScheduler.Create;
 var
   lCpuCount: Integer;
   lMaxWorkers: Integer;
-  lMinWorkers: Integer;
 begin
   inherited Create;
   fPool := TThreadPool.Create;
@@ -42,11 +41,9 @@ begin
   lMaxWorkers := lCpuCount * 2;
   if lMaxWorkers < 2 then
     lMaxWorkers := 2;
-  lMinWorkers := lCpuCount;
-  if lMinWorkers < 2 then
-    lMinWorkers := 2;
   fPool.SetMaxWorkerThreads(lMaxWorkers);
-  fPool.SetMinWorkerThreads(lMinWorkers);
+  // The RTL starts the entire minimum on first use, even for one ordered topic.
+  fPool.SetMinWorkerThreads(2);
 end;
 
 destructor TmaxTTaskScheduler.Destroy;

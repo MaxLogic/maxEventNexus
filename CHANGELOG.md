@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Start the private TTask pool with two workers. It can still grow to the same limit when independent jobs need more workers.
 - Fix Win32 receiver and class lookups that put every address in one hash bucket.
 - Release callbacks and payloads when a full or closed mailbox rejects work. Repeated drops previously leaked memory.
 - Share a timer thread across the three built-in schedulers so positive delays leave workers available for other jobs.
