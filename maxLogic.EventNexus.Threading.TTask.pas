@@ -51,7 +51,7 @@ end;
 
 destructor TmaxTTaskScheduler.Destroy;
 begin
-  if (TTask.CurrentTask <> nil) and (TThreadPool.Current = fPool) then
+  if OnDeadlineThread or ((TTask.CurrentTask <> nil) and (TThreadPool.Current = fPool)) then
     FreeFromAnotherThread(fPool)
   else
     fPool.Free;

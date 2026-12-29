@@ -104,7 +104,7 @@ end;
 
 destructor TmaxAsyncScheduler.Destroy;
 begin
-  if (fProcessor <> nil) and (gWorkerProcessor = fProcessor) then
+  if (fProcessor <> nil) and (OnDeadlineThread or (gWorkerProcessor = fProcessor)) then
     FreeFromAnotherThread(fProcessor)
   else
     fProcessor.Free;

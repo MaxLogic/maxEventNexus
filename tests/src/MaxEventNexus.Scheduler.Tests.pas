@@ -20,6 +20,8 @@ type
   published
     procedure MaxAsyncEnqueueFailureFallsBackOffThread;
     procedure RejectedDueThreadStillDelivers;
+    procedure ReleaseLastDeadline;
+    procedure ReplaceDelayedPool;
     procedure MaxAsyncDelayedSubmissionFailureFallsBackOffThread;
     procedure RawThreadCreatesDedicatedThreadsForAsyncAndDelayedWork;
     procedure RawThreadRuntimeDelayConversionRoundsUpSubMillisecondWork;
@@ -290,6 +292,145 @@ begin
   if fFailSubmit then
     raise Exception.Create('submit failed');
   inherited SubmitDelayedWork(aProc, aDelayMs);
+end;
+
+type
+  TDeadlinePayload = class(TInterfacedObject)
+    Notify: TmaxProc;
+    destructor Destroy; override;
+  end;
+
+  TObservedPool = class(TmaxTTaskScheduler)
+    Notify: TmaxProc;
+    destructor Destroy; override;
+  end;
+
+  TObservedAsync = class(TmaxAsyncScheduler)
+    Notify: TmaxProc;
+    destructor Destroy; override;
+  end;
+
+destructor TDeadlinePayload.Destroy;
+begin
+  Notify();
+  inherited;
+end;
+
+destructor TObservedPool.Destroy;
+var
+  lNotify: TmaxProc;
+begin
+  lNotify := Notify;
+  inherited;
+  lNotify();
+end;
+
+destructor TObservedAsync.Destroy;
+var
+  lNotify: TmaxProc;
+begin
+  lNotify := Notify;
+  inherited;
+  lNotify();
+end;
+
+function ObservedScheduler(aPool: Boolean; const aNotify: TmaxProc): IEventNexusScheduler;
+var
+  lAsync: TObservedAsync;
+  lPool: TObservedPool;
+begin
+  if aPool then
+  begin
+    lPool := TObservedPool.Create;
+    lPool.Notify := aNotify;
+    Result := lPool;
+  end else begin
+    lAsync := TObservedAsync.Create;
+    lAsync.Notify := aNotify;
+    Result := lAsync;
+  end;
+end;
+
+function AwaitFlag(var aFlag: Integer): Boolean;
+var
+  lWatch: TStopwatch;
+begin
+  lWatch := TStopwatch.StartNew;
+  while (TInterlocked.CompareExchange(aFlag, 0, 0) = 0) and (lWatch.ElapsedMilliseconds < 5000) do
+    TThread.Sleep(1);
+  Result := TInterlocked.CompareExchange(aFlag, 0, 0) <> 0;
+end;
+
+procedure PostPayload(const aBus: ImaxBus; const aNotify: TmaxProc);
+var
+  lItem: TDeadlinePayload;
+  lPayload: IInterface;
+begin
+  lItem := TDeadlinePayload.Create;
+  lItem.Notify := aNotify;
+  lPayload := lItem;
+  maxBusObj(aBus).PostDelayed<IInterface>(lPayload, 5);
+end;
+
+procedure TTestSchedulerContracts.ReleaseLastDeadline;
+  procedure Verify(const aScheduler: IEventNexusScheduler);
+  var
+    lDelivered, lReleased: Integer;
+    lBus: ImaxBus;
+    lSub: ImaxSubscription;
+  begin
+    lDelivered := 0;
+    lReleased := 0;
+    lBus := TmaxBus.Create(aScheduler);
+    lSub := maxBusObj(lBus).Subscribe<IInterface>(
+      procedure(const aValue: IInterface)
+      begin
+        TInterlocked.Increment(lDelivered);
+      end);
+    PostPayload(lBus, procedure begin TInterlocked.Increment(lReleased); end);
+    Check(AwaitFlag(lDelivered));
+    Check(AwaitFlag(lReleased), 'Idle timer retained its last payload');
+    Check(lSub.WaitAndUnsubscribe(5000));
+  end;
+begin
+  Verify(TmaxRawThreadScheduler.Create);
+  Verify(CreateTTaskScheduler);
+  Verify(CreateMaxAsyncScheduler);
+end;
+
+procedure TTestSchedulerContracts.ReplaceDelayedPool;
+  procedure Verify(aPool: Boolean);
+  var
+    lStarted, lRelease, lDestroyed, lNext: Integer;
+    lScheduler: IEventNexusScheduler;
+  begin
+    lStarted := 0;
+    lRelease := 0;
+    lNext := 0;
+    lDestroyed := 0;
+    lScheduler := ObservedScheduler(aPool, procedure begin TInterlocked.Increment(lDestroyed); end);
+    lScheduler.RunDelayed(
+      procedure
+      begin
+        TInterlocked.Increment(lStarted);
+        AwaitFlag(lRelease);
+      end, 1000);
+    try
+      Check(AwaitFlag(lStarted));
+      lScheduler := TmaxRawThreadScheduler.Create;
+      lScheduler.RunDelayed(procedure begin TInterlocked.Increment(lNext); end, 1000);
+      Check(AwaitFlag(lNext), 'Replacement did not run');
+    finally
+      TInterlocked.Increment(lRelease);
+    end;
+    Check(AwaitFlag(lDestroyed), 'Replaced scheduler did not finish destruction');
+    TInterlocked.Exchange(lNext, 0);
+    lScheduler.RunDelayed(procedure begin TInterlocked.Increment(lNext); end, 1000);
+    Check(AwaitFlag(lNext));
+  end;
+begin
+  Verify(True);
+  Verify(False);
 end;
 
 function TRejectDueThread.CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread;

@@ -113,8 +113,14 @@ begin
   Result :=
     procedure
     begin
-      if aScheduler <> nil then
+      try
         aWork();
+      finally
+        // Drop the captures while the pool still identifies this worker.
+        // Delphi can keep the wrapper itself alive until the next deadline.
+        aWork := nil;
+        aScheduler := nil;
+      end;
     end;
 end;
 
