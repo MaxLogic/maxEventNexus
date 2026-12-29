@@ -44,6 +44,7 @@ uses
   MaxEventNexus.NamedPolicy.Tests in 'src\MaxEventNexus.NamedPolicy.Tests.pas',
   MaxEventNexus.WildcardRouting.Tests in 'src\MaxEventNexus.WildcardRouting.Tests.pas',
   MaxEventNexus.NamedMetrics.Tests in 'src\MaxEventNexus.NamedMetrics.Tests.pas',
+  MaxEventNexus.OrderedDispatch.Tests in 'src\MaxEventNexus.OrderedDispatch.Tests.pas',
   MaxEventNexus.Testing in 'src\MaxEventNexus.Testing.pas';
 
 type

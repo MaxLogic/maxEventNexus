@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Changed
+- Deliver consecutive async posts of a typed topic from one scheduled worker, in post order. A burst no longer schedules every callback separately. A lane returns its worker after 15 ms so other topics get a turn. (NEXUS-1206)
+- Post to an idle typed or GUID topic with one atomic claim instead of the topic monitor and a copied subscriber list. (NEXUS-1206)
+- Add `bench/DispatchCost` to measure dispatch cost and async delivery at a fixed offered load. (NEXUS-1206)
 - Start the private TTask pool with two workers. It can still grow to the same limit when independent jobs need more workers.
 - Fix Win32 receiver and class lookups that put every address in one hash bucket.
 - Release callbacks and payloads when a full or closed mailbox rejects work. Repeated drops previously leaked memory.
