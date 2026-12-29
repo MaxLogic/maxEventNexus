@@ -25,6 +25,9 @@ function CreateTTaskScheduler: IEventNexusScheduler;
 
 implementation
 
+uses
+  maxLogic.EventNexus.Threading.Deadlines;
+
 constructor TmaxTTaskScheduler.Create;
 var
   lCpuCount: Integer;
@@ -97,21 +100,10 @@ begin
   if not ProcAssigned(aProc) then
     Exit;
   lDelayMs := DelayUsToDelayMs(aDelayUs);
-  try
-    TTask.Run(
-      procedure
-      begin
-        if lDelayMs > 0 then
-        begin
-          TThread.Sleep(lDelayMs);
-        end;
-        aProc();
-      end, fPool);
-  except
-    if lDelayMs > 0 then
-      TThread.Sleep(lDelayMs);
-    aProc();
-  end;
+  if lDelayMs = 0 then
+    RunAsync(aProc)
+  else
+    QueueDeadline(Self, aProc, lDelayMs);
 end;
 
 function TmaxTTaskScheduler.IsMainThread: Boolean;

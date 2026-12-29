@@ -19,6 +19,7 @@ type
   TTestSchedulerContracts = class(TmaxTestCase)
   published
     procedure MaxAsyncEnqueueFailureFallsBackOffThread;
+    procedure RejectedDueThreadStillDelivers;
     procedure MaxAsyncDelayedSubmissionFailureFallsBackOffThread;
     procedure RawThreadCreatesDedicatedThreadsForAsyncAndDelayedWork;
     procedure RawThreadRuntimeDelayConversionRoundsUpSubMillisecondWork;
@@ -66,6 +67,11 @@ type
     class function CreatedThreadCount: Integer; static;
     class function LastDelayMs: Integer; static;
     class procedure ResetCreatedThreadCount; static;
+  end;
+
+  TRejectDueThread = class(TmaxRawThreadScheduler)
+  protected
+    function CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread; override;
   end;
 
   TGatedRawThreadScheduler = class(TTestableRawThreadScheduler)
@@ -284,6 +290,26 @@ begin
   if fFailSubmit then
     raise Exception.Create('submit failed');
   inherited SubmitDelayedWork(aProc, aDelayMs);
+end;
+
+function TRejectDueThread.CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread;
+begin
+  raise Exception.Create('Rejected raw worker');
+end;
+
+procedure TTestSchedulerContracts.RejectedDueThreadStillDelivers;
+var
+  lDone: TEvent;
+  lScheduler: IEventNexusScheduler;
+begin
+  lDone := TEvent.Create(nil, True, False, '');
+  try
+    lScheduler := TRejectDueThread.Create;
+    lScheduler.RunDelayed(procedure begin lDone.SetEvent; end, 1000);
+    Check(lDone.WaitFor(3000) = wrSignaled, 'Due callback lost after worker rejection');
+  finally
+    lDone.Free;
+  end;
 end;
 
 procedure TTestSchedulerContracts.MaxAsyncEnqueueFailureFallsBackOffThread;

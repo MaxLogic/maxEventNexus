@@ -22,6 +22,9 @@ type
 
 implementation
 
+uses
+  maxLogic.EventNexus.Threading.Deadlines;
+
 type
   TmaxProcThread = class(TThread)
   private
@@ -82,16 +85,29 @@ var
 begin
   if not ProcAssigned(aProc) then
     Exit;
-  lDelayMs := ResolveDelayMs(aDelayUs);
+  lDelayMs := 0;
+  if aDelayUs > 0 then
+    lDelayMs := ResolveDelayMs(aDelayUs);
   lThread := CreateProcThread(aProc, lDelayMs);
   if lThread = nil then
-    Exit;
+    raise EInvalidOperation.Create('No worker for scheduled callback');
   lThread.Start;
 end;
 
 procedure TmaxRawThreadScheduler.RunAsync(const aProc: TmaxProc);
 begin
-  StartProcThread(aProc, 0);
+  try
+    StartProcThread(aProc, 0);
+  except
+    if not OnDeadlineThread then
+      raise;
+    // The delay was already accepted. Try a plain worker before running inline.
+    try
+      TmaxProcThread.Create(aProc, 0).Start;
+    except
+      aProc();
+    end;
+  end;
 end;
 
 procedure TmaxRawThreadScheduler.RunOnMain(const aProc: TmaxProc);
@@ -107,7 +123,12 @@ end;
 
 procedure TmaxRawThreadScheduler.RunDelayed(const aProc: TmaxProc; aDelayUs: Integer);
 begin
-  StartProcThread(aProc, aDelayUs);
+  if not ProcAssigned(aProc) then
+    Exit;
+  if aDelayUs <= 0 then
+    RunAsync(aProc)
+  else
+    QueueDeadline(Self, aProc, ResolveDelayMs(aDelayUs));
 end;
 
 function TmaxRawThreadScheduler.IsMainThread: Boolean;

@@ -20,6 +20,7 @@ uses
   maxLogic.EventNexus.Threading.RawThread in '..\maxLogic.EventNexus.Threading.RawThread.pas',
   maxLogic.EventNexus.Threading.TTask in '..\maxLogic.EventNexus.Threading.TTask.pas',
   MaxEventNexus.Coalesce.Tests in 'src\MaxEventNexus.Coalesce.Tests.pas',
+  MaxEventNexus.Load in 'src\MaxEventNexus.Load.pas',
   MaxEventNexus.Main.Tests in 'src\MaxEventNexus.Main.Tests.pas',
   MaxEventNexus.Scheduler.Tests in 'src\MaxEventNexus.Scheduler.Tests.pas',
   MaxEventNexus.TopicLookup.Tests in 'src\MaxEventNexus.TopicLookup.Tests.pas',
@@ -405,6 +406,8 @@ begin
     Halt(RunDefaultAsyncRaceProbe);
   if HasArg('--wildcard-benchmark-probe') then
     Halt(RunWildcardBenchmarkProbe);
+  if HasArg('--deadline-probe') then
+    Halt(RunDeadlineProbe);
   if HasArg('--stress-suite') then
     Halt(RunStressSuite);
 

@@ -2,6 +2,10 @@
 
 Run commands from the repository root after `git submodule update --init --recursive`. Windows and native Linux64 use the same [DUnitX runner](MaxEventNexusTests.dpr). It fails on an empty selection or an ignored test. The `RunLegacySuite` test groups several published methods under one DUnitX result, so the reported test count understates the number of cases.
 
+## Measuring delayed work
+
+After building the tests, run `tests\MaxEventNexusTests.exe --deadline-probe`. Each adapter gets 2,000 callbacks due in 1.5 seconds, an ordinary job and a 20 ms timer. Check `async_ms` and `near_ms` against the long delay. The probe counts process threads before and after submission. A guard stops the run early if the first 128 requests add more than 96 threads. The probe fails on early or missing callbacks, a short job stuck behind the long ones, or a truncated run.
+
 ## Windows
 
 With Delphi 12 and DUnitX on the unit search path, run the following in a Windows command prompt.

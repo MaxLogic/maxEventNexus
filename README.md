@@ -230,6 +230,8 @@ Use coalescing when intermediate values can be discarded. For example, a progres
 
 `maxBus.PostDelayedNamed('orders.retry', 30000)` schedules a signal in 30 seconds. The `PostDelayed*` methods take **milliseconds**. Keep the returned `ImaxDelayedPost` to call `IsPending` or `Cancel`. Cancellation succeeds only while the post is pending. When the delay expires, the bus routes the event to the subscribers registered at that time.
 
+The three built-in adapters share one timer thread for positive delays. It wakes for the earliest deadline and submits due work to the chosen adapter. RawThread still creates one thread per callback when it becomes due. A burst of simultaneous deadlines can therefore start many threads. Cancellation prevents delivery but the queue can retain the callback and its payload until the deadline.
+
 A delay of zero permits immediate execution. A positive delay may round up to the timer's resolution. Scheduler requests and coalescing windows use **microseconds**, so a window of `100000` means 100 ms.
 
 ## Recurring posts with maxCron

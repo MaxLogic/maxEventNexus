@@ -38,6 +38,9 @@ function CreateMaxAsyncScheduler: IEventNexusScheduler;
 
 implementation
 
+uses
+  maxLogic.EventNexus.Threading.Deadlines;
+
 threadvar
   gWorkerProcessor: TObject;
 
@@ -116,7 +119,14 @@ begin
     Exit;
   lItem := TMaxAsyncWorkItem.Create(aProc);
   try
-    fProcessor.Add(lItem);
+    // A full queue must not stall deadlines belonging to another scheduler.
+    if OnDeadlineThread then
+    begin
+      if not fProcessor.TryAdd(lItem) then
+        raise EInvalidOperation.Create('Delayed submission queue full');
+    end else begin
+      fProcessor.Add(lItem);
+    end;
   except
     lItem.Free;
     raise;
@@ -129,23 +139,8 @@ begin
 end;
 
 procedure TmaxAsyncScheduler.SubmitDelayedWork(const aProc: TmaxProc; aDelayMs: Integer);
-var
-  lHandle: iAsync; //PALOFF lifetime anchor for async handle until completion callback
-  lSelf: IEventNexusScheduler;
 begin
-  lSelf := Self as IEventNexusScheduler;
-  lHandle := SimpleAsyncCall(
-    procedure
-    begin
-      if aDelayMs > 0 then
-        TThread.Sleep(aDelayMs);
-      lSelf.RunAsync(aProc);
-    end,
-    '',
-    procedure
-    begin
-      lHandle := nil;
-    end);
+  QueueDeadline(Self, aProc, aDelayMs);
 end;
 
 procedure TmaxAsyncScheduler.RunFallbackAsync(const aProc: TmaxProc; aDelayMs: Integer);
