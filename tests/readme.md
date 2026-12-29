@@ -2,6 +2,8 @@
 
 Run commands from the repository root after `git submodule update --init --recursive`. Windows and native Linux64 use the same [DUnitX runner](MaxEventNexusTests.dpr). It fails on an empty selection or an ignored test. The `RunLegacySuite` test groups several published methods under one DUnitX result, so the reported test count understates the number of cases.
 
+See [Linux64 line and branch coverage](../docs/verification/runtime-coverage.md) for the measured gaps and replay commands.
+
 ## Sustained load
 
 Run `tests\MaxEventNexusTests.exe --sustained` separately from the suite under a four-minute process timeout so a blocked producer fails the run. Each of ten rounds creates a bus, starts four publishers and drains 1,000 short-lived subscriptions while they post. Publishers reserve a batch for each registration. Every transient receiver must see at least one post before we drain it. The permanent receiver must see every event ID exactly once. We then fill a 64-slot mailbox, cancel its receiver and pump the queued callbacks. We leave another receiver subscribed with work queued, release the bus and pump again. The run fails on unexpected drops, missing or duplicate events, failed drains or callbacks after shutdown.
