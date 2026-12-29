@@ -12,11 +12,47 @@ type
   [TestFixture]
   TTestPlatformLifetime = class(TmaxTestCase)
   published
+    procedure MailboxOwnerAndDiagnostics;
     procedure LiveWeakTarget;
     procedure DestroyedWeakTarget;
   end;
 
 implementation
+
+procedure TTestPlatformLifetime.MailboxOwnerAndDiagnostics;
+var
+  lMailbox: ImaxMailbox;
+  lWorkerIsOwner: Boolean;
+  lDescription: string;
+  lHits: Integer;
+begin
+  lMailbox := TmaxMailbox.Create;
+  Check(lMailbox.IsCurrent);
+  lWorkerIsOwner := True;
+  lHits := 0;
+  RunTestWorker(
+    procedure
+    begin
+      lWorkerIsOwner := lMailbox.IsCurrent;
+      if not lMailbox.TryPost(
+        procedure
+        begin
+          Inc(lHits);
+        end) then
+        raise Exception.Create('Mailbox rejected the worker post');
+      lDescription := lMailbox.Describe;
+    end);
+  Check(not lWorkerIsOwner);
+  Check(lDescription.Contains('ownerTid=' + UIntToStr(TThread.CurrentThread.ThreadID)));
+  Check(lDescription.Contains('pending=1'));
+  Check(lDescription.Contains('closed=False'));
+  CheckEquals(0, lHits);
+  CheckEquals(1, lMailbox.PumpAll);
+  CheckEquals(1, lHits);
+  lMailbox.Close(True);
+  Check(lMailbox.Describe.Contains('pending=0'));
+  Check(lMailbox.Describe.Contains('closed=True'));
+end;
 
 procedure TTestPlatformLifetime.LiveWeakTarget;
 var

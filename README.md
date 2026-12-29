@@ -338,7 +338,7 @@ That means a type preset now acts as the fallback default for named-of topics wh
 
 ## Sticky and coalescing
 
-- Sticky: `EnableSticky<T>(True)` / `EnableStickyNamed(...)` caches latest event.
+- Sticky: `EnableSticky<T>(True)` / `EnableStickyNamed(...)` caches latest event. If the scheduler rejects a replay, the subscription stays active. The topic counts the failure and reports it to the async error hook when installed.
 - Coalescing: `EnableCoalesceOf<T>(...)`, `EnableCoalesceNamedOf<T>(...)`, `EnableCoalesceGuidOf<T>(...)` keeps latest value per key per window.
 - Changing the selector or window cancels pending keys. The next post starts a fresh window.
 - A `0` coalesce window still flushes on a deferred scheduler turn so one posting burst can settle to the latest value instead of racing an inline flush.
@@ -507,7 +507,8 @@ Review the changes, run the tests and quality checks below, and commit the updat
 ## Tests (DUnitX)
 
 - Build tests: `./build-tests.sh`
-- Build + run tests: `./build-and-run-tests.sh`
+- Build + run tests on Windows from WSL: `./build-and-run-tests.sh`
+- Run the full native Linux64 suite from WSL with [`./build-and-run-tests-linux.sh`](tests/readme.md#native-linux64-in-wsl).
 - Stress runner: `./run-stress.sh`
 - Binary: `tests/MaxEventNexusTests.exe`
 - Coverage depth (current suite): the DUnitX compatibility fixture executes the active published-method regression suite from `tests/src`, including dedicated scheduler-contract coverage.
@@ -516,7 +517,7 @@ Review the changes, run the tests and quality checks below, and commit the updat
 - Diagnostics policy gate: build scripts enforce `build/diagnostics-policy.regex` and fail on untriaged warnings/hints.
 - API coverage proxy: `./build/report-api-test-coverage.sh --enforce-target` (target in `build/api-test-coverage-target.txt`, report in `build/analysis/test-api-coverage.md`).
 
-DUnitX reports native tests individually. One additional test, `RunLegacySuite`, runs the legacy published methods together. The WSL scripts invoke Windows tools. The separate Linux64 [lifetime probe](tests/PlatformLifetimeProbe.dpr) must be compiled and run as a Linux executable.
+DUnitX reports native tests individually. One additional test, `RunLegacySuite`, runs the legacy published methods together. The Linux runner cross-compiles with Delphi on Windows and executes the ELF binary in WSL. The [lifetime probe](tests/PlatformLifetimeProbe.dpr) remains available for a standalone smoke test.
 
 ## Docs
 

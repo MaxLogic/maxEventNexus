@@ -424,7 +424,8 @@ begin
   lRunner.AddLogger(lLogger);
 
   lResults := lRunner.Execute;
-  if lResults.AllPassed then
+  if lResults.AllPassed and (lResults.TestCount > 0) and (lResults.IgnoredCount = 0) and
+    (lResults.PassCount = lResults.TestCount) then
     lExitCode := 0
   else
     lExitCode := 1;

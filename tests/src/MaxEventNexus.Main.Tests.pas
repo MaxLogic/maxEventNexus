@@ -7,11 +7,8 @@ interface
 uses
   // RTL
   Classes, SysUtils, SyncObjs, TypInfo, System.Diagnostics, System.Generics.Collections, System.Rtti,
-  // OS/API
-  Winapi.Windows,
-  // Third-party
-  MaxEventNexus.Testing,
   // Project
+  MaxEventNexus.Testing,
   maxLogic.EventNexus, maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox,
   maxLogic.EventNexus.Threading.Adapter, maxLogic.EventNexus.Threading.MaxAsync,
   maxLogic.EventNexus.Threading.RawThread, maxLogic.EventNexus.Threading.TTask;
@@ -664,7 +661,12 @@ type
 implementation
 
 uses
-  System.IOUtils;
+  System.IOUtils,
+{$IFDEF LINUX}
+  Posix.Stdlib, Posix.SysWait, Posix.Unistd;
+{$ELSE}
+  Winapi.Windows;
+{$ENDIF}
 
 {$IFDEF max_DELPHI}
 type
@@ -1283,7 +1285,22 @@ begin
     raise Exception.CreateFmt('Expected delayed-post detail [%s] but got [%s]', [aExpectedDetail, aCapture.DetailMessage]);
 end;
 
-function RunProcessAndGetExitCode(const aExePath: string; const aArgs: string): Cardinal;
+function RunSelfProbe(const aArgs: string): Cardinal;
+{$IFDEF LINUX}
+var
+  lCommand: UTF8String;
+  lStatus: Integer;
+begin
+  // Only fixed switches reach the shell. The proc link avoids quoting the checkout path.
+  if (aArgs <> '--stress-suite') and (aArgs <> '--default-async-race-probe') then
+    raise EArgumentException.Create('Unknown child probe');
+  lCommand := UTF8String('timeout -k 2s 15s /proc/' + IntToStr(getpid) + '/exe ' + aArgs);
+  lStatus := Posix.Stdlib._system(MarshaledAString(lCommand));
+  if (lStatus = -1) or not WIFEXITED(lStatus) then
+    raise EOSError.CreateFmt('Child probe %s failed with wait status %d', [aArgs, lStatus]);
+  Result := WEXITSTATUS(lStatus);
+end;
+{$ELSE}
 var
   lCommandLine: string;
   lExitCode: Cardinal;
@@ -1293,11 +1310,11 @@ begin
   FillChar(lStartupInfo, SizeOf(lStartupInfo), 0);
   lStartupInfo.cb := SizeOf(lStartupInfo);
   FillChar(lProcessInfo, SizeOf(lProcessInfo), 0);
-  lCommandLine := '"' + aExePath + '"';
+  lCommandLine := '"' + ParamStr(0) + '"';
   if aArgs <> '' then
     lCommandLine := lCommandLine + ' ' + aArgs;
   UniqueString(lCommandLine);
-  if not CreateProcess(nil, PChar(lCommandLine), nil, nil, False, 0, nil, PChar(ExtractFilePath(aExePath)),
+  if not CreateProcess(nil, PChar(lCommandLine), nil, nil, False, CREATE_NO_WINDOW, nil, PChar(ExtractFilePath(ParamStr(0))),
     lStartupInfo, lProcessInfo) then
     raise EOSError.CreateFmt('CreateProcess failed (%d) for %s', [GetLastError, lCommandLine]);
   try
@@ -1311,6 +1328,7 @@ begin
     CloseHandle(lProcessInfo.hProcess);
   end;
 end;
+{$ENDIF}
 
 procedure TABATarget.OnInt(const aValue: integer);
 begin
@@ -2999,7 +3017,7 @@ procedure TTestStress.StressSuiteSwitchRunsSuccessfully;
 var
   lExitCode: Cardinal;
 begin
-  lExitCode := RunProcessAndGetExitCode(ParamStr(0), '--stress-suite');
+  lExitCode := RunSelfProbe('--stress-suite');
   CheckEquals(0, Integer(lExitCode),
     Format('Stress suite switch reported exit code %d', [lExitCode]));
 end;
@@ -10786,6 +10804,40 @@ begin
   end;
 end;
 
+type
+  // The handler signals before delayed error reporting finishes. Join the worker
+  // before the next test can install a different process-wide error hook.
+  TJoinedDelayScheduler = class(TmaxRawThreadScheduler)
+  private
+    fWorker: TThread;
+  protected
+    function CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread; override;
+  public
+    procedure Join;
+  end;
+
+function TJoinedDelayScheduler.CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread;
+begin
+  if fWorker <> nil then
+    raise Exception.Create('Join the previous delayed probe first');
+  Result := inherited CreateProcThread(aProc, aDelayMs);
+  Result.FreeOnTerminate := False;
+  fWorker := Result;
+end;
+
+procedure TJoinedDelayScheduler.Join;
+begin
+  if fWorker = nil then
+    Exit;
+  try
+    fWorker.WaitFor;
+    if fWorker.FatalException <> nil then
+      raise Exception.Create('Delayed failure escaped the scheduler callback');
+  finally
+    FreeAndNil(fWorker);
+  end;
+end;
+
 procedure TTestDelayedPosting.TypedDelayedFailureWithoutAsyncHookStaysSilent;
 const
   cDelayMs = 25;
@@ -10795,15 +10847,17 @@ var
   lHandle: ImaxDelayedPost;
   lHits: integer;
   lPrevScheduler: IEventNexusScheduler;
+  lScheduler: TJoinedDelayScheduler;
   lSub: ImaxSubscription;
 begin
   lBus := maxBus;
   lDone := TEvent.Create(nil, True, False, '');
   lPrevScheduler := maxGetAsyncScheduler;
   lHits := 0;
+  lScheduler := TJoinedDelayScheduler.Create;
   try
     lBus.Clear;
-    maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
+    maxSetAsyncScheduler(lScheduler);
     maxSetAsyncErrorHandler(nil);
 
     lSub := maxBusObj(lBus).Subscribe<integer>(
@@ -10827,10 +10881,14 @@ begin
     CheckEquals(1, lHits);
     Check(not lHandle.IsPending, 'Delayed handle should not remain pending after the failing delayed post runs');
   finally
-    RestoreAsyncSchedulerState(lPrevScheduler);
-    lSub := nil;
-    lBus.Clear;
-    lDone.Free;
+    try
+      lScheduler.Join;
+    finally
+      RestoreAsyncSchedulerState(lPrevScheduler);
+      lSub := nil;
+      lBus.Clear;
+      lDone.Free;
+    end;
   end;
 end;
 
@@ -11005,6 +11063,7 @@ var
   lGuid: TFailureProbe;
   lName: TFailureProbe;
   lPrevScheduler: IEventNexusScheduler;
+  lScheduler: TJoinedDelayScheduler;
 begin
   lBus := maxBus;
   lPrevScheduler := maxGetAsyncScheduler;
@@ -11014,9 +11073,10 @@ begin
   lGuid.Hits := 0;
   lName.Subscription := nil;
   lGuid.Subscription := nil;
+  lScheduler := TJoinedDelayScheduler.Create;
   try
     lBus.Clear;
-    maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
+    maxSetAsyncScheduler(lScheduler);
     maxSetAsyncErrorHandler(nil);
 
     lName.Subscription := lBus.SubscribeNamed('delayed.silent.named',
@@ -11031,6 +11091,7 @@ begin
     Check(lName.Subscription.IsActive);
     Check(lBus.PostDelayedNamed('delayed.silent.named', cDelayMs) <> nil);
     Check(lName.Done.WaitFor(2000) = wrSignaled, 'Named delayed failure without hook should still execute the delayed post');
+    lScheduler.Join;
     CheckEquals(1, lName.Hits);
 
     lGuid.Subscription := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
@@ -11047,12 +11108,16 @@ begin
     Check(lGuid.Done.WaitFor(2000) = wrSignaled, 'Guid delayed failure without hook should still execute the delayed post');
     CheckEquals(1, lGuid.Hits);
   finally
-    RestoreAsyncSchedulerState(lPrevScheduler);
-    lGuid.Subscription := nil;
-    lName.Subscription := nil;
-    lBus.Clear;
-    lGuid.Done.Free;
-    lName.Done.Free;
+    try
+      lScheduler.Join;
+    finally
+      RestoreAsyncSchedulerState(lPrevScheduler);
+      lGuid.Subscription := nil;
+      lName.Subscription := nil;
+      lBus.Clear;
+      lGuid.Done.Free;
+      lName.Done.Free;
+    end;
   end;
 end;
 
@@ -11309,7 +11374,7 @@ procedure TTestSchedulers.DefaultAsyncProbeReturnsSingleInstanceAcrossThreads;
 var
   lExitCode: Cardinal;
 begin
-  lExitCode := RunProcessAndGetExitCode(ParamStr(0), '--default-async-race-probe');
+  lExitCode := RunSelfProbe('--default-async-race-probe');
   CheckEquals(0, Integer(lExitCode),
     Format('DefaultAsync race probe reported exit code %d', [lExitCode]));
 end;

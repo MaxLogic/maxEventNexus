@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $lTokenPath)) {
 }
 
 $lTestPaths = @(
-  (Join-Path $lRootDir 'tests/src/MaxEventNexus.Main.Tests.pas'),
+  Get-ChildItem -LiteralPath (Join-Path $lRootDir 'tests/src') -Filter '*.pas' -File -Recurse | Select-Object -ExpandProperty FullName
   (Join-Path $lRootDir 'tests/MaxEventNexusTests.dpr')
 )
 
@@ -38,7 +38,7 @@ $lUncovered = @()
 foreach ($lToken in $lTokens) {
   $lFound = $false
   foreach ($lTestPath in $lTestPaths) {
-    if (Select-String -Path $lTestPath -SimpleMatch -Quiet -Pattern $lToken) {
+    if (Select-String -LiteralPath $lTestPath -CaseSensitive -SimpleMatch -Quiet -Pattern $lToken) {
       $lFound = $true
       break
     }
@@ -89,11 +89,11 @@ if ($EnforceTarget.IsPresent) {
   }
 
   if ($lPercent -lt $lTarget) {
-    Write-Host "FAIL: API coverage proxy $lPercent% is below target $lTarget%."
-    Write-Host "      See report: $lOutputPath"
+    Write-Output "FAIL: API coverage proxy $lPercent% is below target $lTarget%."
+    Write-Output "      See report: $lOutputPath"
     exit 1
   }
 }
 
-Write-Host "API coverage proxy: $lCovered/$lTotal ($lPercent%)."
-Write-Host "Report written: $lOutputPath"
+Write-Output "API coverage proxy: $lCovered/$lTotal ($lPercent%)."
+Write-Output "Report written: $lOutputPath"

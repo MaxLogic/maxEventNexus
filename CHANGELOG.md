@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Changed
+- Report rejected sticky replays through topic exception counts and the async error hook while keeping subscriptions active.
+- Run the full native Linux64 DUnitX suite from WSL with `build-and-run-tests-linux.sh`. Test runs now fail on empty or ignored selections. Windows and WSL API checks cover mailbox and lifetime operations across the test units.
 - Release scheduler benchmark buses and join metric readers before freeing each run's state, including failure paths. (NEXUS-1196)
 - Reduce first-post costs for many names by copying only the affected metrics bucket and its directory. (NEXUS-1191)
 - Route named posts once and report the actual queue admission result. Avoid copying obviously different prefixes and allocating result arrays on wildcard misses. (NEXUS-1190)
