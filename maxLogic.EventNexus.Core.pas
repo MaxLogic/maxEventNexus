@@ -1091,6 +1091,7 @@ type
   private
     fOwner: TmaxBus;
     fManualUsers: Integer;
+    [volatile] fEntries: Integer;
     [volatile] fPins: Integer;
   public
     constructor Create(aOwner: TmaxBus);
@@ -5587,8 +5588,9 @@ function TBusLifetime.TryEnter(out aPin: ImaxBus): Boolean;
 begin
   TMonitor.Enter(Self);
   try
-    // Abandoned may look without the monitor, so the pin count must never lag behind the references.
+    // Abandoned looks without the monitor. Count the pin, then the entry, then take the reference.
     Inc(fPins);
+    Inc(fEntries);
     Result := (fOwner <> nil) and fOwner.PinOwner(aPin);
     if aPin <> nil then
       Exit;
@@ -5608,6 +5610,9 @@ begin
     if aPin <> nil then
     begin
       fOwner.UnpinOwner(aPin);
+      // Only our reference is left, so the bus ends with it. Nobody may enter before the caller releases it.
+      if aPin <> nil then
+        fOwner := nil;
       Dec(fPins);
       Exit;
     end;
@@ -5622,13 +5627,14 @@ end;
 // The caller must hold a pin.
 function TBusLifetime.Abandoned: Boolean;
 var
-  lPins: Integer;
+  lEntries, lPins: Integer;
 begin
   if fManualUsers <> 0 then
     Exit(fOwner = nil);
   // Every pin also owns a reference. Any difference is a reference held outside the bus.
+  lEntries := fEntries;
   lPins := fPins;
-  if (fOwner.fRefCount > lPins) and (fPins = lPins) then
+  if (fOwner.fRefCount > lPins) and (fEntries = lEntries) then
     Exit(False);
   TMonitor.Enter(Self);
   try
@@ -6706,8 +6712,8 @@ begin
     // The claim keeps this array alive. Copying the reference would cost two contended atomics per post.
     lSubs := Pointer(aTopic.fSubs);
     aAccepted := lSubs = nil;
-    // Another thread may have added a deferred subscriber since the first check.
-    if aTopic.fHasDeferredFast <> 0 then
+    // Another thread may have added a deferred subscriber since the first check. An empty list still accepts the post.
+    if not aAccepted and (aTopic.fHasDeferredFast <> 0) then
       DispatchTypedSubscribers<t>(aTopic.fMetricName, aTopic, TArray<TTypedSubscriber<t>>(lSubs), nil, aEvent, True,
         aAccepted, aMailboxAccepted)
     else if not aAccepted then

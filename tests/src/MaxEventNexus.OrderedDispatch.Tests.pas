@@ -27,6 +27,7 @@ type
     procedure ClearReleasesWaitingPayloads;
     procedure BusReleaseStopsTheBacklog;
     procedure BusReleaseStopsParallelLanes;
+    procedure ReleasedBusRejectsAQueuedLane;
     procedure SchedulerSwapMovesTheBacklog;
     procedure UnsubscribeSkipsTheBacklog;
     procedure HandlerFailureKeepsTheLaneRunning;
@@ -42,6 +43,7 @@ type
     procedure SubscriberChurnLosesNothing;
     procedure NewAsyncSubscriberNeverRunsInline;
     procedure EarlierAsyncSubscriberMissesNothing;
+    procedure EmptyTopicAcceptsDuringSubscribe;
     procedure ClearNeverReentersAHandler;
     procedure ClearChurnReleasesEverything;
   end;
@@ -151,6 +153,20 @@ begin
     end;
 end;
 
+// Spins, because these tests need the next step to follow at once.
+procedure SpinUntil(var aCounter: Integer; aMinimum: Integer);
+var
+  lStart: UInt64;
+begin
+  lStart := TThread.GetTickCount64;
+  while TInterlocked.CompareExchange(aCounter, 0, 0) < aMinimum do
+  begin
+    if TThread.GetTickCount64 - lStart > cWaitMs then
+      raise EInvalidOpException.Create('The expected call never came');
+    TThread.SpinWait(5);
+  end;
+end;
+
 function StartWorkers(aCount: Integer; const aWork: TProc<Integer>): TObjectList<TThread>;
 var
   i: Integer;
@@ -175,6 +191,34 @@ begin
   end;
   aWorkers.Free;
   Assert.IsFalse(lFailed, 'Test worker failed');
+end;
+
+function CountingHandler(var aHits: Integer): TmaxProcOf<IInterface>;
+var
+  lHits: PInteger;
+begin
+  lHits := @aHits;
+  Result :=
+    procedure(const aValue: IInterface)
+    begin
+      TInterlocked.Increment(lHits^);
+    end;
+end;
+
+// Stays inside its first call until the bus reference is gone.
+function SlowHandler(var aEntered, aFinished: Integer): TmaxProcOf<Integer>;
+var
+  lEntered, lFinished: PInteger;
+begin
+  lEntered := @aEntered;
+  lFinished := @aFinished;
+  Result :=
+    procedure(const aValue: Integer)
+    begin
+      TInterlocked.Increment(lEntered^);
+      SpinUntil(lEntered^, 2);
+      TInterlocked.Increment(lFinished^);
+    end;
 end;
 
 { TTestAsyncLane }
@@ -542,6 +586,58 @@ begin
   finally
     lGate.Free;
   end;
+end;
+
+procedure TTestAsyncLane.ReleasedBusRejectsAQueuedLane;
+const
+  cRounds = 3000;
+var
+  i, lEntered, lFinished, lLate: Integer;
+  lBus: ImaxBus;
+  lQueued: array[1..2] of TmaxProc;
+  lSubs: array[1..2] of ImaxSubscription;
+
+  procedure QueueBothLanes;
+  var
+    lHeld: THeldScheduler;
+  begin
+    lHeld := THeldScheduler.Create;
+    lBus := TmaxBus.Create(lHeld);
+    lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(SlowHandler(lEntered, lFinished), TmaxDelivery.Async);
+    lSubs[2] := maxBusObj(lBus).Subscribe<IInterface>(CountingHandler(lLate), TmaxDelivery.Async);
+    PostRange(lBus, 1, 1);
+    maxBusObj(lBus).Post<IInterface>(nil);
+    lQueued[1] := lHeld.Queue.Dequeue();
+    lQueued[2] := lHeld.Queue.Dequeue();
+  end;
+
+begin
+  lLate := 0;
+  for i := 1 to cRounds do
+  begin
+    lEntered := 0;
+    lFinished := 0;
+    QueueBothLanes;
+    FinishWorkers(StartWorkers(3,
+      procedure(aWorker: Integer)
+      begin
+        case aWorker of
+          0:
+            lQueued[1]();
+          1:
+            begin
+              // The first lane now holds the last reference. Start the second one while the first leaves.
+              SpinUntil(lFinished, 1);
+              lQueued[2]();
+            end;
+        else
+          SpinUntil(lEntered, 1);
+          lBus := nil;
+          TInterlocked.Increment(lEntered);
+        end;
+      end));
+  end;
+  CheckEquals(0, lLate, 'A released bus delivered queued work');
 end;
 
 procedure TTestAsyncLane.SchedulerSwapMovesTheBacklog;
@@ -942,8 +1038,8 @@ begin
       lFirst[2] := 0;
       lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(FirstEventHandler(lFirst[1]), TmaxDelivery.Async);
       lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(FirstEventHandler(lFirst[2]));
-      while (TInterlocked.CompareExchange(lFirst[1], 0, 0) = 0) or (TInterlocked.CompareExchange(lFirst[2], 0, 0) = 0) do
-        TThread.Yield;
+      SpinUntil(lFirst[1], 1);
+      SpinUntil(lFirst[2], 1);
       if lFirst[1] > lFirst[2] then
         Inc(lBad);
       lSubs[1].WaitAndUnsubscribe(cWaitMs);
@@ -955,18 +1051,6 @@ begin
   end;
   CheckEquals(0, lBad, 'A later subscriber got an event that an earlier one missed');
   lKeep.Unsubscribe;
-end;
-
-function CountingHandler(var aHits: Integer): TmaxProcOf<IInterface>;
-var
-  lHits: PInteger;
-begin
-  lHits := @aHits;
-  Result :=
-    procedure(const aValue: IInterface)
-    begin
-      TInterlocked.Increment(lHits^);
-    end;
 end;
 
 // Every subscription counts its own callers.
@@ -998,6 +1082,51 @@ begin
     Result[i] := maxBusObj(aBus).Subscribe<Integer>(ExclusiveHandler(aBad, aHits));
 end;
 
+procedure TTestTopicClaim.EmptyTopicAcceptsDuringSubscribe;
+const
+  cRounds = 30000;
+var
+  i, lPosted, lRejected, lRound: Integer;
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lWorkers: TObjectList<TThread>;
+begin
+  lPosted := 0;
+  lRejected := 0;
+  lRound := 0;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  // Leave an existing topic without subscribers.
+  maxBusObj(lBus).Subscribe<Integer>(IndexedHandler(0, nil)).Unsubscribe;
+  lWorkers := StartWorkers(1,
+    procedure(aProducer: Integer)
+    var
+      j: Integer;
+    begin
+      for j := 1 to cRounds do
+      begin
+        SpinUntil(lRound, j);
+        if not maxBusObj(lBus).TryPost<Integer>(j) then
+          TInterlocked.Increment(lRejected);
+        TInterlocked.Increment(lPosted);
+      end;
+    end);
+  try
+    for i := 1 to cRounds do
+    begin
+      TInterlocked.Increment(lRound);
+      lSub := maxBusObj(lBus).Subscribe<Integer>(
+        procedure(const aValue: Integer)
+        begin
+        end, TmaxDelivery.Async);
+      SpinUntil(lPosted, i);
+      lSub.Unsubscribe;
+    end;
+  finally
+    FinishWorkers(lWorkers);
+  end;
+  CheckEquals(0, lRejected, 'A post saw neither an empty topic nor its new subscriber');
+end;
+
 procedure TTestTopicClaim.ClearNeverReentersAHandler;
 const
   cRounds = 20000;
@@ -1023,8 +1152,7 @@ begin
     begin
       TInterlocked.Exchange(lHits, 0);
       lSubs := SubscribeExclusive(lBus, cSubscribers, lBad, lHits);
-      while TInterlocked.CompareExchange(lHits, 0, 0) = 0 do
-        TThread.SpinWait(5);
+      SpinUntil(lHits, 1);
       lBus.Clear;
     end;
   finally
