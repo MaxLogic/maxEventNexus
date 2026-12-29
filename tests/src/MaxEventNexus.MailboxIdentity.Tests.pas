@@ -12,6 +12,7 @@ type
   [TestFixture]
   TTestMailboxIdentity = class(TmaxTestCase)
   published
+    procedure NamedTopicKeepsCaseSensitiveMailboxKeys;
     procedure SeparateBusesKeepBothSlots;
     procedure ClearOnlyPurgesOwner;
     procedure ForeignSlotCannotBypassCapacity;
@@ -27,6 +28,36 @@ end;
 function EmptyEventKey(const aValue: IIntEvent): string;
 begin
   Result := '';
+end;
+
+procedure TTestMailboxIdentity.NamedTopicKeepsCaseSensitiveMailboxKeys;
+var
+  lBus: ImaxBus;
+  lMailbox: ImaxMailbox;
+  lSub: ImaxSubscription;
+  lValues: string;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lMailbox := TmaxMailbox.Create;
+  lSub := maxBusObj(lBus).SubscribeNamedOfIn<string>('value', lMailbox,
+    procedure(const aValue: string)
+    begin
+      lValues := lValues + aValue;
+    end,
+    function(const aValue: string): string
+    begin
+      Result := Copy(aValue, 1, 1);
+    end);
+  try
+    maxBusObj(lBus).PostNamedOf<string>('VALUE', 'K1');
+    maxBusObj(lBus).PostNamedOf<string>('Value', 'k2');
+    maxBusObj(lBus).PostNamedOf<string>('value', 'K3');
+    CheckEquals(2, lMailbox.PendingCount);
+    CheckEquals(2, lMailbox.PumpAll);
+    CheckEquals('K3k2', lValues);
+  finally
+    lSub.Unsubscribe;
+  end;
 end;
 
 procedure TTestMailboxIdentity.SeparateBusesKeepBothSlots;
