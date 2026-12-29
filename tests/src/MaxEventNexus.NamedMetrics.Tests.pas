@@ -12,6 +12,10 @@ type
   [TestFixture]
   TTestNamedMetrics = class(TmaxTestCase)
   published
+    procedure UnicodeExactWildcardAndStats;
+    procedure UnicodeStickyAndPolicy;
+    procedure AttributedPayloadUsesNameComparer;
+    procedure OrdinalDoesNotExpandNames;
     procedure ConcurrentCreationAndReads;
     procedure CaseFoldedTotalsAfterClear;
     procedure RetainedIndexIsImmutable;
@@ -19,10 +23,129 @@ type
 
 implementation
 
+const
+  cLower = #$0142'odz';
+  cUpper = #$0141'ODZ';
+
 type
+  TNamedTarget = class
+  public
+    Value: Integer;
+    [maxSubscribe(cLower)]
+    procedure Receive(const aValue: Integer);
+  end;
+
   TReaderProgress = record
     Finished, Reads: Integer;
   end;
+
+procedure TNamedTarget.Receive(const aValue: Integer);
+begin
+  Inc(Value, aValue);
+end;
+
+procedure TTestNamedMetrics.UnicodeExactWildcardAndStats;
+var
+  lBus: ImaxBus;
+  lExact, lWild: ImaxSubscription;
+  lOrder, lMetric: string;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lExact := lBus.SubscribeNamed(cLower,
+    procedure
+    begin
+      lOrder := lOrder + 'E';
+    end);
+  lWild := maxBusObj(lBus).SubscribeNamedWildcard(#$0142'*',
+    procedure
+    begin
+      lOrder := lOrder + 'W';
+    end);
+  maxSetDispatchTrace(
+    procedure(const aTrace: TmaxDispatchTrace)
+    begin
+      if aTrace.Kind = TraceInvokeStart then
+        lMetric := aTrace.Topic;
+    end);
+  try
+    lBus.PostNamed(cUpper);
+    lBus.PostNamed(cLower);
+    CheckEquals('EWEW', lOrder);
+    CheckEquals(cUpper, lMetric);
+    CheckEquals(2, maxBusObj(lBus).GetStatsNamed(cUpper).PostsTotal);
+    CheckEquals(4, maxBusObj(lBus).GetStatsNamed(cLower).DeliveredTotal);
+    CheckEquals(2, maxBusObj(lBus).GetTotals.PostsTotal);
+  finally
+    maxSetDispatchTrace(nil);
+    lWild.Unsubscribe;
+    lExact.Unsubscribe;
+  end;
+end;
+
+procedure TTestNamedMetrics.UnicodeStickyAndPolicy;
+var
+  lOwner: ImaxBus;
+  lBus: TmaxBus;
+  lSub: ImaxSubscription;
+  lValue: Integer;
+begin
+  lOwner := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lBus := maxBusObj(lOwner);
+  lBus.SetQueuePresetNamed(cLower, TmaxQueuePreset.State);
+  lBus.EnableStickyNamed(cUpper, True);
+  lBus.PostNamedOf<Integer>(cLower, 3);
+  lValue := 0;
+  lSub := lBus.SubscribeNamedOf<Integer>(cUpper,
+    procedure(const aValue: Integer)
+    begin
+      Inc(lValue, aValue);
+    end);
+  CheckEquals(3, lValue);
+  CheckEquals(TmaxBus.PolicyForPreset(TmaxQueuePreset.State).MaxDepth, lBus.GetPolicyNamed(cUpper).MaxDepth);
+  CheckEquals(1, lBus.GetStatsNamed(cUpper).PostsTotal);
+  lBus.PostNamedOf<Integer>(cLower, 4);
+  CheckEquals(7, lValue);
+  CheckEquals(2, lBus.GetStatsNamed(cLower).PostsTotal);
+  lSub.Unsubscribe;
+end;
+
+procedure TTestNamedMetrics.AttributedPayloadUsesNameComparer;
+var
+  lTarget: TNamedTarget;
+begin
+  maxBus.Clear;
+  lTarget := TNamedTarget.Create;
+  try
+    AutoSubscribe(lTarget);
+    maxBusObj.PostNamedOf<Integer>(cUpper, 7);
+    maxBusObj.PostNamedOf<Integer>('a' + cLower, 9);
+    CheckEquals(7, lTarget.Value);
+  finally
+    AutoUnsubscribe(lTarget);
+    lTarget.Free;
+    maxBus.Clear;
+  end;
+end;
+
+procedure TTestNamedMetrics.OrdinalDoesNotExpandNames;
+var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lHits: Integer;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lHits := 0;
+  lSub := lBus.SubscribeNamed('stra'#$00DF'e',
+    procedure
+    begin
+      Inc(lHits);
+    end);
+  lBus.PostNamed('STRASSE');
+  CheckEquals(0, lHits);
+  lBus.PostNamed('STRA'#$00DF'E');
+  CheckEquals(1, lHits);
+  lSub.Unsubscribe;
+end;
 
 procedure TTestNamedMetrics.ConcurrentCreationAndReads;
 const

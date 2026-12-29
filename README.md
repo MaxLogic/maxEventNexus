@@ -283,6 +283,8 @@ Timing note:
 
 ## Queue policies
 
+Named topics use Foundation's `TFastCaseAwareComparer.OrdinalIgnoreCase` for exact and wildcard delivery, typed payloads, attributed handlers, sticky settings, queue policies and statistics. For example, posting `ŁODZ` reaches both `łodz` and `ł*` and updates the same counters. Matching folds individual UTF-16 code units without locale rules, Unicode normalization or multi-character expansions. Existing applications that depend on locale-specific matches should check their topic names. Mailbox coalescing keys remain case-sensitive.
+
 `PostResultNamed` selects the exact subscribers first, then matching wildcards by longest prefix and registration order. A miss without a sticky setting or existing topic returns `NoTopic`. A busy topic returns `Queued` when it admits the post. An accepted mailbox handoff also reports `Queued`. If every effective receiver rejects inline, the result is `Dropped`. A later mailbox rejection during deferred delivery appears in the drop counters.
 
 The queue continues to drain accepted work after a synchronous handler fails. The caller draining the queue receives the aggregate error after the drain. A positive coalescing window still waits when the scheduler rejects the timer request.

@@ -924,7 +924,7 @@ var
 implementation
 
 uses
-  System.Hash,
+  System.Character,
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ENDIF}
@@ -932,8 +932,7 @@ uses
   Posix.SysMman, Posix.Unistd,
   {$ENDIF}
   maxLogic.EventNexus.Threading.MaxAsync,
-  maxLogic.EventNexus.Threading.RawThread
-  ;
+  maxLogic.EventNexus.Threading.RawThread, MaxLogic.StrUtils;
 
 resourcestring
   SAggregateOccurred = '%d exception(s) occurred';
@@ -944,6 +943,7 @@ const
 
 
 var
+  gTopicNames: IEqualityComparer<string>;
   gMetricSample: TOnMetricSample = nil;
   gMetricSampleIntervalTicks: UInt64 = 0;
   gBusLock: TmaxMonitorObject = nil;
@@ -1477,10 +1477,11 @@ begin
     Exit(True);
   if Length(aName) < Length(aPrefix) then
     Exit(False);
-  // SameText folds ASCII case. Reject different initial letters before copying.
-  if (Ord(aName[1]) or $20) <> (Ord(aPrefix[1]) or $20) then
+  // Only ASCII pairs can use the cheap rejection before copying the prefix.
+  if (Ord(aName[1]) < 128) and (Ord(aPrefix[1]) < 128) and
+    ((Ord(aName[1]) or $20) <> (Ord(aPrefix[1]) or $20)) then
     Exit(False);
-  Result := SameText(Copy(aName, 1, Length(aPrefix)), aPrefix);
+  Result := gTopicNames.Equals(Copy(aName, 1, Length(aPrefix)), aPrefix);
 end;
 
 class function TmaxBus.TryParseWildcardPattern(const aPattern: TmaxString; out aPrefix: TmaxString): boolean;
@@ -2281,7 +2282,7 @@ end;
 
 function NameEquals(const aLeft: TmaxString; const aRight: TmaxString): boolean; inline;
 begin
-  Result := SameText(aLeft, aRight);
+  Result := gTopicNames.Equals(aLeft, aRight);
 end;
 
 function TypeMetricName(const aInfo: PTypeInfo): TmaxString; inline;
@@ -2290,13 +2291,18 @@ begin
 end;
 
 function NamedMetricName(const aName: TmaxString): TmaxString; inline;
+var
+  i: Integer;
 begin
-  Result := UpperCase(aName);
+  // Fold each UTF-16 code unit like the Foundation comparer, without locale expansions.
+  SetLength(Result, Length(aName));
+  for i := 1 to Length(aName) do
+    Result[i] := aName[i].ToUpper;
 end;
 
 function NamedTypeMetricName(const aName: TmaxString; const aInfo: PTypeInfo): TmaxString; inline;
 begin
-  Result := UpperCase(aName) + ':' + GetTypeName(aInfo);
+  Result := NamedMetricName(aName) + ':' + GetTypeName(aInfo);
 end;
 
 function GuidMetricName(const aGuid: TGuid): TmaxString; inline;
@@ -2346,7 +2352,7 @@ const
 
 function NamedBucket(const aName: TmaxString): Integer;
 begin
-  Result := THashFNV1a32.GetHashValue(NamedMetricName(aName)) and (cNamedBucketCount - 1);
+  Result := gTopicNames.GetHashCode(aName) and (cNamedBucketCount - 1);
 end;
 
 function TmaxMetricsIndex.AddNamed(const aNameKey: TmaxString; const aTopic: TmaxTopicBase): ImaxMetricsIndex;
@@ -3955,7 +3961,7 @@ begin
     for lIdx := 0 to fAutoBridgeSubs.Count - 1 do
     begin
       lEntry := fAutoBridgeSubs[lIdx];
-      if (lEntry.Kind <> AutoBridgeNamedTyped) or (lEntry.ParamType <> aParamType) or (lEntry.NameKey <> aNameKey) then
+      if (lEntry.Kind <> AutoBridgeNamedTyped) or (lEntry.ParamType <> aParamType) or not NameEquals(lEntry.NameKey, aNameKey) then
         Continue;
       if Assigned(lEntry.StateObj) and (not lEntry.StateObj.IsActive) then
         Continue;
@@ -4837,13 +4843,13 @@ begin
   fNamedWildcardLock := TmaxMonitorObject.Create;
   fMetricsIndex := TmaxMetricsIndex.CreateEmpty;
   fTyped := TmaxTypeTopicDict.Create([doOwnsValues]);
-  fNamed := TmaxNameTopicDict.Create([doOwnsValues], TIStringComparer.Ordinal);
-  fNamedTyped := TmaxNameTypeTopicDict.Create([doOwnsValues], TIStringComparer.Ordinal);
+  fNamed := TmaxNameTopicDict.Create([doOwnsValues], gTopicNames);
+  fNamedTyped := TmaxNameTypeTopicDict.Create([doOwnsValues], gTopicNames);
 	fGuid := TmaxGuidTopicDict.Create([doOwnsValues]);
 	fStickyTypes := TmaxBoolDictOfTypeInfo.Create;
-	fStickyNames := TmaxBoolDictOfString.Create(TIStringComparer.Ordinal);
+	fStickyNames := TmaxBoolDictOfString.Create(gTopicNames);
 	fPresetTypes := TmaxPresetDictOfTypeInfo.Create;
-  fPresetNames := TmaxPresetDictOfString.Create(TIStringComparer.Ordinal);
+  fPresetNames := TmaxPresetDictOfString.Create(gTopicNames);
   fPresetGuids := TmaxPresetDictOfGuid.Create;
   SetLength(fNamedWildcardSubs, 0);
   SetLength(fNamedWildcardSnapshot, 0);
@@ -5020,7 +5026,7 @@ var
   lKvName: TPair<TmaxString, TmaxTypeTopicDict>;
   lEffectivePreset: TmaxQueuePreset;
 begin
-  lNamePresets := TmaxPresetDictOfString.Create(TIStringComparer.Ordinal);
+  lNamePresets := TmaxPresetDictOfString.Create(gTopicNames);
   try
   fConfigLock.BeginWrite;
   try
@@ -7143,6 +7149,7 @@ begin
 end;
 
 initialization
+  gTopicNames := TFastCaseAwareComparer.OrdinalIgnoreCase;
   gBusLock := TmaxMonitorObject.Create;
   gAsyncLock := TmaxMonitorObject.Create;
   maxSetMetricSampleInterval(1000);
