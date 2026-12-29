@@ -47,6 +47,20 @@ A repeat at 1500 measured 18.781 to 3.863 for distinct names (p95 18.979 to 4.95
 
 In separate instrumented builds at 1500 names, time from entry into `PublishMetricNamedTopic` through index assignment fell from 15.602 to 1.190 microseconds per post (median of 20 batches). Summing the previous row count at each resize gave 1,124,250 copied rows before and 34,738 after. The new directory also copies up to 32 bucket references per insertion. The retained Win32 row data is still 12,000 bytes for 1500 two-pointer rows, plus 128 bytes for the directory and up to 32 additional array headers. These are layout costs, excluding strings and allocator overhead. No process memory measurement was made. Names are retained as before, and colliding names still share a linear scan.
 
+### Foundation topic comparison, 29 December 2026
+
+We ran the same two commands above against e9e7303 and ab3d991 with Delphi 12 Win32 Release on the same host. We pinned the producer to logical CPU 30 and alternated builds in the order old, new, new, old. Each cell gives the median and nearest-rank p95 of all batch means in microseconds per post. Both builds passed the harness delivery and statistics checks.
+
+| Workload | Batches per build | Before | Foundation |
+| --- | ---: | ---: | ---: |
+| PostNamed, exact only | 42 | 1.8354 / 1.9519 | 0.8866 / 0.9453 |
+| PostNamed, 256 misses | 42 | 3.0686 / 3.1243 | 2.0598 / 2.1023 |
+| PostResultNamed, 256 misses | 42 | 3.0699 / 3.1210 | 2.0686 / 2.1415 |
+| 1500 distinct names | 40 | 3.7024 / 3.7633 | 3.2390 / 3.3063 |
+| 1500 repeated posts | 40 | 1.5635 / 1.6197 | 1.2002 / 1.2312 |
+
+The input names are ASCII. These figures cover the entire routing change, including metric labels and bucket selection. They do not predict contention or Unicode throughput. The Win32 compiler reported 27,496 more bytes of code and 148,864 more bytes of data for BenchHarness after adding StrUtils. We did not measure resident memory.
+
 ## EventNexus workload (`BenchHarness.pas`)
 
 Purpose:
