@@ -1,10 +1,10 @@
-# Benchmark Overview
+# EventNexus benchmarks
 
-This folder contains Delphi benchmark programs for EventNexus.
+Use [BenchHarness](BenchHarness.pas) to measure named routing, posting and mailboxes. Use [SchedulerCompare](SchedulerCompare.dpr) to compare schedulers or run the same workload against other event buses. Run the commands from the repository root.
 
 ## Benchmark prerequisites
 
-From the repository root, initialize the pinned foundation with `git submodule update --init lib/MaxLogicFoundation`. Use Delphi 12 for Windows. The default verification script builds SchedulerCompare, which also needs two MIT-licensed source files. Only the comparison programs use them. The bus and BenchHarness build without either peer.
+From the repository root, initialize the pinned foundation with `git submodule update --init lib/MaxLogicFoundation`. Use Delphi 12 for Windows. The default verification script builds SchedulerCompare, which also needs two MIT-licensed source files. You can build the bus and BenchHarness without them.
 
 Create the ignored `reference` directory. Save each linked raw file there under its original filename, without changing line endings. Verify the SHA-256 values with `Get-FileHash reference/*.pas` before building. Keep both upstream license notices with any local copies or distributed comparison binaries.
 
@@ -13,12 +13,18 @@ Create the ignored `reference` directory. Save each linked raw file there under 
 
 ## Build
 
-- `./build-delphi.sh bench/SchedulerCompare.dproj -config Release`
-- `./build-delphi.sh bench/BenchHarness.dproj -config Release -enforce-diagnostics-policy -diagnostics-policy build/diagnostics-policy.regex`
+```bat
+.\build-delphi.bat bench\BenchHarness.dproj -config Release -platform Win32
+.\build-delphi.bat bench\SchedulerCompare.dproj -config Release -platform Win32
+```
+
+From WSL, use `bash ./build-delphi.sh bench/BenchHarness.dproj -config Release -platform Win32` or substitute `bench/SchedulerCompare.dproj`. Both commands build Windows executables.
+
+If you're comparing memory managers, keep the compiler, target, workload and allocator settings with your results. For a Windows build with [FastMM5](https://github.com/pleriche/FastMM5), put `FastMM5` first in the program's `uses` clause and check its licensing terms. The numbers below don't establish a performance advantage for any allocator.
 
 ## Named routing measurements
 
-Build BenchHarness in Delphi 12 Win32 Release. Run `bench\BenchHarness.exe --mode=wildcard-miss --events=2000 --runs=21`. A single producer alternates two paths after one warmup each. One exact receiver must run once per call, every result must be inline and all retained `other.<i>*` wildcards must miss `actual.event.name`. Output gives each batch mean in microseconds per call and the median, nearest-rank p95 and range across batches. These are batch statistics, not individual latency percentiles.
+Build BenchHarness in Delphi 12 Win32 Release. Run `bench\BenchHarness.exe --mode=wildcard-miss --events=2000 --runs=21`. A single producer alternates two paths after one warmup each. One exact receiver must run once per call, every result must be inline and all retained `other.<i>*` wildcards must miss `actual.event.name`. The harness reports each batch mean in microseconds per call, then the median, nearest-rank p95 and range of those means. Individual posts can take longer.
 
 On a Threadripper PRO 3975WX, the same harness against f0d6276 and the single-pass route produced the following results. Each cell gives median / p95 (min to max).
 
@@ -61,132 +67,66 @@ We ran the same two commands above against e9e7303 and ab3d991 with Delphi 12 Wi
 
 The input names are ASCII. These figures cover the entire routing change, including metric labels and bucket selection. They do not predict contention or Unicode throughput. The Win32 compiler reported 27,496 more bytes of code and 148,864 more bytes of data for BenchHarness after adding StrUtils. We did not measure resident memory.
 
-## EventNexus workload (`BenchHarness.pas`)
+## Posting and mailbox workloads
 
-Purpose:
+`BenchHarness` takes `--events` per producer. The first command below posts 400,000 values. The second runs with 1,000 subscribers to measure the cost of dispatching one value to many receivers.
 
-- stress post/dispatch throughput with configurable producers, subscribers, and payload size,
-- exercise sticky and coalescing options.
-- provide a maintained mailbox benchmark path for raw `ImaxMailbox.TryPost` handoff and mailbox-bound `SubscribeIn<T>` delivery.
+```bat
+bench\BenchHarness.exe --producers=4 --consumers=4 --events=100000 --payload=256 --sticky --coalesce
+bench\BenchHarness.exe --producers=4 --consumers=1000 --events=20000 --payload=64
+```
 
-Example runs:
+Read `Posted` and `Delivered` together. Throughput counts handler deliveries per second. With `--coalesce`, every payload uses the same key and the harness reads the counters as soon as the producers finish. A deferred flush can still be pending.
+
+To measure a receiver that drains its own mailbox, run `build\run-mailbox-benchmark.bat`. The script replaces two reports in `build\analysis`.
+
+| Report | What the producers call |
+| --- | --- |
+| `mailbox-direct.csv` | `ImaxMailbox.TryPost` |
+| `mailbox-bus.csv` | `Post<Integer>` through a bus with a `SubscribeIn<Integer>` receiver |
+
+Both modes use one receiver thread and one mailbox. The timer includes draining the queue. See the [mailbox CSV fields and acceptance criteria](../docs/benchmarks/benchmark-output-contract.md#mailbox-results) before comparing the results.
+
+## Scheduler and framework comparisons
+
+`SchedulerCompare` runs three EventNexus schedulers, then compares the TTask-backed weak and strong subscriptions with iPub and NX Horizon. The comparison covers basic subscription and posting. For the original measurements and retry counts, see the [March 2026 results](../docs/benchmarks/framework-comparison-2026-03-21.md).
+
+Start with a synchronous run to check the setup.
+
+```bat
+bench\SchedulerCompare.exe --events=2000 --consumers=2 --runs=3 --delivery=posting --metrics-readers=1 --metrics-reads=5000 --csv=bench\posting.csv
+```
+
+**Check the CSV even when the process exits successfully.** A target can fail and the benchmark will continue with the next one. This command should produce seven rows with `status=ok`. A failed row contains the error and zero measurements. See the [output contract](../docs/benchmarks/benchmark-output-contract.md) for units and a PowerShell check.
+
+- `--delivery` accepts `posting`, `main`, `async` or `background`. In modes other than `posting`, maxAsync and each framework run once per process even if you request more runs. Check the `runs` column before interpreting percentiles.
+- `--metrics-readers` and `--metrics-reads` add concurrent metric reads to scheduler runs only. The latter limits reads per reader. Zero lets each reader run until the workload finishes.
+- `--queue-max-depth` sets the typed topic's queue limit. `--max-inflight` throttles outstanding deliveries in non-posting modes. Zero removes the throttle. The framework comparison caps positive limits at 64.
+- `--skip-schedulers` runs only the framework comparison. Use `--framework=all|weak|strong|ipub|eventhorizon` to select its rows.
+
+### Isolated runs
+
+For independent measurements, use WSL to launch a fresh Windows process for each sample. Build the intended platform first. The `--platform` option helps the script find the executable and label the report. It doesn't compile the project or check the binary's architecture.
 
 ```bash
-./build-delphi.sh bench/BenchHarness.dproj -config Release -enforce-diagnostics-policy -diagnostics-policy build/diagnostics-policy.regex
-./bench/BenchHarness --producers=4 --consumers=4 --events=100000 --payload=256 --sticky --coalesce
-./bench/BenchHarness --producers=4 --consumers=1000 --events=20000 --payload=64
-./bench/BenchHarness --mode=mailbox-direct --producers=4 --events=50000 --csv=build/analysis/mailbox-direct.csv
-./bench/BenchHarness --mode=mailbox-bus --producers=4 --events=50000 --csv=build/analysis/mailbox-bus.csv
+bash bench/run-framework-isolated.sh --delivery=posting --events=2000 --consumers=2 --samples=3 --platform=Win32 --max-inflight=0
 ```
 
-Implementation note:
+The script runs one framework per process with `--runs=1`. Each attempt has a 30-second timeout. The default attempt budget is the requested sample count plus two per framework. Check `successful_samples` and `attempts` alongside the median run time and throughput. Use `--exe` for a repository-relative executable path and `--out` to choose the summary file.
 
-- `BenchHarness` now uses the supported Delphi generic bridge contract (`TmaxBus` via `maxBusObj(...)`) rather than unsupported generic-interface calls.
+For an async comparison, change `--delivery=posting` to `--delivery=async`. Check the exit code before reading a summary. In a Win32 run on 29 December 2026 with the settings above and async delivery, only one of five EventHorizon attempts completed successfully. The script exited with code 1 because it needed three. In a separate in-process run with the default throttle, the EventHorizon row timed out waiting for the last of 4,000 deliveries. Neither run supports a throughput comparison.
 
-The second scenario is the high-subscriber stress profile used to validate copy-on-write snapshot scaling.
+### Smoke and threshold checks
 
-Reported fields:
+The integrated Windows build checks a small async workload for all three schedulers and the weak EventNexus framework row, then checks the framework row separately. Run these commands to repeat the checks after building `SchedulerCompare`.
 
-- `Time ms`
-- `Throughput evt/s`
-- `Posted/Delivered`
-
-Mailbox benchmark modes:
-
-- `--mode=mailbox-direct`: measures end-to-end raw `ImaxMailbox.TryPost` handoff into one owner-thread mailbox that pumps continuously until all work is drained.
-- `--mode=mailbox-bus`: measures end-to-end `SubscribeIn<Integer>(mailbox, ...)` receiver handoff through EventNexus into one owner-thread mailbox that pumps continuously until all work is drained.
-- Mailbox benchmark rows can emit CSV through `--csv=<path>` with the contract documented in `docs/benchmarks/benchmark-output-contract.md`.
-- Mailbox modes use one receiver mailbox and one receiver thread only, so `--consumers=1` is required.
-- Mailbox modes treat `--events` as events per producer, so total work is `producers * events`.
-
-Convenience runner:
-
-```batch
-build\run-mailbox-benchmark.bat
-```
-
-This writes:
-
-- `build\analysis\mailbox-direct.csv`
-- `build\analysis\mailbox-bus.csv`
-
-Specialization trigger criteria:
-
-- treat the portable mailbox as the default baseline for all supported targets
-- only consider a specialized mailbox implementation after at least 5 isolated samples per maintained profile
-- require at least 25% median throughput improvement on `mailbox-direct`
-- require at least 15% median throughput improvement on `mailbox-bus`
-- reject any specialization that regresses the other maintained mailbox profile by more than 5% or changes semantics
-- current evidence does not justify a specialized mailbox implementation, so the portable mailbox remains the only shipped path
-
-## Scheduler and cross-library comparison (`SchedulerCompare.dpr`)
-
-Compares internal scheduler adapters under equivalent workloads and emits percentile summaries:
-
-- `TmaxRawThreadScheduler`
-- `TmaxAsyncScheduler`
-- `TmaxTTaskScheduler`
-
-Also emits cross-library rows in the same CSV for:
-
-- `EventNexus(TTask-weak)`
-- `EventNexus(TTask-strong)`
-- `iPub`
-- `EventHorizon`
-
-Key options:
-
-- `--events=<n>`
-- `--consumers=<n>`
-- `--runs=<n>`
-- `--delivery=posting|main|async|background`
-- `--metrics-readers=<n>`
-- `--metrics-reads=<n>`
-- `--skip-schedulers`
-- `--framework=all|weak|strong|ipub|eventhorizon`
-- `--csv=<path>`
-
-Example:
-
-```batch
-bench\SchedulerCompare.exe --events=2000 --consumers=2 --runs=3 --delivery=async --metrics-readers=1 --metrics-reads=5000 --csv=bench\scheduler-summary.csv
-```
-
-Default verification smoke:
-
-```batch
+```bat
+if not exist build\analysis mkdir build\analysis
 bench\SchedulerCompare.exe --events=200 --consumers=1 --runs=1 --delivery=async --metrics-readers=0 --metrics-reads=0 --framework=weak --csv=build\analysis\benchmark-smoke.csv
 build\check-benchmark-smoke.bat build\analysis\benchmark-smoke.csv
-```
-
-Framework-only async smoke:
-
-```batch
 build\run-framework-benchmark-smoke.bat
 ```
 
-Output contract (clock source, percentile method, CSV schema):
+The smoke checks verify that the expected rows completed. Performance thresholds are a separate check. The [supplied thresholds](scheduler-thresholds.csv) cover async scheduler rows only. If you saved your async workload as `bench/async.csv`, run `build\check-benchmark-thresholds.bat bench\async.csv` or `bash build/check-benchmark-thresholds.sh bench/async.csv` in WSL. Pass a second filename to use your own thresholds. Match the event count, subscriber count and machine to your baseline before drawing conclusions from elapsed time.
 
-- `docs/benchmarks/benchmark-output-contract.md`
-
-Threshold gate (pass/fail, scheduler rows only):
-
-- `./build/check-benchmark-thresholds.sh bench/scheduler-summary.csv`
-- `build\\check-benchmark-thresholds.bat bench\\scheduler-summary.csv`
-- Optional second argument overrides threshold config path (default: `bench/scheduler-thresholds.csv`).
-
-Isolated-process framework medians (fresh process per sample):
-
-```bash
-./bench/run-framework-isolated.sh --delivery=async --events=2000 --consumers=2 --samples=9 --platform=Win32 --max-inflight=0
-```
-
-This runner executes one framework row per process (`--skip-schedulers --framework=<token> --runs=1`) and writes a summary CSV with median `avg_us` and median throughput.
-
-## Legacy cross-framework runner (`CompareBuses.dpr`)
-
-`CompareBuses.dpr` remains as legacy source only. There is no maintained `CompareBuses.dproj`, and the supported comparable output path is `SchedulerCompare.dpr`.
-
-## Notes
-
-- CSV rows include `status` and `error` columns so scheduler-specific failures are visible while still producing one complete report file.
+`CompareBuses.dpr` is historical source. Use `SchedulerCompare.dproj` for new comparisons.

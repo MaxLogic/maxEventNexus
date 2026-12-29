@@ -1,24 +1,37 @@
-# EventNexus Tests
+# Testing EventNexus
 
-The same DUnitX suite runs on Windows and Linux64. For the integrated checks, prepare the [benchmark dependencies](../bench/readme.md#benchmark-prerequisites) and install FixInsight and Pascal Analyzer.
+Run commands from the repository root after `git submodule update --init --recursive`. Windows and native Linux64 use the same [DUnitX runner](MaxEventNexusTests.dpr). It fails on an empty selection or an ignored test. The `RunLegacySuite` test groups several published methods under one DUnitX result, so the reported test count understates the number of cases.
 
-From the project root, run `build-tests.bat` for the test executable or `build-and-run-tests.bat` for the full suite, benchmark smoke checks, static analysis and API coverage proxy. The proxy looks for fixed strings in the runner and test units. It cannot establish execution, assertion quality, overload coverage, line coverage or branch coverage.
+## Windows
 
-After building, run `tests\MaxEventNexusTests.exe --run:MaxEventNexus.Shutdown.Tests.TTestShutdown` to check receiver shutdown. The separate [platform probe](PlatformLifetimeProbe.dpr) exercises live and destroyed weak targets and mailbox delivery on the owner thread. Compile it for the target OS to verify native behavior.
+With Delphi 12 and DUnitX on the unit search path, run the following in a Windows command prompt.
 
-- Runner project: `tests/MaxEventNexusTests.dpr`
-- Build script: `./build-tests.sh`
-- Build + run script: `./build-and-run-tests.sh`
-- Static analysis baseline: `./build-static-analysis.sh`
-- Executable: `tests/MaxEventNexusTests.exe`
-- Diagnostics gate: `build-delphi.bat` is invoked with `-enforce-diagnostics-policy -diagnostics-policy build/diagnostics-policy.regex` by default in test build scripts.
+```bat
+.\build-tests.bat
+tests\MaxEventNexusTests.exe
+```
 
-The suite includes our compatibility fixture that executes published-method tests through DUnitX so existing behavioral tests remain active while we migrate/add native fixture coverage.
+If a batch file can't find `build-delphi.bat` on a machine with `NoDefaultCurrentDirectoryInExePath` set, run `set "PATH=%CD%;%PATH%"` from the trusted repository root and try again. This changes only the current command prompt's search path.
 
-Mailbox coverage notes:
+A normal DUnitX run deletes and recreates `tests\logs` at startup. Save any logs you need before rerunning. To narrow a failure, pass a fixture name or run the stress checks separately.
 
-- `TTestMailbox` pins owner-thread pumping, FIFO per mailbox, typed `SubscribeIn<T>` receiver affinity, unsubscribe skipping queued work, `Clear` purge, `Close(True)` discard, and timeout behavior.
-- Mailbox coverage uses the portable mailbox implementation only; it does not depend on Windows messages or other platform-specific wakeup mechanisms.
+```bat
+tests\MaxEventNexusTests.exe --run:MaxEventNexus.Shutdown.Tests.TTestShutdown
+tests\MaxEventNexusTests.exe --run:MaxEventNexus.MailboxIdentity.Tests.TTestMailboxIdentity
+tests\MaxEventNexusTests.exe --stress-suite
+```
+
+The [platform probe](PlatformLifetimeProbe.dpr) is a standalone check for live and destroyed weak targets and mailbox delivery on the owner thread. Compile it for the OS you want to test.
+
+## Integrated checks
+
+Run `.\build-and-run-tests.bat` on Windows or `bash ./build-and-run-tests.sh` from WSL. Both run the Windows executable. Use the [Linux64 command](#native-linux64-in-wsl) to test Linux behavior.
+
+The integrated command builds the tests, runs DUnitX and checks the scheduler and framework benchmark CSV files. It then runs static analysis, checks complexity limits and scans for API references. Prepare the [comparison sources](../bench/readme.md#benchmark-prerequisites), FixInsight and Pascal Analyzer first. Set `STATIC_ANALYSIS_SKILL_DIR` to the directory containing `doctor.bat` and `analyze.bat` if those helpers aren't in `%USERPROFILE%\.codex\skills\delphi-static-analysis`.
+
+- The [diagnostics policy](../build/diagnostics-policy.regex) lists the compiler warnings and hints the build accepts. A new diagnostic outside that list fails the build.
+- `.\build-static-analysis.bat` generates the reports under `build\analysis`. The complexity check is a separate step when running analysis by itself.
+- `build\report-api-test-coverage.bat -EnforceTarget` searches the runner and test units for [API names](../build/api-test-coverage.tokens). A match can appear in a comment or cover only one overload. The percentage tells you how many names occur in the sources. It says nothing about line or branch coverage.
 
 ## FixInsight complexity checks
 
@@ -37,6 +50,8 @@ From the checkout on a Windows drive, run the following in WSL.
 ./build-and-run-tests-linux.sh --run:MaxEventNexus.PlatformLifetime.Tests.TTestPlatformLifetime
 ```
 
-The [build helper](../build/Build-LinuxTests.ps1) uses PowerShell 7.3 or later on Windows, the Delphi 12 Linux64 compiler, its bundled DUnitX units, the installed Ubuntu 22.04 SDK and the pinned MaxLogicFoundation checkout. WSL needs Windows interop, Bash, GNU timeout and access to /proc. The script runs the ELF executable in a private Linux temporary directory with a two-minute limit. Both child probes also run natively with 15-second limits. Compiler output and the temporary test directory are removed on exit.
+The [build helper](../build/Build-LinuxTests.ps1) cross-compiles on Windows. It needs PowerShell 7.3 or later, the Delphi 12 Linux64 compiler with its bundled DUnitX units, the Ubuntu 22.04 SDK and the pinned MaxLogicFoundation checkout.
+
+WSL needs Windows interop, Bash, GNU `timeout` and access to `/proc`. The script runs the ELF executable in a private Linux temporary directory with a two-minute limit. Both child probes run natively with 15-second limits. The script removes the compiler output and temporary test directory on exit.
 
 A missing prerequisite, compiler warning, timeout, empty selection, ignored test or failed test fails the run. Windows-only static analysis and comparison benchmarks remain part of the Windows command.

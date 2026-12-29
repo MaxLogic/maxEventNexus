@@ -1,4 +1,4 @@
-# ADR-0001: Queue Policy Preset Categories
+# ADR-0001: Queue policy presets
 
 - Status: Accepted
 - Date: 2026-02-23
@@ -6,45 +6,27 @@
 
 ## Context
 
-EventNexus supports per-topic queue policies (`TmaxQueuePolicy`) and global preset helpers (`maxSetQueuePreset*`).
-
-Without a clear default strategy, topic behavior drifts across modules and teams. We need deterministic defaults that are easy to reason about and easy to override where required.
+A progress update can replace an older update. Dropping a command to make room for a newer command can change what the program does. We need different defaults for these cases, with a way to override them on a single topic.
 
 ## Decision
 
-We standardize three preset categories:
+Use `TmaxBus.PolicyForPreset` to supply these defaults for `TmaxQueuePolicy`.
 
-- `State`: `MaxDepth=256`, `Overflow=DropOldest`, `DeadlineUs=0`
-- `Action`: `MaxDepth=1024`, `Overflow=Deadline`, `DeadlineUs=2000`
-- `ControlPlane`: `MaxDepth=1`, `Overflow=Block`, `DeadlineUs=0`
+| Preset | MaxDepth | Overflow | DeadlineUs |
+| --- | ---: | --- | ---: |
+| `State` | 256 | `DropOldest` | 0 |
+| `Action` | 1024 | `Deadline` | 2000 |
+| `ControlPlane` | 1 | `Block` | 0 |
+| `Unspecified` | 0 | `DropNewest` | 0 |
 
-Fallback (`Unspecified`) remains unbounded with `DropNewest` semantics as implemented by `PolicyForPreset`.
+`MaxDepth` counts items waiting for dispatch. A depth limit of zero leaves the queue unbounded, so `Unspecified` never drops a post for lack of space.
 
-Preset assignment hooks:
+Use `maxSetQueuePresetForType`, `maxSetQueuePresetNamed` and `maxSetQueuePresetGuid` for the shared bus. A preset change applies to existing topics that still inherit their settings. An explicit `SetPolicy*` takes precedence.
 
-- `maxSetQueuePresetForType(TypeInfo(...), Preset)`
-- `maxSetQueuePresetNamed('...', Preset)`
-- `maxSetQueuePresetGuid(Guid, Preset)`
-
-## Override order
-
-1. Explicit per-topic policy (`SetPolicy*`) wins.
-2. `PostNamedOf<T>` topics resolve implicit queue policy as `SetPolicyNamed(aName, ...)` explicit policy, then `maxSetQueuePresetNamed(aName, ...)`, then `maxSetQueuePresetForType(TypeInfo(T), ...)`, then `Unspecified`.
-3. Preset applies only when topic policy is not explicit.
-4. Preset changes update existing topics only when those topics still use implicit policy, including already-created `PostNamedOf<T>` topics that still inherit presets.
-
-## Metrics/high-water integration
-
-Queue depth high-water warning is represented in per-topic metrics state:
-
-- warning enters when depth `> 10000`
-- warning resets when depth `<= 5000`
-
-Transition points trigger metrics sampling, so monitoring can observe both warning and recovery.
+For `PostNamedOf<T>`, the bus checks the explicit name policy first, then the name preset, then the type preset for `T`. If none applies, it uses `Unspecified`.
 
 ## Consequences
 
-- We get predictable default queue behavior by topic category.
-- `maxSetQueuePresetForType(TypeInfo(T), ...)` becomes the fallback default for `PostNamedOf<T>` topics when there is no name-specific preset.
-- Teams can still override on topic-by-topic basis without losing global defaults.
-- Monitoring pipelines can correlate preset choices with depth/warning behavior.
+A blocking policy can stall the publisher. Use `ControlPlane` only when the thread draining the queue can make progress while the publisher waits. A receiver's [mailbox capacity](../../README.md#mailbox-delivery) is independent of the topic limit.
+
+For unbounded topics, the bus tracks when queue depth rises above 10,000 and when it falls back to 5,000 or below. Each transition resets the sampling timer so a metrics callback can observe the change without waiting for the usual interval.

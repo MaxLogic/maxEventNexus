@@ -1,40 +1,33 @@
-# EventNexus Samples
+# EventNexus samples
 
-Sample programs demonstrating the supported Delphi 12+ EventNexus usage.
+Start with [ManualSubscribeSample.dpr](ManualSubscribeSample.dpr). It subscribes a worker method, posts an integer and prints `ping 42`. Build and run it from the repository root in a Windows command prompt with Delphi 12 installed.
 
-Bridge rule for samples:
+```bat
+git submodule update --init --recursive
+.\build-delphi.bat samples\ManualSubscribeSample.dproj -config Release -platform Win32
+samples\ManualSubscribeSample.exe
+```
 
-- Use `TmaxBus` / `maxBusObj(...)` when calling generic bus APIs such as `Subscribe<T>`, `Post<T>`, `PostMany*`, `EnableSticky<T>`, and `EnableCoalesce*`.
-- Keep interface-typed references only for non-generic APIs.
-- The samples are Delphi-only; stale non-Delphi include patterns are intentionally not used here.
+Each link below opens the program source. To build a different sample, substitute the matching `.dproj` filename. The [group project](../maxEventNexusGroup.groupproj) includes the tests and comparison benchmarks, so it also needs the [benchmark dependencies](../bench/readme.md#benchmark-prerequisites). Build the optional cron sample separately.
 
-- [CronSample.dpr](CronSample.dpr) posts recurring named events from maxCron. [Build it separately](../README.md#recurring-posts-with-maxcron) with maxCron on its unit search path.
-- `AutoSubscribeSample.pas`: attribute-based registration with `AutoSubscribe` / `AutoUnsubscribe`.
-- `ManualSubscribeSample.pas`: explicit subscribe/unsubscribe patterns.
-- `ConsoleSample.pas`: typed, named, and GUID topics with delivery modes, sticky events, coalescing, and queue policy.
-- `MailboxWorkerSample.dpr`: thread A owns a mailbox, thread B posts, and thread A pumps the mailbox and handles on its own thread.
-- `MailboxWorkerIntegrationSample.dpr`: a realistic two-mailbox worker flow with named job commands into the worker mailbox, typed progress/results back to the caller mailbox, and an exact named stop command.
-- `MailboxClearShutdownSample.dpr`: shows `Clear` purging queued mailbox work, `Close(True)` discarding queued items while already-dequeued work may still finish, and `Close(False)` retaining queued items while rejecting future enqueue.
-- `MailboxTopicFamiliesSample.dpr`: shows one mailbox hosting typed, exact named, named-of, and GUID mailbox subscriptions together while preserving FIFO order across the mixed queue.
-- `MailboxLatestWinsSample.dpr`: shows mailbox coalescing collapsing repeated progress updates per key while unrelated keys keep their original queue order.
-- `MailboxOverflowSample.dpr`: shows a bounded mailbox in `MailboxDropNewest` mode dropping later arrivals until the receiver pumps the mailbox.
-- `UISample.dpr`: VCL UI sample demonstrating `Main` delivery behavior.
-- `UISampleConsole.pas`: console sample for scheduler and coalescing flow.
+## Subscriptions and scheduling
 
-Mailbox pumping rules for the samples:
+- [AutoSubscribeSample](AutoSubscribeSample.dpr) handles the same integer through `[maxSubscribe]`. It enables method RTTI so `AutoSubscribe` can find the handler.
+- [ConsoleSample](ConsoleSample.dpr) posts typed values, named signals and GUID-bearing interfaces. Pass `raw`, `maxasync` or `ttask` to select a scheduler explicitly. With no argument, the sample prints `default raw-thread` but leaves the bus on its maxAsync default.
+- [UISample](UISample.dpr) updates a VCL label from a worker using `Main` delivery. [UISampleConsole](UISampleConsole.dpr) coalesces a stream of integers without a form. The [console fallback policy](../README.md#delivery-modes-and-main-thread-policy) applies there.
+- [CronSample](CronSample.dpr) posts an interval and a cron signal to an isolated bus. It triggers the daily job with `RunNow` so you can test it without waiting until 02:00. We tested with maxCron 2.3 at `9f71611`. The project looks for `maxCron.pas` in `..\..\maxCron\maxCron` relative to the project file. Set `MaxCronRoot` to override it. See [recurring posts](../README.md#recurring-posts-with-maxcron).
 
-- `PumpOne(cMaxWaitInfinite)` is the blocking worker-loop pattern for a dedicated receiver thread.
-- `PumpOne(timeout)` is the timed cooperative pattern when the receiver also does other work.
-- `PumpAll` is the manual poll pattern for a higher-level loop.
+## Mailboxes
 
-Suggested mailbox reading order:
+[MailboxWorkerSample](MailboxWorkerSample.dpr) creates a mailbox on the receiving thread and waits with `PumpOne(cMaxWaitInfinite)`. Use `PumpOne(100)` if the receiver needs to check a stop flag every 100 ms while idle. Use `PumpAll` if an existing loop decides when to drain the queue.
 
-- Start with `MailboxWorkerSample.dpr` for the basic owner-thread pattern.
-- Use `MailboxWorkerIntegrationSample.dpr` once we want the practical command/progress/result shape most worker pipelines need.
-- Use `MailboxTopicFamiliesSample.dpr` to see how the full mailbox subscribe family maps onto one mailbox.
-- Use `MailboxLatestWinsSample.dpr` and `MailboxOverflowSample.dpr` for receiver-side queue behavior.
-- Use `MailboxClearShutdownSample.dpr` for `Clear`, `Close(True)`, and `Close(False)` lifecycle boundaries.
+[MailboxWorkerIntegrationSample](MailboxWorkerIntegrationSample.dpr) adds a return path. The worker receives `worker.job` commands, sends typed progress and results to the caller's mailbox, then exits on `worker.stop`.
 
-Build the standard samples through the group project. The optional CronSample builds separately.
+| Scenario | Run |
+| --- | --- |
+| Typed, named and GUID events share one FIFO queue | [MailboxTopicFamiliesSample](MailboxTopicFamiliesSample.dpr) |
+| Several jobs send progress faster than the receiver can display it | [MailboxLatestWinsSample](MailboxLatestWinsSample.dpr) |
+| A full mailbox rejects the next arrival with `MailboxDropNewest` | [MailboxOverflowSample](MailboxOverflowSample.dpr) |
+| A bus resets or the owner closes a mailbox with pending items | [MailboxClearShutdownSample](MailboxClearShutdownSample.dpr) |
 
-- `./build-delphi.sh maxEventNexusGroup.groupproj -config Debug`
+In application code, keep an `ImaxSubscription` field for each handler. When other threads can still be using a receiver, follow the [shutdown sequence](../README.md#receiver-shutdown) before freeing it.

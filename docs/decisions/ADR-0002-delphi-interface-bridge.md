@@ -1,4 +1,4 @@
-# ADR-0002: Delphi Interface Generics and Class Bridge
+# ADR-0002: Generic methods on the bus
 
 - Status: Accepted
 - Date: 2026-02-23
@@ -6,21 +6,17 @@
 
 ## Context
 
-We previously tracked work to expose generic methods directly on `ImaxBus*` interfaces and to remove class-cast compatibility shims.
-
-On Delphi 12, generic interface methods are not supported (`E2535 Interface methods must not have parameterized methods`). This is a compiler constraint, not a library implementation issue.
+A caller holding an `ImaxBus` needs to post typed values. Declaring `Post<T>` on a Delphi 12 interface fails with compiler error `E2535`. The restriction applies to methods with their own type parameters.
 
 ## Decision
 
-- Keep `ImaxBus`, `ImaxBusAdvanced`, `ImaxBusQueues`, and `ImaxBusMetrics` non-generic.
-- Keep generic API surface on `TmaxBus`.
-- Standardize on a typed bridge API:
-  - `maxBusObj: TmaxBus`
-  - `maxBusObj(const aIntf: IInterface): TmaxBus`
-- Remove legacy `maxAsBus(...)` shim from active API/docs/callsites.
+Keep `ImaxBus`, `ImaxBusAdvanced`, `ImaxBusQueues` and `ImaxBusMetrics` non-generic. Declare generic methods on `TmaxBus`. Replace the old `maxAsBus` helper with two overloads.
+
+- `maxBusObj: TmaxBus` returns the shared bus.
+- `maxBusObj(const aIntf: IInterface): TmaxBus` returns the bus behind the supplied interface.
 
 ## Consequences
 
-- Interface-generic task targets are closed as not implementable on current Delphi.
-- Runtime/tests/samples use `maxBusObj(...)` when bridging from interface references to generic methods.
-- Public docs align with Delphi compiler reality and no longer suggest unsupported interface-generic patterns.
+A caller can post a named signal with `lBus.PostNamed('refresh')` and a typed value with `maxBusObj(lBus).Post<Integer>(42)`. Both calls reach the same bus. Omitting `lBus` from the second call would send the integer to the shared bus, which matters when a test or service owns an isolated instance.
+
+The returned object is borrowed. Keep the [owning interface](../../README.md#shared-and-isolated-buses) alive and don't call `Free` on the result.

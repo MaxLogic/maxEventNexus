@@ -1,28 +1,24 @@
-# EventNexus Migration Guide
+# Migrating to EventNexus
 
-This guide maps common iPub/NX Horizon usage into current EventNexus APIs and runtime behavior.
+## Upgrading an existing application
 
-## Runtime shape to keep in mind
+Rebuild every consumer of `ImaxSubscription`, including packages. Its interface ID changed when we added `WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean`. Custom implementations must provide the new method.
 
-- Interface layer (`ImaxBus*`) is non-generic on Delphi.
-- Generic APIs live on `TmaxBus`.
-- Use `maxBusObj` (or `maxBusObj(aBusInterface)`) when we need generic `TmaxBus` calls.
-- Object-method subscriptions are weak-liveness tracked by default; `SubscribeStrong*` variants intentionally opt out when we fully own subscriber lifetime.
-- Test harness is DUnitX (`tests/MaxEventNexusTests.dpr`).
+Check topic names that rely on locale-specific comparisons. Exact names, wildcard prefixes, attributed handlers, policies and metrics now use the same ordinal ignore-case rules. For example, `łodz` and `ŁODZ` share a topic, but `straße` and `STRASSE` are distinct. Metric and trace names use uppercase UTF-16 code units. Mailbox coalescing keys still distinguish `K` from `k`.
 
-## Recommended subscription lifetime pattern
+If you used `maxAsBus` or cast an interface to a concrete class, switch to `maxBusObj(lBus)`. Keep `lBus: ImaxBus` alive for as long as you use the returned `TmaxBus`. Use `maxBusObj` without an argument for the shared bus. Delphi 12 requires generic methods such as `Post<T>` to live on the [class](docs/decisions/ADR-0002-delphi-interface-bridge.md).
 
-Rebuild consumers against the new `ImaxSubscription` IID. Custom implementations must add `WaitAndUnsubscribe(aTimeoutMs: Cardinal): Boolean`.
+### Receiver lifetime
 
-Keep each explicit subscription handle until shutdown. Releasing the last reference or calling `Unsubscribe` prevents new calls. A handler that already entered can still use the receiver.
+An ordinary `Unsubscribe` prevents new calls. A callback already in progress can still use the receiver. If you previously freed a form immediately after unsubscribing, check whether a worker can still be inside a handler.
 
-1. Stop sources such as maxCron and call `Unsubscribe` on all of the receiver's handles.
-2. Call `WaitAndUnsubscribe(5000)` on each handle while keeping the receiver and bus alive. A zero timeout polls. A timeout or a wait from inside the same handler returns `False`. Retry from outside the handler.
+1. Stop producers such as maxCron. Call `Unsubscribe` on all the receiver's handles.
+2. Keep the receiver and bus alive while calling `WaitAndUnsubscribe(5000)` on each handle. A zero timeout polls. A timeout or a wait from inside the same handler returns `False`. Retry from outside the handler.
 3. Free the receiver only after every wait succeeds. Waiting never pumps main-thread or mailbox work. Avoid waiting on a thread needed by a running handler.
 
-`AutoUnsubscribe` cannot wait. Use [explicit subscriptions](README.md#receiver-shutdown) when callbacks can overlap teardown.
+`AutoUnsubscribe` cannot wait. Use [explicit subscriptions](README.md#receiver-shutdown) when callbacks can overlap teardown. Weak object-method tracking skips destroyed targets. The `SubscribeStrong*` overloads skip that check and leave lifetime management to you.
 
-## iPub to EventNexus mapping
+## Migrating from iPub
 
 These mappings use the [pinned comparison sources](bench/readme.md#benchmark-prerequisites). Use the same payload type on both sides of each EventNexus route.
 
@@ -36,7 +32,7 @@ These mappings use the [pinned comparison sources](bench/readme.md#benchmark-pre
 
 For a signal with no payload, pair `PostNamed` with `SubscribeNamed`. Use `Post<T>` and `Subscribe<T>` for Delphi values routed by type.
 
-## NX Horizon to EventNexus mapping
+## Migrating from NX Horizon
 
 | NX Horizon | EventNexus |
 |---|---|
@@ -46,74 +42,35 @@ For a signal with no payload, pair `PostNamed` with `SubscribeNamed`. Use `Post<
 | `MainAsync` and `MainSync` | Check the scheduler and main-thread policy before choosing `Main`. There is no separate blocking main-thread delivery mode. |
 | `WaitAndUnsubscribe(subscription)` | `subscription.WaitAndUnsubscribe(timeoutMs)` returns whether the receiver has finished running that subscription. |
 
-EventNexus chooses delivery when subscribing. For a call site using Horizon's `Send<T>` override, move that choice to the receiver or separate the routes. Configure sticky replay, coalescing and queue policies on the EventNexus topic as needed.
+EventNexus chooses delivery when subscribing. If a publisher uses Horizon's `Send<T>` override, move that choice to the receiver or separate the routes. Configure sticky replay, coalescing and queue policies on the EventNexus topic as needed.
 
-## Mailbox delivery migration
+## Choosing a delivery mode
 
-Use mailbox delivery when a receiver must execute on its own thread or cooperative loop instead of on the posting thread, main thread, or shared async scheduler.
+Use `Posting` for inline work and `Async` when the scheduler should run the handler. `Background` schedules work from the main thread and runs inline on a worker. For a VCL receiver, initialize the bus on the UI thread and subscribe with `Main`.
 
-- Choose `Main` when we specifically need the UI/main thread.
-- Choose `Async` when any worker thread is acceptable and the scheduler owns execution.
-- Choose `Background` when we want main-thread callers to hop to async but non-main callers to stay inline.
-- Choose mailbox delivery when the receiver owns its own thread affinity and is prepared to pump that mailbox itself.
+Check console applications that assume `Main` always switches threads. When a worker posts in a console application, the default `DegradeToPosting` policy can run the handler on that worker. Choose `DegradeToAsync` to schedule it or call `maxSetMainThreadPolicy(TmaxMainThreadPolicy.Strict)` to surface a failed main-thread request.
 
-Mailbox API mapping:
+### Moving a receiver to a mailbox
 
-| Need | EventNexus mailbox API |
-|---|---|
-| Typed receiver-owned delivery | `SubscribeIn<T>(aMailbox, ...)` |
-| Exact named receiver-owned delivery | `SubscribeNamedIn(aName, aMailbox, ...)` |
-| Named typed receiver-owned delivery | `SubscribeNamedOfIn<T>(aName, aMailbox, ...)` |
-| GUID typed receiver-owned delivery | `SubscribeGuidOfIn<T>(aMailbox, ...)` |
+Create `TmaxMailbox` on the receiving thread, keep the subscription handle and pump the mailbox on that same thread. The publisher keeps its existing `Post*` calls.
 
-Mailbox migration rules:
+| Existing subscription | Mailbox subscription |
+| --- | --- |
+| `Subscribe<T>` | `SubscribeIn<T>(mailbox, handler)` |
+| `SubscribeNamed` | `SubscribeNamedIn(name, mailbox, handler)` |
+| `SubscribeNamedOf<T>` | `SubscribeNamedOfIn<T>(name, mailbox, handler)` |
+| `SubscribeGuidOf<T>` | `SubscribeGuidOfIn<T>(mailbox, handler)` |
 
-- Create `TmaxMailbox` on the receiver thread and keep pumping it from that same thread.
-- Mailbox overflow is receiver-local final handoff policy on `TmaxMailboxPolicy`; it is not inherited from topic `SetPolicy*` or `maxSetQueuePreset*`.
-- Mailbox coalescing is a receiver-side option on payload-carrying mailbox subscriptions and is separate from topic-level coalescing.
-- `Clear` purges bus-owned queued mailbox work, while mailbox policy and mailbox ownership remain intact.
-- `Close(True)` rejects future enqueue and discards pending mailbox items; `Close(False)` preserves pending items but still rejects future enqueue.
-- The current implementation is portable-only; no specialized mailbox implementation is enabled today because benchmark evidence has not justified it.
+A bounded topic can still feed an unbounded mailbox. Set `TmaxMailboxPolicy` separately to limit the receiver's backlog. To collapse progress updates for just one subscriber, pass a key function to its mailbox subscription. [MailboxLatestWinsSample](samples/MailboxLatestWinsSample.dpr) shows how replacement affects queue order.
 
-Recommended samples:
+On shutdown, `Close(False)` lets the receiver finish pending work. `Close(True)` discards it. Both reject new arrivals. `Clear` on the bus removes only that bus's pending items from a shared mailbox.
 
-- `samples/MailboxWorkerSample.dpr` for the basic worker-loop pattern.
-- `samples/MailboxWorkerIntegrationSample.dpr` for the realistic worker/control/progress pattern where one side owns a mailbox for commands and the caller owns another mailbox for progress/results.
-- `samples/MailboxTopicFamiliesSample.dpr` for the full mailbox subscribe family.
-- `samples/MailboxClearShutdownSample.dpr` for `Clear`, `Close(True)`, and `Close(False)`.
-- `samples/MailboxLatestWinsSample.dpr` and `samples/MailboxOverflowSample.dpr` for queue-shaping behavior.
+## Queue settings and posting results
 
-## Main delivery policy migration
+If your code calls `Clear` to switch jobs or sessions, check which settings should carry over. The bus preserves explicit policies, sticky enablement, coalescing rules and presets. It discards cached values and pending work.
 
-If old code assumes UI-thread marshaling always exists, set explicit policy for console/service workloads:
+An explicit `SetPolicyNamed` overrides the name preset. A named payload with no name preset inherits its type preset. Changing a preset affects existing topics that still inherit it. See [queue policies](README.md#queue-policies) for limits and overflow behavior.
 
-```pascal
-maxSetMainThreadPolicy(TmaxMainThreadPolicy.Strict);
-// or DegradeToAsync / DegradeToPosting
-```
+If you need to distinguish a missing topic from a rejected post, use [`PostResult*`](README.md#posting-results-and-errors). A missing topic returns `NoTopic`, while `TryPost*` treats it as success. Even an existing topic can have no live subscribers. Use an explicit reply event if the caller needs confirmation that a receiver finished.
 
-Behavior when posting `Main` from non-main thread in console context:
-
-- `Strict`: raises `EmaxMainThreadRequired`.
-- `DegradeToAsync`: schedules on async executor.
-- `DegradeToPosting`: executes inline on posting thread.
-
-## Queue preset migration
-
-If old code relied on implicit queue behavior, configure preset defaults once:
-
-```pascal
-maxSetQueuePresetNamed('orders.state', TmaxQueuePreset.State);
-maxSetQueuePresetForType(TypeInfo(TOrderPlaced), TmaxQueuePreset.Action);
-maxSetQueuePresetGuid(StringToGUID('{00000000-0000-0000-0000-000000000000}'), TmaxQueuePreset.ControlPlane);
-```
-
-Explicit per-topic `SetPolicy*` overrides presets.
-
-## Test migration to DUnitX
-
-- Build: `./build-tests.sh`
-- Build + run: `./build-and-run-tests.sh`
-- Runner: `tests/MaxEventNexusTests.exe`
-
-For focused checks and prerequisites, see the [test guide](tests/readme.md).
+Run the [DUnitX suite](tests/readme.md) after porting, especially the shutdown and mailbox tests.
