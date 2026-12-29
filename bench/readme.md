@@ -16,6 +16,7 @@ Create the ignored `reference` directory. Save each linked raw file there under 
 ```bat
 .\build-delphi.bat bench\BenchHarness.dproj -config Release -platform Win32
 .\build-delphi.bat bench\SchedulerCompare.dproj -config Release -platform Win32
+.\build-delphi.bat bench\DispatchCost.dproj -config Release -platform Win32
 ```
 
 From WSL, use `bash ./build-delphi.sh bench/BenchHarness.dproj -config Release -platform Win32` or substitute `bench/SchedulerCompare.dproj`. Both commands build Windows executables.
@@ -87,9 +88,25 @@ To measure a receiver that drains its own mailbox, run `build\run-mailbox-benchm
 
 Both modes use one receiver thread and one mailbox. The timer includes draining the queue. See the [mailbox CSV fields and acceptance criteria](../docs/benchmarks/benchmark-output-contract.md#mailbox-results) before comparing the results.
 
+## Dispatch cost
+
+Use [DispatchCost](DispatchCost.dpr) to compare what the frameworks themselves cost. It needs the [comparison sources](#benchmark-prerequisites). The handler only adds up event IDs and the program checks the total of every receiver. See the [measured results](../docs/benchmarks/dispatch-cost.md).
+
+```bat
+bench\DispatchCost.exe --framework=weak --delivery=posting --subscribers=4 --events=100000 --runs=21
+bench\DispatchCost.exe --framework=ipub --delivery=async --subscribers=4 --events=2000 --gap=30 --runs=5
+```
+
+- `--framework` accepts `weak`, `strong` and `maxasync` for EventNexus, `ipub` or `horizon`. The first two use the TTask scheduler.
+- `--delivery=posting` prints nanoseconds per post, once with a reused event and once with a new event per post.
+- `--delivery=async` prints the batch time, the publisher's share and delivery percentiles in microseconds. `--gap` sets the microseconds between posts. A publisher that falls behind catches up, so each framework receives the same load.
+- One warmup batch runs first. Each output value is the median of the `--runs` batches that follow.
+
+To repeat the published run, put the Release builds in `Win32` and `Win64` subfolders of one folder and call `python docs/benchmarks/sample_dispatch.py <folder> <output.csv> 5 0x3c3c00`. The last argument is a CPU affinity mask. Choose eight logical CPUs that exist on your machine.
+
 ## Scheduler and framework comparisons
 
-`SchedulerCompare` runs three EventNexus schedulers, then compares the TTask-backed weak and strong subscriptions with iPub and NX Horizon. The comparison covers basic subscription and posting. See the [current throughput, latency and memory measurements](../docs/benchmarks/framework-comparison-current.md) for one and four subscribers. The [async profile](../docs/benchmarks/async-profile.md) breaks down queueing and worker costs on Win64. For the original measurements and retry counts, see the [March 2026 results](../docs/benchmarks/framework-comparison-2026-03-21.md).
+`SchedulerCompare` runs three EventNexus schedulers, then compares the TTask-backed weak and strong subscriptions with iPub and NX Horizon. The comparison covers basic subscription and posting. See the [29 December throughput, latency and memory measurements](../docs/benchmarks/framework-comparison-current.md) for one and four subscribers. The [async profile](../docs/benchmarks/async-profile.md) breaks down queueing and worker costs on Win64. For the original measurements and retry counts, see the [March 2026 results](../docs/benchmarks/framework-comparison-2026-03-21.md).
 
 Start with a synchronous run to check the setup.
 

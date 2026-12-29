@@ -118,6 +118,8 @@ The shared bus uses [maxAsync](maxLogic.EventNexus.Threading.MaxAsync.pas) by de
 
 Pass an `IEventNexusScheduler` to `maxSetAsyncScheduler` to change the shared scheduler. For example, with the TTask adapter in your `uses` clause, call `maxSetAsyncScheduler(CreateTTaskScheduler)`. Pass `nil` to restore the default. Work already in progress may finish on the previous scheduler.
 
+Async handlers of one payload topic run in post order, one at a time. The bus drains a burst on a single worker, so many small handlers finish quickly. Slow or CPU-heavy handlers on the same topic wait for each other. Use separate topics or hand the work to your own pool if they should run in parallel.
+
 If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
 
 ## Mailbox delivery
@@ -270,7 +272,7 @@ Use the `maxSet*` functions to replace diagnostic callbacks concurrently. A call
 
 - [Build and run the samples](samples/readme.md) for console, VCL, mailbox and maxCron projects.
 - [Run DUnitX](tests/readme.md) on Windows or [run the native Linux64 suite in WSL](tests/readme.md#native-linux64-in-wsl). The integrated Windows checks also require the [comparison sources](bench/readme.md#benchmark-prerequisites).
-- [Run the benchmarks](bench/readme.md), compare [framework throughput and latency](docs/benchmarks/framework-comparison-current.md) or inspect the [named routing measurements](bench/readme.md#named-routing-measurements).
+- [Run the benchmarks](bench/readme.md), compare [dispatch cost and async delivery with other frameworks](docs/benchmarks/dispatch-cost.md) or inspect the [named routing measurements](bench/readme.md#named-routing-measurements).
 - See the [change log](CHANGELOG.md) for release history and the [license](LICENSE) for terms of use.
 
 ### MaxLogicFoundation updates
