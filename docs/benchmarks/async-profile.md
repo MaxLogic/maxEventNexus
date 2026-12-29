@@ -1,12 +1,12 @@
 # Why async delivery slowed down on a single busy topic
 
-On Win64, starting the private TTask pool with two workers reduced median p95 delivery latency by **34%** in both subscription modes. For 2,000 posts to four subscribers, weak went from 80.4 to 53.0 ms and strong from 88.5 to 58.0 ms. The [earlier comparison](framework-comparison-current.md) measured 87.7 and 91.6 ms on the old pool. Both are within the ranges we saw when we repeated it.
+We pinned the Win64 process to eight logical CPUs, but Delphi still reported 64 processors. The old private TTask pool started 64 workers on those eight CPUs. Starting with two reduced median p95 delivery latency by **34%** in both subscription modes. For 2,000 posts to four subscribers, weak went from 80.4 to 53.0 ms and strong from 88.5 to 58.0 ms. The [earlier comparison](framework-comparison-current.md) measured 87.7 and 91.6 ms on the old pool. Both are within the ranges we saw when we repeated it. We did not test an unpinned process or a host with only eight logical CPUs.
 
 The bus delivers deferred callbacks for a typed topic in sequence. By the time the weak publisher finished, about 7,500 of 8,000 callbacks still hadn't entered their handler. Most of the delay for a late event came **before** the bus submitted that callback to TTask. Waiting for one worker took microseconds, but each handoff delayed everything behind it.
 
-The old scheduler asked Delphi to start one worker per logical processor on first use. That meant 64 workers on this host. Warming the pool removed most of the first start's 2 ms cost, yet uncapped p95 stayed high. In the cold weak trace, the cumulative time from submission to worker entry fell from 71.2 to 45.0 ms with a smaller pool. Worker changes fell from 4,629 to 2,709. The measured handler bodies took about 1 ms in total. The trace cannot separate RTL scheduling from OS wakeup time.
+In a separate five-run pilot with the same affinity and stage instrumentation, the Delphi default of 16 workers already brought weak p95 down from 95.5 to 64.5 ms. Two workers brought it to 52.5 ms. Warming the pool removed most of the first start's 2 ms cost, yet uncapped p95 stayed high. In the cold weak trace, the cumulative time from submission to worker entry fell from 71.2 to 45.0 ms with a smaller pool. Worker changes fell from 4,629 to 2,709. The measured handler bodies took about 1 ms in total. The trace cannot separate RTL scheduling from OS wakeup time.
 
-We kept the private pool, its upper limit and the existing per-subscriber handoff. Only the minimum changed. Delphi can grow the pool when independent work arrives. A burst across many unrelated topics may pay for that growth later. These measurements cover a single topic with minimal handler work. They say nothing about the default maxAsync scheduler.
+We kept the private pool, its upper limit and the existing per-subscriber handoff. Delphi can grow the pool when independent work arrives. A burst across many unrelated topics may pay for that growth later. The minimum also affects throttling. At 95% or higher average CPU usage, Delphi 12 can pause a worker for 600 ms and may retire it when more than twice the minimum are active. On this host that threshold fell from 128 to four, so sustained CPU-bound work may see less parallelism. These measurements cover a single topic with minimal handler work. They say nothing about the default maxAsync scheduler.
 
 ## Batch time and delivery latency
 
@@ -68,6 +68,7 @@ These are medians from the instrumented build, in milliseconds. Each row represe
 | strong | 64 | base | warm | 0.827 | 0.838 | 21.500 | 65 | 62 | 5260 | 51 |
 | strong | 64 | small | cold | 0.552 | 0.560 | 11.600 | 5 | 2 | 2850 | 47 |
 | strong | 64 | small | warm | 0.582 | 0.590 | 11.600 | 10 | 7 | 2435 | 48 |
+
 ## Measurement boundaries
 
 The [raw samples](async-samples.csv) contain all 160 successful processes. Five rounds covered two builds, two subscription modes, two limits and four executable conditions (stock, latency, cold stages, warm stages). Each stage run checked the event ID and subscriber index of all 8,000 callbacks in order. The driver also checked that no subsequent task was submitted before the previous handler reached its completion timestamp. Logging and sorting followed the run.
