@@ -406,6 +406,8 @@ begin
     Halt(RunDefaultAsyncRaceProbe);
   if HasArg('--wildcard-benchmark-probe') then
     Halt(RunWildcardBenchmarkProbe);
+  if HasArg('--sustained') then
+    Halt(RunSustained);
   if HasArg('--deadline-probe') then
     Halt(RunDeadlineProbe);
   if HasArg('--stress-suite') then

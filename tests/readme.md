@@ -2,6 +2,12 @@
 
 Run commands from the repository root after `git submodule update --init --recursive`. Windows and native Linux64 use the same [DUnitX runner](MaxEventNexusTests.dpr). It fails on an empty selection or an ignored test. The `RunLegacySuite` test groups several published methods under one DUnitX result, so the reported test count understates the number of cases.
 
+## Sustained load
+
+Run `tests\MaxEventNexusTests.exe --sustained` separately from the suite. Each of ten rounds creates a bus, starts four publishers and drains 1,000 short-lived subscriptions while they post. The permanent receiver must see every event ID exactly once. We then fill a 64-slot mailbox, cancel its receiver and pump the queued callbacks. The run fails on unexpected drops, missing or duplicate events, failed drains or callbacks after shutdown.
+
+Expect `SUSTAINED PASS posts=2000000 drains=10000 mailbox_drops=1920 late=0`. Compare the resident memory and thread samples after warmup. These snapshots can show growth across rounds but miss short peaks. A stable working set alone cannot rule out a leak.
+
 ## Measuring delayed work
 
 After building the tests, run `tests\MaxEventNexusTests.exe --deadline-probe`. Each adapter gets 2,000 callbacks due in 1.5 seconds, an ordinary job and a 20 ms timer. Check `async_ms` and `near_ms` against the long delay. The probe counts process threads before and after submission. A guard stops the run early if the first 128 requests add more than 96 threads. The probe fails on early or missing callbacks, a short job stuck behind the long ones, or a truncated run.
