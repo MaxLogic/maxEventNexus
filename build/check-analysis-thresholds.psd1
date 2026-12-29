@@ -1,0 +1,5 @@
+# Reviewed MaxLogicFoundation a9451d113e1b1ab3bc121044fe6685b040d6fed6 (CRLF checkout).
+@{
+    StrUtilsSHA256 = '64A1D72047F0CE65F6D30D16E5316DC06483621860135EF95271E4138159A2D5'
+    StrUtilsCounts = @{ C101 = 26; C103 = 10 }
+}

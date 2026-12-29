@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Verify the StrUtils SHA-256 and exact FixInsight counts separately while retaining the existing complexity limits for all other files.
 - Use Foundation ordinal ignore-case matching for named topics, wildcard prefixes, attributed payloads, configuration and metrics. Locale-specific aliases may now be distinct.
 - Report rejected sticky replays through topic exception counts and the async error hook while keeping subscriptions active.
 - Run the full native Linux64 DUnitX suite from WSL with `build-and-run-tests-linux.sh`. Test runs now fail on empty or ignored selections. Windows and WSL API checks cover mailbox and lifetime operations across the test units.

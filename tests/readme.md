@@ -20,6 +20,14 @@ Mailbox coverage notes:
 - `TTestMailbox` pins owner-thread pumping, FIFO per mailbox, typed `SubscribeIn<T>` receiver affinity, unsubscribe skipping queued work, `Clear` purge, `Close(True)` discard, and timeout behavior.
 - Mailbox coverage uses the portable mailbox implementation only; it does not depend on Windows messages or other platform-specific wakeup mechanisms.
 
+## FixInsight complexity checks
+
+Run `build\check-analysis-thresholds.bat build\analysis\summary.md` on Windows or `bash build/check-analysis-thresholds.sh build/analysis/summary.md` in WSL after static analysis. Both invoke Windows PowerShell and read the full `fixinsight.txt` beside the summary. Run the check in the same checkout that produced the report.
+
+The [StrUtils baseline](../build/check-analysis-thresholds.psd1) pins the SHA-256 of the CRLF checkout of `lib/MaxLogicFoundation/MaxLogic.StrUtils.pas` and its exact counts of 26 C101 and 10 C103 findings. The [ordinary limits](../build/analysis/analysis-thresholds.csv) remain 20 C101 and 14 C103 for all other files combined. The checker verifies the report totals before passing. It fails if the hash or either dependency count changes. Review the dependency diff and the individual findings before updating the baseline.
+
+Run `Invoke-Pester ./tests/AnalysisThresholds.Tests.ps1` with Pester 5 on Windows to check the gate itself.
+
 ## Native Linux64 in WSL
 
 From the checkout on a Windows drive, run the following in WSL.
