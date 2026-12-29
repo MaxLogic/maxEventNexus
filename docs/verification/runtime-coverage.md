@@ -15,7 +15,7 @@ The full DUnitX run reached **4,074 of 4,326 mapped lines (94.2%)** and **3,707 
 
 ## Why the numbers differ
 
-We count a line once if Delphi mapped any linked instruction to it. Executing one such instruction in any specialization marks that line as hit. Debug information sometimes assigns a method prologue to its declaration.
+We count a line once if Delphi mapped any linked instruction to it. Executing one such instruction in any specialization marks that line as hit. Debug information sometimes assigns a method prologue to its declaration. A hit does not prove that the statement ran. For example, the compiler mapped a normal jump to the same line as the `raise` at Deadlines line 164. The jump ran once and the re-raise never ran.
 
 For branches we count both the taken and fall-through outcomes of each of the 5,547 mapped x86-64 conditional jump addresses. Each generic specialization gets its own branches. The denominator includes compiler-generated checks and cleanup paths. This makes the branch figure useful for finding untested code, but it does not tell us how many Delphi `if` statements we tested. Unconditional jumps, calls and exception transfers have no separate outcomes here.
 
@@ -25,7 +25,7 @@ Only the test executable's linked `maxLogic.EventNexus*.pas` instructions with l
 
 - **Delayed cancellation.** In [Core](../../maxLogic.EventNexus.Core.pas) at lines 5042 and 5047, the epoch check rejected 3 of 38 attempts and cancellation stopped 9 of the remaining 35. All 26 surviving calls had an assigned post procedure. The missing-procedure branch at line 5050 never ran.
 - **Attributed shutdown.** At line 1913 the group detected one self-wait in 11 calls. At line 1920 three of 26 member waits failed to drain within the budget. The trace also shows one negative remaining budget clamped to zero. This exercises the timeout path without proving every possible interleaving.
-- **Errors and lifetime.** The run missed the Linux page-size and memory-protection failure paths at Core lines 1141 and 1150. It also missed submission during shutdown and cleanup after thread startup failure in [Deadlines](../../maxLogic.EventNexus.Threading.Deadlines.pas) at lines 155 and 163. A useful next test would force thread startup failure and verify that the next submission can still start a timer.
+- **Errors and lifetime.** The run missed the Linux page-size and memory-protection failure paths at Core lines 1141, 1150 and 1155. It also missed submission during shutdown and cleanup after thread startup failure in [Deadlines](../../maxLogic.EventNexus.Threading.Deadlines.pas) at lines 155 and 163. A useful next test would force thread startup failure and verify that the next submission can still start a timer.
 
 ## Replay
 
