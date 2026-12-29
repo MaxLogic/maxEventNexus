@@ -16,7 +16,7 @@ An ordinary `Unsubscribe` prevents new calls. A callback already in progress can
 2. Keep the receiver and bus alive while calling `WaitAndUnsubscribe(5000)` on each handle. A zero timeout polls. A timeout or a wait from inside the same handler returns `False`. Retry from outside the handler.
 3. Free the receiver only after every wait succeeds. Waiting never pumps main-thread or mailbox work. Avoid waiting on a thread needed by a running handler.
 
-`AutoUnsubscribe` cannot wait. Use [explicit subscriptions](README.md#receiver-shutdown) when callbacks can overlap teardown. Weak object-method tracking skips destroyed targets. The `SubscribeStrong*` overloads skip that check and leave lifetime management to you.
+`AutoUnsubscribe` cannot wait. When callbacks can overlap teardown, replace `AutoSubscribe` with [`AutoSubscribeWaitable`](README.md#receiver-shutdown) and keep the returned handle until the wait succeeds. Weak object-method tracking skips destroyed targets. The `SubscribeStrong*` overloads skip that check and leave lifetime management to you.
 
 ## Migrating from iPub
 

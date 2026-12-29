@@ -999,13 +999,10 @@ procedure DelphiWeakFreeInstanceHook(aSelf: TObject); forward;
 
 { TDelphiWeakRegistry }
 
-constructor TDelphiWeakRegistry.Create;
-var
-  lObjComparer: IEqualityComparer<TObject>;
-  lClassComparer: IEqualityComparer<TClass>;
+// Registry keys can outlive the receiver. Never call its virtual hash or equality methods.
+function ReceiverIdentity: IEqualityComparer<TObject>;
 begin
-  inherited Create;
-  lObjComparer := TEqualityComparer<TObject>.Construct(
+  Result := TEqualityComparer<TObject>.Construct(
     function(const aLeft, aRight: TObject): Boolean
     begin
       Result := Pointer(aLeft) = Pointer(aRight);
@@ -1017,7 +1014,14 @@ begin
       lPtr := UIntPtr(aValue);
       Result := Integer(lPtr xor (lPtr shr 32));
     end);
-  fEntries := TDictionary<TObject, PDelphiWeakState>.Create(lObjComparer);
+end;
+
+constructor TDelphiWeakRegistry.Create;
+var
+  lClassComparer: IEqualityComparer<TClass>;
+begin
+  inherited Create;
+  fEntries := TDictionary<TObject, PDelphiWeakState>.Create(ReceiverIdentity);
 
   lClassComparer := TEqualityComparer<TClass>.Construct(
     function(const aLeft, aRight: TClass): Boolean
@@ -4974,7 +4978,7 @@ begin
   fNamedWildcardSnapshotVersion := 0;
   fNamedWildcardNextToken := 1;
   fAutoSubsLock := TmaxMonitorObject.Create;
-  fAutoSubs := TmaxAutoSubDict.Create([doOwnsValues]);
+  fAutoSubs := TmaxAutoSubDict.Create([doOwnsValues], ReceiverIdentity);
   fAutoBridgeLock := TmaxMonitorObject.Create;
   fAutoBridgeSubs := TObjectList<TmaxAutoBridgeEntry>.Create(True);
   fAutoBridgeCount := 0;

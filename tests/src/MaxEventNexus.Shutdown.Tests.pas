@@ -23,6 +23,8 @@ type
     procedure AttributedRebind;
     procedure AttributedSelfWait;
     procedure AttributedRelease;
+    procedure AttributedLateRelease;
+    procedure AttributedBudget;
     procedure ReentrantFailure;
     procedure ConcurrentWaiters;
     procedure AsyncCompletion;
@@ -41,9 +43,11 @@ type
   TGroupReceiver = class
   public
     Gate: TTestGate;
+    HashCalls: Integer;
     Handle: ImaxSubscription;
     Joined: Boolean;
     Hits: Integer;
+    function GetHashCode: Integer; override;
     [maxSubscribe('group.active')]
     procedure Hold;
     [maxSubscribe('group.self')]
@@ -51,6 +55,26 @@ type
     [maxSubscribe(TmaxDelivery.Async)]
     procedure Receive(const aValue: Integer);
   end;
+
+  // The binder visits derived methods before base methods.
+  TFirstReceiver = class(TGroupReceiver)
+  public
+    First: TTestGate;
+    [maxSubscribe('group.first')]
+    procedure HoldFirst;
+  end;
+
+procedure TFirstReceiver.HoldFirst;
+begin
+  First.Started.SetEvent;
+  First.Release.WaitFor(15000);
+end;
+
+function TGroupReceiver.GetHashCode: Integer;
+begin
+  Inc(HashCalls);
+  Result := inherited GetHashCode;
+end;
 
 procedure TGroupReceiver.Hold;
 begin
@@ -139,21 +163,101 @@ end;
 
 procedure TTestShutdown.AttributedSelfWait;
 var
-  lTarget: TGroupReceiver;
+  lTarget: TFirstReceiver;
   lWatch: TStopwatch;
+  lWorker: TThread;
 begin
-  lTarget := TGroupReceiver.Create;
+  lTarget := TFirstReceiver.Create;
+  lTarget.First := TTestGate.Create;
+  lWorker := NewTestWorker(procedure begin maxBus.PostNamed('group.first'); end);
   try
     lTarget.Handle := AutoSubscribeWaitable(lTarget);
+    lWorker.Start;
+    Check(lTarget.First.Started.WaitFor(5000) = wrSignaled);
     lTarget.Joined := True;
     lWatch := TStopwatch.StartNew;
     maxBus.PostNamed('group.self');
     Check(not lTarget.Joined, 'Self-wait reported idle');
-    Check(lWatch.ElapsedMilliseconds < 3000);
-    Check(lTarget.Handle.WaitAndUnsubscribe(0));
+    Check(lWatch.ElapsedMilliseconds < 3000, 'Self-wait blocked on a sibling');
+    lTarget.First.Release.SetEvent;
+    Check(lTarget.Handle.WaitAndUnsubscribe(5000));
   finally
+    lTarget.First.Release.SetEvent;
+    lWorker.Free;
     AutoUnsubscribe(lTarget);
+    lTarget.First.Free;
     lTarget.Free;
+  end;
+end;
+
+procedure TTestShutdown.AttributedBudget;
+var
+  lTarget: TFirstReceiver;
+  lFirst, lSecond, lRelease: TThread;
+  lWatch: TStopwatch;
+begin
+  lTarget := TFirstReceiver.Create;
+  lTarget.First := TTestGate.Create;
+  lTarget.Gate := TTestGate.Create;
+  lFirst := NewTestWorker(procedure begin maxBus.PostNamed('group.first'); end);
+  lSecond := NewTestWorker(procedure begin maxBus.PostNamed('group.active'); end);
+  lRelease := NewTestWorker(
+    procedure
+    begin
+      lTarget.First.Done.WaitFor(5000);
+      TThread.Sleep(700);
+      lTarget.First.Release.SetEvent;
+    end);
+  try
+    lTarget.Handle := AutoSubscribeWaitable(lTarget);
+    lFirst.Start;
+    lSecond.Start;
+    lRelease.Start;
+    Check(lTarget.First.Started.WaitFor(5000) = wrSignaled);
+    Check(lTarget.Gate.Started.WaitFor(5000) = wrSignaled);
+    lWatch := TStopwatch.StartNew;
+    lTarget.First.Done.SetEvent;
+    Check(not lTarget.Handle.WaitAndUnsubscribe(1100));
+    Check(lWatch.ElapsedMilliseconds >= 1000, 'Wait returned before the deadline');
+    Check(lWatch.ElapsedMilliseconds < 1550, 'Second member received a fresh budget');
+  finally
+    lTarget.First.Done.SetEvent;
+    lTarget.First.Release.SetEvent;
+    lTarget.Gate.Release.SetEvent;
+    lRelease.Free;
+    lFirst.Free;
+    lSecond.Free;
+    AutoUnsubscribe(lTarget);
+    lTarget.Gate.Free;
+    lTarget.First.Free;
+    lTarget.Free;
+  end;
+end;
+
+procedure TTestShutdown.AttributedLateRelease;
+var
+  lTarget: TGroupReceiver;
+  lHandle: ImaxSubscription;
+  i: Integer;
+begin
+  for i := 1 to 2 do
+  begin
+    lTarget := TGroupReceiver.Create;
+    try
+      lHandle := AutoSubscribeWaitable(lTarget);
+      if i = 1 then
+        Check(lHandle.WaitAndUnsubscribe(0))
+      else
+        AutoUnsubscribe(lTarget);
+      // Any virtual call here would be unsafe after the receiver is freed.
+      lTarget.HashCalls := 0;
+      lHandle.Unsubscribe;
+      CheckEquals(0, lTarget.HashCalls, 'Detached handle hashed the receiver');
+    finally
+      lTarget.Free;
+    end;
+    Check(lHandle.WaitAndUnsubscribe(0));
+    lHandle := nil;
   end;
 end;
 
