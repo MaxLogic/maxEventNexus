@@ -24,6 +24,7 @@ type
     procedure AttributedSelfWait;
     procedure AttributedRelease;
     procedure AttributedLateRelease;
+    procedure DistinctReceivers;
     procedure AttributedBudget;
     procedure ReentrantFailure;
     procedure ConcurrentWaiters;
@@ -43,10 +44,11 @@ type
   TGroupReceiver = class
   public
     Gate: TTestGate;
-    HashCalls: Integer;
+    HashCalls, EqualityCalls: Integer;
     Handle: ImaxSubscription;
     Joined: Boolean;
     Hits: Integer;
+    function Equals(aObj: TObject): Boolean; override;
     function GetHashCode: Integer; override;
     [maxSubscribe('group.active')]
     procedure Hold;
@@ -70,10 +72,16 @@ begin
   First.Release.WaitFor(15000);
 end;
 
+function TGroupReceiver.Equals(aObj: TObject): Boolean;
+begin
+  Inc(EqualityCalls);
+  Result := aObj is TGroupReceiver;
+end;
+
 function TGroupReceiver.GetHashCode: Integer;
 begin
   Inc(HashCalls);
-  Result := inherited GetHashCode;
+  Result := 1;
 end;
 
 procedure TGroupReceiver.Hold;
@@ -231,6 +239,36 @@ begin
     lTarget.Gate.Free;
     lTarget.First.Free;
     lTarget.Free;
+  end;
+end;
+
+procedure TTestShutdown.DistinctReceivers;
+var
+  lLeft, lRight: TGroupReceiver;
+  lFirst, lSecond: ImaxSubscription;
+begin
+  lLeft := TGroupReceiver.Create;
+  lRight := nil;
+  try
+    lRight := TGroupReceiver.Create;
+    lFirst := AutoSubscribeWaitable(lLeft);
+    lSecond := AutoSubscribeWaitable(lRight);
+    maxBus.PostNamed('group.self');
+    CheckEquals(1, lLeft.Hits);
+    CheckEquals(1, lRight.Hits);
+    AutoUnsubscribe(lLeft);
+    Check(not lFirst.IsActive and lSecond.IsActive);
+    maxBus.PostNamed('group.self');
+    CheckEquals(1, lLeft.Hits);
+    CheckEquals(2, lRight.Hits);
+    Check(lSecond.WaitAndUnsubscribe(0));
+    CheckEquals(0, lLeft.HashCalls + lRight.HashCalls);
+    CheckEquals(0, lLeft.EqualityCalls + lRight.EqualityCalls);
+  finally
+    lFirst := nil;
+    lSecond := nil;
+    lRight.Free;
+    lLeft.Free;
   end;
 end;
 

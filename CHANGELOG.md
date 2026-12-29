@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Fix Win32 receiver and class lookups that put every address in one hash bucket.
 - Release callbacks and payloads when a full or closed mailbox rejects work. Repeated drops previously leaked memory.
 - Share a timer thread across the three built-in schedulers so positive delays leave workers available for other jobs.
 - Use `AutoSubscribeWaitable` to stop and drain all attributed methods on one registration before freeing the receiver.

@@ -925,7 +925,7 @@ var
 implementation
 
 uses
-  System.Character,
+  System.Character, System.Hash,
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ENDIF}
@@ -1008,11 +1008,8 @@ begin
       Result := Pointer(aLeft) = Pointer(aRight);
     end,
     function(const aValue: TObject): Integer
-    var
-      lPtr: UIntPtr;
     begin
-      lPtr := UIntPtr(aValue);
-      Result := Integer(lPtr xor (lPtr shr 32));
+      Result := THashFNV1a32.GetHashValue(aValue, SizeOf(Pointer));
     end);
 end;
 
@@ -1029,11 +1026,8 @@ begin
       Result := Pointer(aLeft) = Pointer(aRight);
     end,
     function(const aValue: TClass): Integer
-    var
-      lPtr: UIntPtr;
     begin
-      lPtr := UIntPtr(aValue);
-      Result := Integer(lPtr xor (lPtr shr 32));
+      Result := THashFNV1a32.GetHashValue(aValue, SizeOf(Pointer));
     end);
   fHooks := TDictionary<TClass, Pointer>.Create(lClassComparer);
   fLock := TCriticalSection.Create;
