@@ -4642,6 +4642,7 @@ function TmaxBus.TryPostMailboxTypedDispatchItem<t>(const aMailbox: ImaxBusMailb
 var
   lCoalesceIdentity: TmaxString;
   lCoalesceKey: TmaxString;
+  lItem: ImaxMailboxWorkItem;
   lMailboxGeneration: Int64;
 begin
   Result := False;
@@ -4657,12 +4658,14 @@ begin
     lCoalesceKey := aMailboxCoalesceKeyOf(aValue);
     // Each pending work item retains its unique subscription state until dequeue or purge.
     lCoalesceIdentity := UIntToStr(NativeUInt(Pointer(aState))) + #1 + lCoalesceKey;
-    Result := aMailbox.TryPostCoalescedItem(lCoalesceIdentity,
-      TMailboxTypedDispatchItem<t>.Create(Self, lMailboxGeneration, aTopic, aHandler, aValue, aToken, aState));
-  end
+  end;
+
+  // Keep the item alive across the const call, including rejection.
+  lItem := TMailboxTypedDispatchItem<t>.Create(Self, lMailboxGeneration, aTopic, aHandler, aValue, aToken, aState);
+  if Assigned(aMailboxCoalesceKeyOf) then
+    Result := aMailbox.TryPostCoalescedItem(lCoalesceIdentity, lItem)
   else
-    Result := aMailbox.TryPostItem(
-      TMailboxTypedDispatchItem<t>.Create(Self, lMailboxGeneration, aTopic, aHandler, aValue, aToken, aState));
+    Result := aMailbox.TryPostItem(lItem);
 
   if not Result then
   begin
@@ -6087,6 +6090,7 @@ var
   lState: ImaxSubscriptionState;
   lToken: TmaxSubscriptionToken;
   lMailboxGeneration: Int64;
+  lItem: ImaxMailboxWorkItem;
   lCreated: Boolean;
   lSettings: TTopicSettings;
   lTopic: TNamedTopic;
@@ -6107,8 +6111,8 @@ begin
     lMailboxGeneration := CurrentMailboxGeneration;
     if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
     begin
-      if not lInternalMailbox.TryPostItem(
-        TMailboxNamedDispatchItem.Create(Self, lMailboxGeneration, lTopic, aHandler, lToken, lState)) then
+      lItem := TMailboxNamedDispatchItem.Create(Self, lMailboxGeneration, lTopic, aHandler, lToken, lState);
+      if not lInternalMailbox.TryPostItem(lItem) then
       begin
         lTopic.AddDropped;
       end
@@ -6175,6 +6179,7 @@ end;
 
 procedure TmaxBus.PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
 var
+  lItem: ImaxMailboxWorkItem;
   lGeneration: Int64;
 begin
   lGeneration := CurrentMailboxGeneration;
@@ -6188,8 +6193,8 @@ begin
     aDispatch.Topic.RemoveByToken(aSub.Token);
     Exit;
   end;
-  if not aSub.MailboxInternal.TryPostItem(
-    TMailboxNamedDispatchItem.Create(Self, lGeneration, aDispatch.Topic, aSub.Handler, aSub.Token, aSub.State)) then
+  lItem := TMailboxNamedDispatchItem.Create(Self, lGeneration, aDispatch.Topic, aSub.Handler, aSub.Token, aSub.State);
+  if not aSub.MailboxInternal.TryPostItem(lItem) then
   begin
     aDispatch.Topic.AddDropped;
     Exit;

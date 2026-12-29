@@ -12,6 +12,11 @@ type
   [TestFixture]
   TTestStickyLifetime = class(TmaxTestCase)
   published
+    procedure RejectedCallback;
+    procedure RejectedTyped;
+    procedure RejectedCoalesced;
+    procedure RejectedNamed;
+    procedure RejectedReplay;
     procedure ReplaySubmissionFailure;
     procedure ReplayHandlerFailure;
     procedure ClearReleasesPayload;
@@ -151,6 +156,123 @@ begin
   maxBusObj(aBus).Post<IIntEvent>(lValue);
   maxBusObj(aBus).PostNamedOf<IIntEvent>('value', lValue);
   maxBusObj(aBus).PostGuidOf<IIntEvent>(lValue);
+end;
+
+function FullMailbox: ImaxMailbox;
+var
+  lPolicy: TmaxMailboxPolicy;
+begin
+  lPolicy := Default(TmaxMailboxPolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := MailboxDropNewest;
+  Result := TmaxMailbox.Create(lPolicy);
+  if not Result.TryPost(procedure begin end) then
+    raise Exception.Create('Cannot fill mailbox');
+end;
+
+function TrackedValue(var aReleased: Integer): IIntEvent;
+var
+  lItem: TTracked;
+begin
+  lItem := TTracked.Create(1);
+  lItem.Released := @aReleased;
+  Result := lItem;
+end;
+
+function TrackedCallback(var aReleased: Integer): TmaxProc;
+var
+  lValue: IIntEvent;
+begin
+  lValue := TrackedValue(aReleased);
+  Result :=
+    procedure
+    begin
+      raise Exception.CreateFmt('Rejected callback ran with %d', [lValue.GetValue]);
+    end;
+end;
+
+function RejectCallback(var aReleased: Integer): Boolean;
+begin
+  Result := not FullMailbox.TryPost(TrackedCallback(aReleased));
+end;
+
+procedure TTestStickyLifetime.RejectedCallback;
+var
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  Check(RejectCallback(lReleased));
+  CheckEquals(1, lReleased);
+end;
+
+function RejectTyped(var aReleased: Integer; aKeyed: Boolean): Boolean;
+var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lKey: TmaxKeyFunc<IIntEvent>;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lKey := nil;
+  if aKeyed then
+    lKey := function(const aValue: IIntEvent): string begin Result := 'key'; end;
+  lSub := maxBusObj(lBus).SubscribeIn<IIntEvent>(FullMailbox,
+    procedure(const aValue: IIntEvent) begin end, lKey);
+  Result := not maxBusObj(lBus).TryPost<IIntEvent>(TrackedValue(aReleased));
+  lSub.Unsubscribe;
+end;
+
+procedure TTestStickyLifetime.RejectedTyped;
+var
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  Check(RejectTyped(lReleased, False));
+  CheckEquals(1, lReleased);
+end;
+
+procedure TTestStickyLifetime.RejectedCoalesced;
+var
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  Check(RejectTyped(lReleased, True));
+  CheckEquals(1, lReleased);
+end;
+
+function RejectNamed(var aReleased: Integer; aReplay: Boolean): Boolean;
+var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  if aReplay then
+  begin
+    maxBusObj(lBus).EnableStickyNamed('full', True);
+    lBus.PostNamed('full');
+  end;
+  lSub := maxBusObj(lBus).SubscribeNamedIn('full', FullMailbox, TrackedCallback(aReleased));
+  if not aReplay then
+    lBus.PostNamed('full');
+  Result := maxBusObj(lBus).GetStatsNamed('full').DroppedTotal = 1;
+  lSub.Unsubscribe;
+end;
+
+procedure TTestStickyLifetime.RejectedNamed;
+var
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  Check(RejectNamed(lReleased, False));
+  CheckEquals(1, lReleased);
+end;
+
+procedure TTestStickyLifetime.RejectedReplay;
+var
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  Check(RejectNamed(lReleased, True));
+  CheckEquals(1, lReleased);
 end;
 
 procedure TTestStickyLifetime.ClearReleasesPayload;

@@ -413,10 +413,14 @@ begin
 end;
 
 function TmaxMailbox.TryPost(const aProc: TmaxProc): Boolean;
+var
+  lItem: ImaxMailboxWorkItem;
 begin
   if not ProcAssigned(aProc) then
     Exit(False);
-  Result := TryPostItem(TmaxMailboxProcItem.Create(aProc));
+  // A const interface parameter takes no reference if admission fails.
+  lItem := TmaxMailboxProcItem.Create(aProc);
+  Result := TryPostItem(lItem);
 end;
 
 function TmaxMailbox.TryPostItem(const aItem: ImaxMailboxWorkItem): Boolean;
