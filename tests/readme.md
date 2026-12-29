@@ -4,7 +4,7 @@ Run commands from the repository root after `git submodule update --init --recur
 
 ## Sustained load
 
-Run `tests\MaxEventNexusTests.exe --sustained` separately from the suite. Each of ten rounds creates a bus, starts four publishers and drains 1,000 short-lived subscriptions while they post. The permanent receiver must see every event ID exactly once. We then fill a 64-slot mailbox, cancel its receiver and pump the queued callbacks. The run fails on unexpected drops, missing or duplicate events, failed drains or callbacks after shutdown.
+Run `tests\MaxEventNexusTests.exe --sustained` separately from the suite under a four-minute process timeout so a blocked producer fails the run. Each of ten rounds creates a bus, starts four publishers and drains 1,000 short-lived subscriptions while they post. Publishers reserve a batch for each registration. Every transient receiver must see at least one post before we drain it. The permanent receiver must see every event ID exactly once. We then fill a 64-slot mailbox, cancel its receiver and pump the queued callbacks. We leave another receiver subscribed with work queued, release the bus and pump again. The run fails on unexpected drops, missing or duplicate events, failed drains or callbacks after shutdown.
 
 Expect `SUSTAINED PASS posts=2000000 drains=10000 mailbox_drops=1920 late=0`. Compare the resident memory and thread samples after warmup. These snapshots can show growth across rounds but miss short peaks. A stable working set alone cannot rule out a leak.
 

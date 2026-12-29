@@ -122,7 +122,7 @@ type
   TLoadRound = class
   private
     fBus: ImaxBus;
-    fGate: TEvent;
+    fReady: Integer;
     fHits: TArray<Integer>;
     fLate, fObserved: Integer;
     procedure Cycle;
@@ -168,7 +168,6 @@ end;
 procedure TLoadRound.Cycle;
 var
   lClosed, lBefore: Integer;
-  lBudget: Int64;
   lWatch: TStopwatch;
   lSub: ImaxSubscription;
 begin
@@ -182,18 +181,14 @@ begin
         TInterlocked.Increment(fLate);
       TInterlocked.Increment(fObserved);
     end);
-  lBudget := TStopwatch.Frequency div 5000;
-  if lBefore = 0 then
-  begin
-    // Start publishers only once the first transient receiver can observe a post.
-    fGate.SetEvent;
-    lBudget := 10 * TStopwatch.Frequency;
-  end;
+  TInterlocked.Increment(fReady);
   lWatch := TStopwatch.StartNew;
-  while (TInterlocked.CompareExchange(fObserved, 0, 0) = lBefore) and (lWatch.ElapsedTicks < lBudget) do
+  while TInterlocked.CompareExchange(fObserved, 0, 0) = lBefore do
+  begin
+    if lWatch.ElapsedMilliseconds > 10000 then
+      raise Exception.Create('No overlap between publishers and subscription changes');
     TThread.Yield;
-  if (lBefore = 0) and (TInterlocked.CompareExchange(fObserved, 0, 0) = 0) then
-    raise Exception.Create('No overlap between publishers and subscription changes');
+  end;
   if not lSub.WaitAndUnsubscribe(10000) then
     raise Exception.Create('Subscriber did not drain');
   TInterlocked.Exchange(lClosed, 1);
@@ -201,19 +196,29 @@ end;
 
 procedure TLoadRound.Produce(aIndex: Integer);
 var
-  i: Integer;
+  i, j: Integer;
   lBus: TmaxBus;
+  lWatch: TStopwatch;
 begin
   if aIndex = cWriters then
   begin
     for i := 1 to cChurn do
       Cycle;
   end else begin
-    if fGate.WaitFor(10000) <> wrSignaled then
-      raise Exception.Create('Start gate timed out');
     lBus := maxBusObj(fBus);
-    for i := 0 to cWrites - 1 do
-      lBus.Post<Integer>(aIndex * cWrites + i);
+    // Reserve a batch for each transient receiver. Publishers may lag behind each other.
+    for i := 1 to cChurn do
+    begin
+      lWatch := TStopwatch.StartNew;
+      while TInterlocked.CompareExchange(fReady, 0, 0) < i do
+      begin
+        if lWatch.ElapsedMilliseconds > 10000 then
+          raise Exception.Create('Subscription did not start');
+        TThread.Yield;
+      end;
+      for j := (i - 1) * cWrites div cChurn to i * cWrites div cChurn - 1 do
+        lBus.Post<Integer>(aIndex * cWrites + j);
+    end;
   end;
 end;
 
@@ -229,7 +234,6 @@ var
   i: Integer;
 begin
   SetLength(lThreads, cWriters + 1);
-  fGate := TEvent.Create(nil, True, False, '');
   try
     for i := 0 to High(lThreads) do
     begin
@@ -242,10 +246,8 @@ begin
       if lThread.FatalException <> nil then
         raise Exception.Create('Producer failed: ' + Exception(lThread.FatalException).Message);
   finally
-    fGate.SetEvent;
     for lThread in lThreads do
       lThread.Free;
-    fGate.Free;
   end;
 end;
 
@@ -273,6 +275,15 @@ begin
   lMailbox.PumpAll;
   if lMailbox.PendingCount <> 0 then
     raise Exception.Create('Mailbox did not drain');
+
+  lSub := maxBusObj(fBus).SubscribeNamedIn('teardown', lMailbox,
+    procedure begin Inc(fLate); end);
+  if not fBus.TryPostNamed('teardown') or (lMailbox.PendingCount <> 1) then
+    raise Exception.Create('Missing live item before teardown');
+  fBus := nil;
+  lMailbox.PumpAll;
+  if lSub.IsActive or (lMailbox.PendingCount <> 0) then
+    raise Exception.Create('Mailbox receiver outlived the bus');
 end;
 
 procedure TLoadRound.Run;
@@ -301,10 +312,9 @@ begin
     if fHits[i] <> 1 then
       raise Exception.CreateFmt('Event %d delivered %d times', [i, fHits[i]]);
   CheckMailbox;
-  fBus := nil;
   if fLate <> 0 then
     raise Exception.CreateFmt('%d callbacks after shutdown', [fLate]);
-  Write(' observed_during_churn=', fObserved);
+  Write(' active_cycles=', cChurn, ' observed_during_churn=', fObserved);
 end;
 
 procedure SampleResources;
