@@ -231,25 +231,7 @@ done
 
 {
   echo "framework,delivery,platform,successful_samples,attempts,median_avg_us,median_throughput_evt_s,best_avg_us,worst_avg_us"
-  lRunner=$(cat <<'POWERSHELL'
-$ErrorActionPreference = "Stop"
-$info = [Diagnostics.ProcessStartInfo]@{
-  FileName = $env:NEXUS_EXE
-  WorkingDirectory = $env:NEXUS_ROOT
-  Arguments = $env:NEXUS_ARGS
-  UseShellExecute = $false
-}
-$proc = [Diagnostics.Process]::Start($info)
-if (-not $proc.WaitForExit(30000)) {
-  $proc.Kill()
-  $proc.WaitForExit()
-  exit 124
-}
-exit $proc.ExitCode
-POWERSHELL
-)
-
-for lFramework in "${framework_tokens[@]}"; do
+  for lFramework in "${framework_tokens[@]}"; do
     read -r -a lUsValues <<<"${lUsByToken[$lFramework]}"
     read -r -a lThroughputValues <<<"${lThroughputByToken[$lFramework]}"
 
