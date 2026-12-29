@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Keep each benchmark event alive until `Post` returns. This fixes intermittent timeouts with multiple async EventHorizon subscribers. `SchedulerCompare` now exits with code 1 if any target fails.
 - Verify the StrUtils SHA-256 and exact FixInsight counts separately while retaining the existing complexity limits for all other files.
 - Use Foundation ordinal ignore-case matching for named topics, wildcard prefixes, attributed payloads, configuration and metrics. Locale-specific aliases may now be distinct.
 - Report rejected sticky replays through topic exception counts and the async error hook while keeping subscriptions active.

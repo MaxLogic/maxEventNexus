@@ -3,17 +3,12 @@ program SchedulerCompare;
 {$APPTYPE CONSOLE}
 
 uses
-  Classes, SysUtils, SyncObjs,
+  System.Classes, System.Diagnostics, System.Generics.Collections, System.Math, System.StrUtils, System.SyncObjs,
+  System.SysUtils, System.Threading,
   Winapi.Windows,
-  System.Diagnostics, System.Generics.Collections, System.Math, System.StrUtils, System.Threading,
-  iPub.Rtl.Messaging,
-  NX.Horizon,
-  maxLogic.EventNexus,
-  maxLogic.EventNexus.Core,
-  maxLogic.EventNexus.Threading.Adapter,
-  maxLogic.EventNexus.Threading.MaxAsync,
-  maxLogic.EventNexus.Threading.RawThread,
-  maxLogic.EventNexus.Threading.TTask;
+  iPub.Rtl.Messaging, NX.Horizon,
+  maxLogic.EventNexus, maxLogic.EventNexus.Core, maxLogic.EventNexus.Threading.Adapter,
+  maxLogic.EventNexus.Threading.MaxAsync, maxLogic.EventNexus.Threading.RawThread, maxLogic.EventNexus.Threading.TTask;
 
 type
   TSchedulerFactory = function: IEventNexusScheduler;
@@ -528,8 +523,7 @@ begin
     begin
       PrintUsage;
       Halt(0);
-    end
-    else if StartsText('--events=', lArg) then
+    end else if StartsText('--events=', lArg) then
       aCfg.Events := StrToIntDef(Copy(lArg, Length('--events=') + 1, MaxInt), aCfg.Events)
     else if StartsText('--consumers=', lArg) then
       aCfg.Consumers := StrToIntDef(Copy(lArg, Length('--consumers=') + 1, MaxInt), aCfg.Consumers)
@@ -598,18 +592,18 @@ function PercentileNearestRank(const aValues: TArray<Int64>; aPercent: Double): 
 var
   lSorted: TArray<Int64>;
   lRank: Integer;
-  lN: Integer;
+  lCount: Integer;
 begin
-  lN := Length(aValues);
-  if lN = 0 then
+  lCount := Length(aValues);
+  if lCount = 0 then
     Exit(0);
   lSorted := Copy(aValues);
   TArray.Sort<Int64>(lSorted);
-  lRank := Ceil((aPercent / 100.0) * lN);
+  lRank := Ceil((aPercent / 100.0) * lCount);
   if lRank < 1 then
     lRank := 1
-  else if lRank > lN then
-    lRank := lN;
+  else if lRank > lCount then
+    lRank := lCount;
   Result := lSorted[lRank - 1];
 end;
 
@@ -684,7 +678,7 @@ var
   lSubs: array of ImaxSubscription;
   lRemaining: Integer;
   lRemainingLock: TCriticalSection;
-  lI: Integer;
+  i: Integer;
   lScheduler: IEventNexusScheduler;
   lWatch: TStopwatch;
   lElapsedUs: Int64;
@@ -737,17 +731,17 @@ begin
 
         SetLength(lSubs, aCfg.Consumers);
         lPhase := 'subscribe';
-        for lI := 1 to aCfg.Consumers do
-          lSubs[lI - 1] := lBusObj.Subscribe<Integer>(lHandler, aCfg.Delivery);
+        for i := 1 to aCfg.Consumers do
+          lSubs[i - 1] := lBusObj.Subscribe<Integer>(lHandler, aCfg.Delivery);
 
         if aCfg.MetricsReaders > 0 then
         begin
           lPhase := 'create-readers';
           SetLength(lReaderTasks, aCfg.MetricsReaders);
-          for lI := 0 to High(lReaderTasks) do
+          for i := 0 to High(lReaderTasks) do
           begin
             try
-              lReaderTasks[lI] := TTask.Future<Int64>(
+              lReaderTasks[i] := TTask.Future<Int64>(
                 function: Int64
                 var
                   lReads: Int64;
@@ -764,14 +758,14 @@ begin
                 end);
             except
               // Reader-load submission is best-effort for benchmarking; do not fail the full run.
-              lReaderTasks[lI] := nil;
+              lReaderTasks[i] := nil;
             end;
           end;
         end;
 
         lPhase := 'post';
         lWatch := TStopwatch.StartNew;
-        for lI := 1 to aCfg.Events do
+        for i := 1 to aCfg.Events do
         begin
           if (aCfg.MaxInFlight > 0) and (aCfg.Delivery <> TmaxDelivery.Posting) then
           begin
@@ -789,7 +783,7 @@ begin
               Sleep(1);
             end;
           end;
-          lBusObj.Post<Integer>(lI);
+          lBusObj.Post<Integer>(i);
           Inc(lPostedDeliveries, aCfg.Consumers);
         end;
 
@@ -836,10 +830,11 @@ end;
 procedure BenchmarkFramework(const aEntry: TFrameworkEntry; const aCfg: TBenchmarkConfig; out aSamples: TArray<TRunSample>);
 var
   lBus: IFrameworkBus;
+  lEvent: IBenchmarkEvent;
   lDone: TEvent;
   lElapsedUs: Int64;
   lInFlight: Int64;
-  lI: Integer;
+  i: Integer;
   lPhase: string;
   lPostedDeliveries: Int64;
   lRemainingLock: TCriticalSection;
@@ -863,14 +858,14 @@ begin
         lPostedDeliveries := 0;
 
         lPhase := 'subscribe';
-        for lI := 1 to aCfg.Consumers do
+        for i := 1 to aCfg.Consumers do
         begin
           lBus.Subscribe(lState);
         end;
 
         lPhase := 'post';
         lWatch := TStopwatch.StartNew;
-        for lI := 1 to aCfg.Events do
+        for i := 1 to aCfg.Events do
         begin
           if (aCfg.MaxInFlight > 0) and (aCfg.Delivery <> TmaxDelivery.Posting) then
           begin
@@ -885,7 +880,9 @@ begin
               Sleep(1);
             end;
           end;
-          lBus.Post(TBenchmarkEvent.Create(lI));
+          // Post borrows its argument. Keep the event alive while subscribers take their references.
+          lEvent := TBenchmarkEvent.Create(i);
+          lBus.Post(lEvent);
           Inc(lPostedDeliveries, aCfg.Consumers);
         end;
 
@@ -944,19 +941,19 @@ var
   lElapsed: TArray<Int64>;
   lThroughput: TArray<Int64>;
   lMetricReadsPerSec: TArray<Int64>;
-  lI: Integer;
+  i: Integer;
 begin
   SetLength(lElapsed, Length(aSamples));
   SetLength(lThroughput, Length(aSamples));
   SetLength(lMetricReadsPerSec, Length(aSamples));
 
   aTotalMetricReads := 0;
-  for lI := 0 to High(aSamples) do
+  for i := 0 to High(aSamples) do
   begin
-    lElapsed[lI] := aSamples[lI].ElapsedUs;
-    lThroughput[lI] := aSamples[lI].ThroughputPerSec;
-    lMetricReadsPerSec[lI] := aSamples[lI].MetricReadsPerSec;
-    Inc(aTotalMetricReads, aSamples[lI].MetricReads);
+    lElapsed[i] := aSamples[i].ElapsedUs;
+    lThroughput[i] := aSamples[i].ThroughputPerSec;
+    lMetricReadsPerSec[i] := aSamples[i].MetricReadsPerSec;
+    Inc(aTotalMetricReads, aSamples[i].MetricReads);
   end;
 
   aP50Us := PercentileNearestRank(lElapsed, 50.0);
@@ -1007,7 +1004,7 @@ begin
     CsvSafe(aError));
 end;
 
-procedure Run;
+function Run: Cardinal;
 var
   lCfg: TBenchmarkConfig;
   lFrameworkCfg: TBenchmarkConfig;
@@ -1023,6 +1020,7 @@ var
   lCsv: TStringList;
   lFrameworkRan: Boolean;
 begin
+  Result := 0;
   ParseArgs(lCfg);
 
   SetLength(lEntries, 3);
@@ -1101,6 +1099,7 @@ begin
           on E: Exception do
           begin
             Writeln('--- ', lEntries[lIdx].Name, ' ---');
+            Result := 1;
             Writeln('FAILED: ', E.ClassName, ': ', E.Message);
             Writeln;
             if lCsv <> nil then
@@ -1155,6 +1154,7 @@ begin
         on E: Exception do
         begin
           Writeln('--- ', lFrameworkEntries[lFrameworkIdx].Name, ' ---');
+          Result := 1;
           Writeln('FAILED: ', E.ClassName, ': ', E.Message);
           Writeln;
           if lCsv <> nil then
@@ -1174,6 +1174,7 @@ begin
       lCsv.SaveToFile(lCfg.CsvPath);
       Writeln('Wrote CSV summary: ', lCfg.CsvPath);
     end;
+    Flush(Output);
   finally
     lCsv.Free;
   end;
@@ -1181,13 +1182,13 @@ end;
 
 begin
   try
-    Run;
-    ExitProcess(0);
+    ExitProcess(Run);
   except
     on E: Exception do
     begin
       Writeln(E.ClassName, ': ', E.Message);
-      Halt(1);
+      Flush(Output);
+      ExitProcess(1);
     end;
   end;
 end.

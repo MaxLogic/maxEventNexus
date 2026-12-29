@@ -97,7 +97,7 @@ Start with a synchronous run to check the setup.
 bench\SchedulerCompare.exe --events=2000 --consumers=2 --runs=3 --delivery=posting --metrics-readers=1 --metrics-reads=5000 --csv=bench\posting.csv
 ```
 
-**Check the CSV even when the process exits successfully.** A target can fail and the benchmark will continue with the next one. This command should produce seven rows with `status=ok`. A failed row contains the error and zero measurements. See the [output contract](../docs/benchmarks/benchmark-output-contract.md) for units and a PowerShell check.
+Expect exit code 0 and seven rows with `status=ok`. If a target fails, `SchedulerCompare` records the error, runs the remaining targets and exits with code 1. The failed row has zeroes in every measurement column. See the [output contract](../docs/benchmarks/benchmark-output-contract.md) for units and a PowerShell check.
 
 - `--delivery` accepts `posting`, `main`, `async` or `background`. In modes other than `posting`, maxAsync and each framework run once per process even if you request more runs. Check the `runs` column before interpreting percentiles.
 - `--metrics-readers` and `--metrics-reads` add concurrent metric reads to scheduler runs only. The latter limits reads per reader. Zero lets each reader run until the workload finishes.
@@ -114,7 +114,7 @@ bash bench/run-framework-isolated.sh --delivery=posting --events=2000 --consumer
 
 The script runs one framework per process with `--runs=1`. Each attempt has a 30-second timeout. The default attempt budget is the requested sample count plus two per framework. Check `successful_samples` and `attempts` alongside the median run time and throughput. Use `--exe` for a repository-relative executable path and `--out` to choose the summary file.
 
-For an async comparison, change `--delivery=posting` to `--delivery=async`. Check the exit code before reading a summary. In a Win32 run on 29 December 2026 with the settings above and async delivery, only one of five EventHorizon attempts completed successfully. The script exited with code 1 because it needed three. In a separate in-process run with the default throttle, the EventHorizon row timed out waiting for the last of 4,000 deliveries. Neither run supports a throughput comparison.
+For an async comparison, change `--delivery=posting` to `--delivery=async`. Add `--max-attempts=3` to require all three samples to pass on the first try. Check the script's exit code before reading the summary. If a framework falls short, the script exits with code 1 and an older summary may still be on disk.
 
 ### Smoke and threshold checks
 

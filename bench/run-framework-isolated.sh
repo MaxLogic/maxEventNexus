@@ -166,6 +166,24 @@ csv_value_for_column() {
   ' "$lFile"
 }
 
+lRunner=$(cat <<'POWERSHELL'
+$ErrorActionPreference = "Stop"
+$info = [Diagnostics.ProcessStartInfo]@{
+  FileName = $env:NEXUS_EXE
+  WorkingDirectory = $env:NEXUS_ROOT
+  Arguments = $env:NEXUS_ARGS
+  UseShellExecute = $false
+}
+$proc = [Diagnostics.Process]::Start($info)
+if (-not $proc.WaitForExit(30000)) {
+  $proc.Kill()
+  $proc.WaitForExit()
+  exit 124
+}
+exit $proc.ExitCode
+POWERSHELL
+)
+
 for lFramework in "${framework_tokens[@]}"; do
   lAttempt=0
   lSuccess=0
@@ -175,12 +193,16 @@ for lFramework in "${framework_tokens[@]}"; do
     lCsvWin="$(wslpath -w -a "$lRootDir/$lCsvRel")"
     lExeWin="$(wslpath -w -a "$lRootDir/$lExePath")"
 
-    if ! /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \
-      "\$ErrorActionPreference = 'Stop'; \$lExe = '$lExeWin'; \$lArgs = @('--skip-schedulers','--framework=$lFramework','--events=$lEvents','--consumers=$lConsumers','--runs=1','--delivery=$lDelivery','--max-inflight=$lMaxInflight','--csv=$lCsvWin'); \$lProc = Start-Process -FilePath \$lExe -ArgumentList \$lArgs -WorkingDirectory '$lRootWin' -PassThru -NoNewWindow; if (-not \$lProc.WaitForExit(30000)) { \$lProc.Kill(); \$lProc.WaitForExit(); exit 124 }; exit \$lProc.ExitCode" \
-      >/tmp/framework-isolated-run.log 2>&1; then
-      echo "sample failed to execute: framework=$lFramework attempt=$lAttempt" >&2
+    # Windows PowerShell's Start-Process can leave ExitCode unset after WaitForExit.
+    # Pass paths and arguments as data so quoting survives the WSL boundary.
+    lRunOutput="$(NEXUS_EXE="$lExeWin" NEXUS_ROOT="$lRootWin" \
+      NEXUS_ARGS="--skip-schedulers --framework=$lFramework --events=$lEvents --consumers=$lConsumers --runs=1 --delivery=$lDelivery --max-inflight=$lMaxInflight \"--csv=$lCsvWin\"" \
+      WSLENV="NEXUS_EXE/w:NEXUS_ROOT/w:NEXUS_ARGS/w${WSLENV:+:$WSLENV}" \
+      /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$lRunner" 2>&1)" || {
+      echo "sample failed: framework=$lFramework attempt=$lAttempt exit=$?" >&2
+      printf '%s\n' "$lRunOutput" >&2
       continue
-    fi
+    }
 
     lStatus="$(csv_value_for_column "$lCsvRel" "status")"
     lAvgUs="$(csv_value_for_column "$lCsvRel" "avg_us")"
@@ -209,7 +231,25 @@ done
 
 {
   echo "framework,delivery,platform,successful_samples,attempts,median_avg_us,median_throughput_evt_s,best_avg_us,worst_avg_us"
-  for lFramework in "${framework_tokens[@]}"; do
+  lRunner=$(cat <<'POWERSHELL'
+$ErrorActionPreference = "Stop"
+$info = [Diagnostics.ProcessStartInfo]@{
+  FileName = $env:NEXUS_EXE
+  WorkingDirectory = $env:NEXUS_ROOT
+  Arguments = $env:NEXUS_ARGS
+  UseShellExecute = $false
+}
+$proc = [Diagnostics.Process]::Start($info)
+if (-not $proc.WaitForExit(30000)) {
+  $proc.Kill()
+  $proc.WaitForExit()
+  exit 124
+}
+exit $proc.ExitCode
+POWERSHELL
+)
+
+for lFramework in "${framework_tokens[@]}"; do
     read -r -a lUsValues <<<"${lUsByToken[$lFramework]}"
     read -r -a lThroughputValues <<<"${lThroughputByToken[$lFramework]}"
 

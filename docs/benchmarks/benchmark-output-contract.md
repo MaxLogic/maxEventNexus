@@ -33,7 +33,9 @@ The `scenario` column determines what `scheduler` identifies.
 
 ### Checking a run
 
-The process can exit with code zero after recording a target failure. For the unfiltered command above, check for one successful row per target. In PowerShell, run the following immediately after the executable.
+`SchedulerCompare` exits with code 0 when all selected targets succeed. If a target fails, the program finishes the other targets, writes the CSV if requested and exits with code 1. Check the `error` column or the console's `FAILED` lines for the cause.
+
+For the unfiltered command above, check for one successful row per target. In PowerShell, run the following immediately after the executable.
 
 ```powershell
 if ($LASTEXITCODE -ne 0) { throw 'SchedulerCompare failed' }
