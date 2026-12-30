@@ -229,6 +229,13 @@ type
 
   TmaxTopicFamily = (tfTyped, tfNamed, tfGuid);
 
+  // What a thread still has to do after it leaves the monitor.
+  TmaxQueuedStep = record
+    Claimed, Traced: Boolean;
+    Owner: Integer;
+    Trace: TmaxDispatchTrace;
+  end;
+
   TmaxTopicBase = class(TmaxMonitorObject)
   private
     fFamily: TmaxTopicFamily;
@@ -244,6 +251,8 @@ type
     procedure RetireLocked(const aStorage: IInterface);
     function WaitUntilDeadlineLocked: Boolean;
     function AdmitQueuedItemLocked: Boolean;
+    function EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep): Boolean;
+    procedure FinishEnqueue(const aStep: TmaxQueuedStep);
     function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
     function TakeQueued(aOwner: Integer; out aProc: TmaxProc; out aRetired: TArray<IInterface>): Boolean;
     procedure DrainQueue(aOwner: Integer; aPrior: Exception = nil);
@@ -495,6 +504,7 @@ type
 
   // A waiting coalesced event with the receivers of its own post.
   TPendingEvent<t> = record
+    Order: Int64;
     Value: t;
     Subs: TArray<TTypedSubscriber<t>>;
   end;
@@ -560,6 +570,7 @@ type
     fWindowUs: integer;
     fPending: TDictionary<TmaxString, TPendingEvent<t>>;
     fPendingLock: TmaxMonitorObject;
+    fPendingOrder: Int64;
     fFlushScheduled: boolean;
     fNextToken: TmaxSubscriptionToken;
     procedure ReplaceSubsLocked(const aSubs: TArray<TTypedSubscriber<t>>);
@@ -664,6 +675,13 @@ type
     IAsyncRunner = interface
       procedure Submit(aPost: Integer);
       procedure Run(aHandoff: PInteger; aScheduler: Pointer);
+    end;
+
+    // What a thread still has to do for a replay after it leaves the topic monitor.
+    TPendingReplay = record
+      Runner: IAsyncRunner;
+      Queued: Boolean;
+      Step: TmaxQueuedStep;
     end;
 
     // Runs the workers of one crew. Several workers may share it, so it keeps no state of a single run.
@@ -913,7 +931,12 @@ type
     function NamedSettings(const aName: TmaxString; aKey: PTypeInfo): TTopicSettings;
     procedure ConfigureTopic(aTopic: TmaxTopicBase; const aSettings: TTopicSettings);
     function RequireMailbox(const aMailbox: ImaxMailbox): ImaxBusMailbox;
-    procedure ReplayQueued<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
+    procedure ReplayLocked<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+      const aSubs: TArray<TTypedSubscriber<t>>; aRemoveOnFault: Boolean; out aReplay: TPendingReplay);
+    procedure FinishReplay(aTopic: TmaxTopicBase; const aReplay: TPendingReplay);
+    function ReplayStep<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRemoveOnFault: Boolean): TmaxProc;
+    procedure Replay<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
       aValue: t; aRemoveOnFault: Boolean);
     function AttachMailbox<t>(aTopic: TTypedTopic<t>; const aMailbox: ImaxMailbox; const aInternal: ImaxBusMailbox;
       const aHandler: TmaxProcOf<t>; const aKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
@@ -2546,7 +2569,12 @@ begin
   begin
     try
       TouchMetrics;
-      lProc();
+      try
+        lProc();
+      finally
+        // The step may hold the last reference to an event whose destructor fails.
+        lProc := nil;
+      end;
     except
       on e: Exception do
       begin
@@ -2560,7 +2588,6 @@ begin
           TmaxTopicBase.ReportAsyncError(fMetricName, e);
       end;
     end;
-    lProc := nil;
   end;
   // Captured objects may run user code when released, so the monitor is already free.
   lRetired := nil;
@@ -2641,46 +2668,57 @@ begin
     end;
 end;
 
+// The caller must pass aStep to FinishEnqueue after it leaves the monitor.
+function TmaxTopicBase.EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep): Boolean;
+begin
+  aStep.Claimed := False;
+  aStep.Traced := False;
+  Result := AdmitQueuedItemLocked;
+  if not Result then
+    Exit;
+  if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs > 0) and
+    (((fState and cStateBusy) <> 0) or (fQueue.Count > 0)) then
+    fQueue.Enqueue(WithQueueDeadline(aProc))
+  else
+    fQueue.Enqueue(aProc);
+  Inc(fCurrentQueueDepth);
+  if fCurrentQueueDepth > fMaxQueueDepth then
+    fMaxQueueDepth := fCurrentQueueDepth;
+  CheckHighWater;
+  aStep.Traced := Assigned(gDispatchTrace);
+  if aStep.Traced then
+  begin
+    aStep.Trace := Default(TmaxDispatchTrace);
+    aStep.Trace.Kind := TmaxTraceKind.TraceEnqueue;
+    aStep.Trace.Topic := fMetricName;
+    aStep.Trace.Delivery := TmaxDelivery.Posting;
+    aStep.Trace.QueueDepth := fCurrentQueueDepth;
+    aStep.Trace.SubscriberIndex := -1;
+  end;
+  aStep.Claimed := ClaimOrFlagLocked(aStep.Owner);
+end;
+
+procedure TmaxTopicBase.FinishEnqueue(const aStep: TmaxQueuedStep);
+begin
+  TouchMetrics;
+  if aStep.Traced then
+    TmaxTopicBase.NotifyTrace(aStep.Trace);
+  if aStep.Claimed then
+    DrainQueue(aStep.Owner);
+end;
+
 function TmaxTopicBase.EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: Boolean): Boolean;
 var
-  lEmitTrace: Boolean;
-  lOwner: Integer;
-  lTrace: TmaxDispatchTrace;
+  lStep: TmaxQueuedStep;
 begin
-  aDispatchedInline := False;
   TMonitor.Enter(Self);
   try
-    Result := AdmitQueuedItemLocked;
-    if not Result then
-      Exit;
-    if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs > 0) and 
-      (((fState and cStateBusy) <> 0) or (fQueue.Count > 0)) then
-      fQueue.Enqueue(WithQueueDeadline(aProc))
-    else
-      fQueue.Enqueue(aProc);
-    Inc(fCurrentQueueDepth);
-    if fCurrentQueueDepth > fMaxQueueDepth then
-      fMaxQueueDepth := fCurrentQueueDepth;
-    CheckHighWater;
-    lEmitTrace := Assigned(gDispatchTrace);
-    if lEmitTrace then
-    begin
-      lTrace := Default(TmaxDispatchTrace);
-      lTrace.Kind := TmaxTraceKind.TraceEnqueue;
-      lTrace.Topic := fMetricName;
-      lTrace.Delivery := TmaxDelivery.Posting;
-      lTrace.QueueDepth := fCurrentQueueDepth;
-      lTrace.SubscriberIndex := -1;
-    end;
-    aDispatchedInline := ClaimOrFlagLocked(lOwner);
+    Result := EnqueueLocked(aProc, lStep);
   finally
     TMonitor.Exit(Self);
-    TouchMetrics;
   end;
-  if lEmitTrace then
-    TmaxTopicBase.NotifyTrace(lTrace);
-  if aDispatchedInline then
-    DrainQueue(lOwner);
+  aDispatchedInline := lStep.Claimed;
+  FinishEnqueue(lStep);
 end;
 
 procedure TmaxTopicBase.ReplayToAttributed(aBus: TObject);
@@ -3795,6 +3833,8 @@ begin
     if fPending = nil then
       fPending := TDictionary<TmaxString, TPendingEvent<t>>.Create;
     // Keep the replaced event until we leave the lock. Its destructor may use the bus.
+    Inc(fPendingOrder);
+    lPending.Order := fPendingOrder;
     fPending.TryGetValue(lKey, lPrevious);
     fPending.AddOrSetValue(lKey, lPending);
     Result := not fFlushScheduled;
@@ -3832,6 +3872,12 @@ begin
   finally
     TMonitor.exit(fPendingLock);
   end;
+  // The dictionary has no useful order. The receivers expect the order of the posts.
+  TArray.Sort<TPendingEvent<t>>(aEvents, TComparer<TPendingEvent<t>>.Construct(
+    function(const aLeft, aRight: TPendingEvent<t>): Integer
+    begin
+      Result := Ord(aLeft.Order > aRight.Order) - Ord(aLeft.Order < aRight.Order);
+    end));
 end;
 
 destructor TTypedTopic<t>.Destroy;
@@ -4860,27 +4906,16 @@ procedure TmaxBus.AdoptAttributed<t>(aTopic: TTypedTopic<t>; const aEntries: TAr
   aVersion: Integer);
 var
   lJoined: TArray<TTypedSubscriber<t>>;
-  lLast: t;
-  lPost: Integer;
-  lRunner: IAsyncRunner;
-  lSub: TTypedSubscriber<t>;
+  lReplay: TPendingReplay;
 begin
-  lPost := TLaneCrew<t>.cReplay;
   TMonitor.Enter(aTopic);
   try
     lJoined := aTopic.AdoptAttributedLocked(aEntries, aVersion);
-    if (lJoined = nil) or not aTopic.TryGetCached(lLast) then
-      Exit;
-    // The retained value must come before every later post.
-    lRunner := AppendAsyncLocked<t>(aTopic.fMetricName, aTopic, lJoined, lLast, lPost);
+    ReplayLocked<t>(aTopic, aTopic.fMetricName, lJoined, False, lReplay);
   finally
     TMonitor.Exit(aTopic);
   end;
-  if lRunner <> nil then
-    lRunner.Submit(0);
-  for lSub in lJoined do
-    if lSub.Lane = nil then
-      ReplayQueued<t>(aTopic, aTopic.MetricName, lSub, lLast, False);
+  FinishReplay(aTopic, lReplay);
 end;
 
 function TmaxBus.FindTopic(const aSettings: TTopicSettings): TmaxTopicBase;
@@ -6701,75 +6736,102 @@ begin
   RegisterMailbox(Result);
 end;
 
-procedure TmaxBus.ReplayQueued<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
+// Puts the retained event before every later post. The caller must pass aReplay to FinishReplay after the monitor.
+procedure TmaxBus.ReplayLocked<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+  const aSubs: TArray<TTypedSubscriber<t>>; aRemoveOnFault: Boolean; out aReplay: TPendingReplay);
+var
+  lLast: t;
+  lPost: Integer;
+  lSub: TTypedSubscriber<t>;
+begin
+  aReplay := Default(TPendingReplay);
+  if (aSubs = nil) or not aTopic.TryGetCached(lLast) then
+    Exit;
+  lPost := TLaneCrew<t>.cReplay;
+  aReplay.Runner := AppendAsyncLocked<t>(aMetric, aTopic, aSubs, lLast, lPost);
+  for lSub in aSubs do
+    aReplay.Queued := aReplay.Queued or (lSub.Lane = nil);
+  if aReplay.Queued then
+    aTopic.EnqueueLocked(ReplayStep<t>(aTopic, aMetric, aSubs, lLast, aRemoveOnFault), aReplay.Step);
+end;
+
+procedure TmaxBus.FinishReplay(aTopic: TmaxTopicBase; const aReplay: TPendingReplay);
+begin
+  // Submit first. The other replays may run handlers that fail.
+  if aReplay.Runner <> nil then
+    aReplay.Runner.Submit(0);
+  if aReplay.Queued then
+    aTopic.FinishEnqueue(aReplay.Step);
+end;
+
+// Replays to every subscriber without a lane.
+function TmaxBus.ReplayStep<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+  const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRemoveOnFault: Boolean): TmaxProc;
+begin
+  Result :=
+    procedure
+    var
+      lSub: TTypedSubscriber<t>;
+    begin
+      for lSub in aSubs do
+        if (lSub.Lane = nil) and lSub.State.IsActive then
+          Replay<t>(aTopic, aMetric, lSub, aValue, aRemoveOnFault);
+    end;
+end;
+
+procedure TmaxBus.Replay<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
   aValue: t; aRemoveOnFault: Boolean);
 begin
-  aTopic.Enqueue(
+  DispatchSubscriber(aMetric, aSub.Mode,
+    procedure
+    var
+      lEpoch: Integer;
+      lFrame: TmaxInvocation;
+      lTrace: TmaxBus.TInvokeTrace;
+    begin
+      lEpoch := aTopic.Epoch;
+      if not EnterTypedSubscriber<t>(aTopic, aSub, lFrame) then
+        Exit;
+      try
+        try
+          lTrace.Start(aMetric, aSub.Mode, aSub.Token, -1);
+          aSub.Handler(aValue);
+          lTrace.Finish;
+          aTopic.AddDelivered(lEpoch, 1);
+        except
+          on e: Exception do
+          begin
+            lTrace.Finish(e);
+            if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
+              raise;
+            aTopic.RemoveByToken(aSub.Token);
+            aTopic.AddException(lEpoch);
+          end;
+        end;
+      finally
+        aSub.State.Leave;
+      end;
+    end,
     procedure
     begin
-      if not aSub.State.IsActive then
-        Exit;
-      DispatchSubscriber(aMetric, aSub.Mode,
-        procedure
-        var
-          lEpoch: Integer;
-          lFrame: TmaxInvocation;
-          lTrace: TmaxBus.TInvokeTrace;
-        begin
-          lEpoch := aTopic.Epoch;
-          if not EnterTypedSubscriber<t>(aTopic, aSub, lFrame) then
-            Exit;
-          try
-            try
-              lTrace.Start(aMetric, aSub.Mode, aSub.Token, -1);
-              aSub.Handler(aValue);
-              lTrace.Finish;
-              aTopic.AddDelivered(lEpoch, 1);
-            except
-              on e: Exception do
-              begin
-                lTrace.Finish(e);
-                if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
-                  raise;
-                aTopic.RemoveByToken(aSub.Token);
-                aTopic.AddException(lEpoch);
-              end;
-            end;
-          finally
-            aSub.State.Leave;
-          end;
-        end,
-        procedure
-        begin
-          aTopic.AddException(aTopic.Epoch);
-        end, aTopic);
-    end);
+      aTopic.AddException(aTopic.Epoch);
+    end, aTopic);
 end;
 
 function TmaxBus.SubscribeHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxProcOf<t>;
       aMode: TmaxDelivery; aTarget: TObject; aTrackWeakTarget, aRemoveOnFault: Boolean): ImaxSubscription;
 var
-  lLast: t;
-  lPost: Integer;
-  lReplay: Boolean;
-  lRunner: IAsyncRunner;
+  lReplay: TPendingReplay;
   lSub: TTypedSubscriber<t>;
 begin
-  lPost := TLaneCrew<t>.cReplay;
   TMonitor.Enter(aTopic);
   try
     lSub := aTopic.RegisterSubscriber(aHandler, aMode, aTarget, aTrackWeakTarget, nil, nil, nil);
-    lReplay := aTopic.TryGetCached(lLast);
-    // The retained value must come before every later post.
-    if lReplay and (lSub.Lane <> nil) then
-      lRunner := AppendAsyncLocked<t>(aMetric, aTopic, [lSub], lLast, lPost);
+    ReplayLocked<t>(aTopic, aMetric, [lSub], aRemoveOnFault, lReplay);
   finally
     TMonitor.Exit(aTopic);
   end;
-  if lRunner <> nil then
-    lRunner.Submit(0);
-  if lReplay and (lSub.Lane = nil) then
-    ReplayQueued<t>(aTopic, aMetric, lSub, lLast, aRemoveOnFault);
+  FinishReplay(aTopic, lReplay);
   Result := TmaxTypedSubscription<t>.Create(aTopic, lSub.Token, lSub.State);
 end;
 

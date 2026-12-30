@@ -85,6 +85,7 @@ type
     procedure EmptyTopicAcceptsDuringSubscribe;
     procedure ClearNeverReentersAHandler;
     procedure FailingStickyReleaseKeepsTheTopicOpen;
+    procedure FailingQueuedReleaseKeepsTheTopicOpen;
     procedure ClearChurnReleasesEverything;
   end;
 
@@ -2450,6 +2451,41 @@ begin
   lHits := 0;
   maxBusObj(lBus).Post<IInterface>(nil);
   CheckEquals(1, lHits, 'The failed release left the topic claimed');
+  Check(lSub.IsActive);
+end;
+
+procedure TTestTopicClaim.FailingQueuedReleaseKeepsTheTopicOpen;
+var
+  lBus: ImaxBus;
+  lFailed: Boolean;
+  lHits: Integer;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lFailed := False;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  lSub := maxBusObj(lBus).Subscribe<IInterface>(
+    procedure(const aValue: IInterface)
+    begin
+      Inc(lHits);
+      if lHits = 1 then
+        // This event waits in the topic queue, which holds its last reference.
+        PostLeaving(lBus,
+          procedure
+          begin
+            raise EConvertError.Create('expected');
+          end);
+    end);
+  try
+    maxBusObj(lBus).Post<IInterface>(nil);
+  except
+    on EConvertError do
+      lFailed := True;
+  end;
+  Check(lFailed, 'The poster must see the failure');
+  CheckEquals(2, lHits);
+  maxBusObj(lBus).Post<IInterface>(nil);
+  CheckEquals(3, lHits, 'The failed release left the topic claimed');
   Check(lSub.IsActive);
 end;
 

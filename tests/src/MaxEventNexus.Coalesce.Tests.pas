@@ -76,6 +76,7 @@ type
     procedure NamedZeroWindowClearPurgesPendingFlushAndKeepsFreshBurst;
     procedure GuidZeroWindowClearPurgesPendingFlushAndKeepsFreshBurst;
     procedure TypedZeroWindowThreePostBurstKeepsFinalValue;
+    procedure FlushKeepsPostOrderAcrossKeys;
   end;
   {$M-}
 
@@ -679,6 +680,42 @@ begin
     lBus.Clear;
     lValues.Free;
   end;
+end;
+
+procedure TTestZeroWindowCoalesce.FlushKeepsPostOrderAcrossKeys;
+var
+  c: Char;
+  lBus: ImaxBus;
+  lDirect, lQueued: string;
+  lScheduler: TZeroDelayInlineScheduler;
+  lSubs: array[1..2] of ImaxSubscription;
+begin
+  lScheduler := TZeroDelayInlineScheduler.Create;
+  lBus := TmaxBus.Create(lScheduler);
+  maxBusObj(lBus).EnableCoalesceOf<TCoalesceEvent>(
+    function(const aValue: TCoalesceEvent): TmaxString
+    begin
+      Result := aValue.Key;
+    end, 1000);
+  lSubs[1] := maxBusObj(lBus).Subscribe<TCoalesceEvent>(
+    procedure(const aValue: TCoalesceEvent)
+    begin
+      lDirect := lDirect + aValue.Key + IntToStr(aValue.Value);
+    end);
+  lSubs[2] := maxBusObj(lBus).Subscribe<TCoalesceEvent>(
+    procedure(const aValue: TCoalesceEvent)
+    begin
+      lQueued := lQueued + aValue.Key + IntToStr(aValue.Value);
+    end, TmaxDelivery.Async);
+  for c := 'A' to 'H' do
+    maxBusObj(lBus).Post<TCoalesceEvent>(MakeEvent(c, 1));
+  // A newer value also takes the place of the newer post.
+  maxBusObj(lBus).Post<TCoalesceEvent>(MakeEvent('C', 2));
+  maxBusObj(lBus).Post<TCoalesceEvent>(MakeEvent('A', 2));
+  lScheduler.DrainDelayed;
+  CheckEquals('B1D1E1F1G1H1C2A2', lDirect);
+  CheckEquals('B1D1E1F1G1H1C2A2', lQueued);
+  Check(lSubs[1].IsActive and lSubs[2].IsActive);
 end;
 
 procedure TTestZeroWindowCoalesce.TypedZeroWindowThreePostBurstKeepsFinalValue;

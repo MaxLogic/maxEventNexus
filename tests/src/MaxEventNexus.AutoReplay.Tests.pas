@@ -13,7 +13,7 @@ type
   TTestAutoReplay = class(TmaxTestCase)
   private
     procedure RunSticky(const aScheduler: IEventNexusScheduler; const aTest: TProc<TmaxBus, THeldScheduler>);
-    function CountSequenceFaults: Integer;
+    procedure JoinBusyTopic(const aCountFaults: TFunc<Integer>);
   published
     procedure EveryTopicFamilyReplays;
     procedure KnownReceiverGetsNoSecondReplay;
@@ -23,6 +23,8 @@ type
     procedure PostDuringRegistrationSeesNoPartOfIt;
     procedure FailingReplayKeepsTheSubscription;
     procedure ReplayNeverRepeatsOrSkipsAnEvent;
+    procedure PostingReplayComesBeforeLaterPosts;
+    procedure ExplicitPostingReplayComesBeforeLaterPosts;
   end;
 
 implementation
@@ -90,7 +92,18 @@ type
   TSequenceReceiver = class
   public
     Bad, Hits, Last: Integer;
+    procedure Count(const aValue: Integer);
+  end;
+
+  TAsyncSequence = class(TSequenceReceiver)
+  public
     [maxSubscribe(TmaxDelivery.Async)]
+    procedure Receive(const aValue: Integer);
+  end;
+
+  TPostingSequence = class(TSequenceReceiver)
+  public
+    [maxSubscribe]
     procedure Receive(const aValue: Integer);
   end;
 
@@ -150,12 +163,22 @@ begin
     raise EConvertError.Create('expected');
 end;
 
-procedure TSequenceReceiver.Receive(const aValue: Integer);
+procedure TSequenceReceiver.Count(const aValue: Integer);
 begin
   if (Last <> 0) and (aValue <> Last + 1) then
     TInterlocked.Increment(Bad);
   Last := aValue;
   TInterlocked.Increment(Hits);
+end;
+
+procedure TAsyncSequence.Receive(const aValue: Integer);
+begin
+  Count(aValue);
+end;
+
+procedure TPostingSequence.Receive(const aValue: Integer);
+begin
+  Count(aValue);
 end;
 
 // AutoSubscribe works on the shared bus. Leave it as we found it.
@@ -363,28 +386,59 @@ begin
     end);
 end;
 
-// Joins a busy topic for at least three events.
-function TTestAutoReplay.CountSequenceFaults: Integer;
-var
-  lGroup: ImaxSubscription;
-  lReceiver: TSequenceReceiver;
+// Stays on a busy topic for at least three events, then frees the receiver.
+function CountSequenceFaults(aReceiver: TSequenceReceiver; const aSub: ImaxSubscription): Integer;
 begin
   Result := 0;
-  lReceiver := TSequenceReceiver.Create;
-  lGroup := AutoSubscribeWaitable(lReceiver);
   if not TSpinWait.SpinUntil(
     function: Boolean
     begin
-      Result := TInterlocked.CompareExchange(lReceiver.Hits, 0, 0) >= 3;
+      Result := TInterlocked.CompareExchange(aReceiver.Hits, 0, 0) >= 3;
     end, cWaitMs) then
     Inc(Result);
   // A method may still use the receiver after a timeout, so leak it rather than free it.
-  Check(lGroup.WaitAndUnsubscribe(cWaitMs), 'The receiver never became idle');
-  Inc(Result, lReceiver.Bad);
-  lReceiver.Free;
+  Assert.IsTrue(aSub.WaitAndUnsubscribe(cWaitMs), 'The receiver never became idle');
+  Inc(Result, aReceiver.Bad);
+  aReceiver.Free;
 end;
 
 procedure TTestAutoReplay.ReplayNeverRepeatsOrSkipsAnEvent;
+begin
+  JoinBusyTopic(
+    function: Integer
+    var
+      lReceiver: TSequenceReceiver;
+    begin
+      lReceiver := TAsyncSequence.Create;
+      Result := CountSequenceFaults(lReceiver, AutoSubscribeWaitable(lReceiver));
+    end);
+end;
+
+procedure TTestAutoReplay.PostingReplayComesBeforeLaterPosts;
+begin
+  JoinBusyTopic(
+    function: Integer
+    var
+      lReceiver: TSequenceReceiver;
+    begin
+      lReceiver := TPostingSequence.Create;
+      Result := CountSequenceFaults(lReceiver, AutoSubscribeWaitable(lReceiver));
+    end);
+end;
+
+procedure TTestAutoReplay.ExplicitPostingReplayComesBeforeLaterPosts;
+begin
+  JoinBusyTopic(
+    function: Integer
+    var
+      lReceiver: TSequenceReceiver;
+    begin
+      lReceiver := TSequenceReceiver.Create;
+      Result := CountSequenceFaults(lReceiver, maxBusObj(maxBus).Subscribe<Integer>(lReceiver.Count));
+    end);
+end;
+
+procedure TTestAutoReplay.JoinBusyTopic(const aCountFaults: TFunc<Integer>);
 const
   cRounds = 3000;
 begin
@@ -414,7 +468,7 @@ begin
       try
         for i := 1 to cRounds do
         begin
-          Inc(lBad, CountSequenceFaults);
+          Inc(lBad, aCountFaults());
           if lBad <> 0 then
             Break;
         end;
@@ -424,7 +478,7 @@ begin
         Check(lWorker.FatalException = nil);
         lWorker.Free;
       end;
-      CheckEquals(0, lBad, 'A joining method got an event twice or missed one');
+      CheckEquals(0, lBad, 'A joining receiver got an event twice, missed one or got it out of order');
     end);
 end;
 

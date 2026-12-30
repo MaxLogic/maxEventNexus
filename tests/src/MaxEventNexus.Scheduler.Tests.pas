@@ -21,6 +21,7 @@ type
     procedure CheckPoolLimits(const aPool: IEventNexusScheduler);
   published
     procedure MaxAsyncEnqueueFailureFallsBackOffThread;
+    procedure MaxAsyncWorkersSurviveAFullQueue;
     procedure RejectedDueThreadStillDelivers;
     procedure ReleaseLastDeadline;
     procedure ReplaceDelayedPool;
@@ -524,6 +525,71 @@ begin
     Check(lDone.WaitFor(3000) = wrSignaled, 'Due callback lost after worker rejection');
   finally
     lDone.Free;
+  end;
+end;
+
+// Occupies every worker of the scheduler until aRelease is set. Then each of them submits aProc.
+procedure HoldWorkers(const aScheduler: IEventNexusScheduler; aCount: Integer; aRelease: TEvent; const aProc: TmaxProc);
+var
+  i: Integer;
+  lReady: TEvent;
+begin
+  lReady := TEvent.Create(nil, False, False, '');
+  try
+    for i := 1 to aCount do
+    begin
+      // One at a time, because a worker takes several waiting tasks at once.
+      aScheduler.RunAsync(
+        procedure
+        begin
+          lReady.SetEvent;
+          aRelease.WaitFor(INFINITE);
+          aScheduler.RunAsync(aProc);
+        end);
+      Assert.AreEqual(wrSignaled, lReady.WaitFor(10000), 'The pool never started every worker');
+    end;
+  finally
+    lReady.Free;
+  end;
+end;
+
+// Every worker submits while the queue is full, as busy Async topics do at the end of a turn.
+procedure TTestSchedulerContracts.MaxAsyncWorkersSurviveAFullQueue;
+var
+  i, lCapacity, lDone, lWorkers: Integer;
+  lCount: TmaxProc;
+  lRelease: TEvent;
+  lScheduler: IEventNexusScheduler;
+begin
+  // The limits of the adapter.
+  lWorkers := TThread.ProcessorCount;
+  if lWorkers < 2 then
+    lWorkers := 2;
+  lCapacity := 1024;
+  while lCapacity < lWorkers * 256 do
+    lCapacity := lCapacity * 2;
+  lDone := 0;
+  lRelease := TEvent.Create(nil, True, False, '');
+  try
+    lCount :=
+      procedure
+      begin
+        TInterlocked.Increment(lDone);
+      end;
+    lScheduler := CreateMaxAsyncScheduler;
+    HoldWorkers(lScheduler, lWorkers, lRelease, lCount);
+    for i := 1 to lCapacity do
+      lScheduler.RunAsync(lCount);
+    lRelease.SetEvent;
+    Check(TSpinWait.SpinUntil(
+      function: Boolean
+      begin
+        Result := TInterlocked.CompareExchange(lDone, 0, 0) = lWorkers + lCapacity;
+      end, 10000), 'Every worker waits for a free place that only a worker can make');
+  finally
+    lRelease.SetEvent;
+    lScheduler := nil;
+    lRelease.Free;
   end;
 end;
 

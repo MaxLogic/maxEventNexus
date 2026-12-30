@@ -20,6 +20,7 @@ type
   private
     fProcessor: TAsyncCollectionProcessor<TMaxAsyncWorkItem>;
     procedure ScheduleAsync(const aProc: TmaxProc; aDelayUs: Integer);
+    function TryAddFromWorker(aItem: TMaxAsyncWorkItem): Boolean;
   protected
     class function DelayUsToDelayMs(aDelayUs: Integer): Integer; static;
     procedure EnqueueWork(const aProc: TmaxProc); virtual;
@@ -39,7 +40,11 @@ function CreateMaxAsyncScheduler: IEventNexusScheduler;
 implementation
 
 uses
+  Diagnostics,
   maxLogic.EventNexus.Threading.Deadlines;
+
+const
+  cWorkerWaitMs = 10;
 
 threadvar
   gWorkerProcessor: TObject;
@@ -111,6 +116,23 @@ begin
   inherited;
 end;
 
+// Only workers make room in a full queue. If all of them waited here, none would ever continue.
+function TmaxAsyncScheduler.TryAddFromWorker(aItem: TMaxAsyncWorkItem): Boolean;
+var
+  lWatch: TStopwatch;
+begin
+  Result := fProcessor.TryAdd(aItem);
+  if Result then
+    Exit;
+  // The short wait slows down a handler that submits faster than the others can work.
+  lWatch := TStopwatch.StartNew;
+  while not Result and (lWatch.ElapsedMilliseconds < cWorkerWaitMs) do
+  begin
+    TThread.Sleep(1);
+    Result := fProcessor.TryAdd(aItem);
+  end;
+end;
+
 procedure TmaxAsyncScheduler.EnqueueWork(const aProc: TmaxProc);
 var
   lItem: TMaxAsyncWorkItem;
@@ -124,6 +146,10 @@ begin
     begin
       if not fProcessor.TryAdd(lItem) then
         raise EInvalidOperation.Create('Delayed submission queue full');
+    end else if gWorkerProcessor = fProcessor then
+    begin
+      if not TryAddFromWorker(lItem) then
+        raise EInvalidOperation.Create('Submission queue full');
     end else begin
       fProcessor.Add(lItem);
     end;

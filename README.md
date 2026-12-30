@@ -129,7 +129,7 @@ Both modes also work with `AutoSubscribe`. One topic uses at most one worker per
 
 A named signal without a payload has no such queue. Each `Async` or `Parallel` callback is scheduled on its own and can overlap another one.
 
-If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
+The maxAsync queue is bounded. A thread that posts to a full queue waits for space. A handler waits only briefly, because the workers must keep running. If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
 
 ## Mailbox delivery
 
@@ -232,7 +232,7 @@ Use sticky replay when a new subscriber needs the last known value. `EnableStick
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 
-- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush. A zero window still defers the flush. Changing the key function or window discards pending values.
+- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted. A zero window still defers the flush. Changing the key function or window discards pending values.
 - **For one mailbox subscription**, pass a key function when subscribing to a payload. A newer value replaces the pending item in its original queue position. Other subscriptions and keys keep their places. An empty key gives that subscription a single slot. The [progress sample](samples/MailboxLatestWinsSample.dpr) shows the order.
 
 `Clear` removes subscriptions, pending bus work, sticky values, delayed posts and counters. It purges this bus's items from shared mailboxes and returns without waiting for running handlers. It preserves sticky settings, queue policies, presets, coalescing rules, scheduler and main-thread identity.

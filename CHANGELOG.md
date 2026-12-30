@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Changed
+- Keep the default scheduler running when its queue is full. Busy `Async` topics could make every worker wait for free space that only a worker can make, and all async delivery stopped. This happened within seconds under overload with 4 or 8 workers. (NEXUS-1210)
+- Deliver a sticky value before later posts to subscribers of every delivery mode, not only `Async`. A `Posting` subscriber that joined a busy topic could see the old value after a newer one. (NEXUS-1210)
+- Flush coalesced events in the order of their latest posts. Events with different keys came out in random order. (NEXUS-1210)
+- Keep a topic open when the destructor of a queued event fails. Later posts waited forever. (NEXUS-1210)
 - Never run new handlers on two threads when `Clear` and a new subscription race with a post. A post that lost its claim to `Clear` could still pick up the new subscribers. (NEXUS-1206)
 - Replay the retained event of a sticky topic to `AutoSubscribe` methods with a payload. They used to wait for the next post. A receiver on a sticky topic now gets one more call when it registers. (NEXUS-1209)
 - Give every `Async` payload subscriber its own queue. It still gets events in post order and one at a time, but different subscribers of a topic now run in parallel. Handlers that share state across subscribers need their own lock. (NEXUS-1207)
