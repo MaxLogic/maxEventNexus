@@ -5,9 +5,9 @@ interface
 uses
   System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
   DUnitX.TestFramework,
-  maxLogic.EventNexus.Core, maxLogic.EventNexus.Threading.Adapter, maxLogic.EventNexus.Threading.MaxAsync,
-  maxLogic.EventNexus.Threading.RawThread, maxLogic.EventNexus.Threading.TTask, MaxEventNexus.DeferredReset.Tests,
-  MaxEventNexus.Testing;
+  maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.Adapter,
+  maxLogic.EventNexus.Threading.MaxAsync, maxLogic.EventNexus.Threading.RawThread, maxLogic.EventNexus.Threading.TTask,
+  MaxEventNexus.DeferredReset.Tests, MaxEventNexus.Testing;
 
 type
   [TestFixture]
@@ -21,6 +21,7 @@ type
     procedure ProducersStayOrderedOnRawThread;
     procedure SubmissionFailureReachesThePoster;
     procedure PartialRejectionReachesThePoster;
+    procedure RejectionAfterAYieldReachesTheHook;
     procedure LongHandlerGivesUpItsWorker;
     procedure InlineSchedulerKeepsOrder;
     procedure MixedDeliveryKeepsPostOrder;
@@ -40,6 +41,7 @@ type
     procedure ContendedPostsNeverOverlap;
     procedure SelfRemovalKeepsTheRunningClosure;
     procedure ClearDuringDispatchKeepsTheRunningClosure;
+    procedure ClearInAHandlerLeavesNoCounts;
     procedure SubscriberChurnLosesNothing;
     procedure NewAsyncSubscriberNeverRunsInline;
     procedure EarlierAsyncSubscriberMissesNothing;
@@ -68,6 +70,35 @@ type
   public
     procedure RunAsync(const aProc: TmaxProc); override;
   end;
+
+// Keeps one accepted task until the test runs it.
+  TStoringScheduler = class(TInlineScheduler)
+  public
+    Pending: TmaxProc;
+    procedure RunAsync(const aProc: TmaxProc); override;
+    procedure Drain;
+  end;
+
+procedure TStoringScheduler.RunAsync(const aProc: TmaxProc);
+begin
+  if Failing then
+    raise EInvalidOpException.Create('scheduler rejected the work');
+  if Assigned(Pending) then
+    raise EInvalidOpException.Create('expected one task per lane');
+  Pending := aProc;
+end;
+
+procedure TStoringScheduler.Drain;
+var
+  lTask: TmaxProc;
+begin
+  while Assigned(Pending) do
+  begin
+    lTask := Pending;
+    Pending := nil;
+    lTask();
+  end;
+end;
 
 procedure TDiscardingScheduler.RunAsync(const aProc: TmaxProc);
 begin
@@ -391,6 +422,46 @@ begin
     maxSetAsyncErrorHandler(nil);
   end;
   CheckEquals(0, lAsyncErrors);
+end;
+
+procedure TTestAsyncLane.RejectionAfterAYieldReachesTheHook;
+var
+  i, lErrors, lHits: Integer;
+  lBus: ImaxBus;
+  lScheduler: TStoringScheduler;
+  lSubs: array[0..1] of ImaxSubscription;
+begin
+  lErrors := 0;
+  lHits := 0;
+  lScheduler := TStoringScheduler.Create;
+  lBus := TmaxBus.Create(lScheduler);
+  for i := 0 to High(lSubs) do
+    lSubs[i] := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits);
+        TThread.Sleep(50);
+      end, TmaxDelivery.Async);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      if aError is EmaxDispatchError then
+        Inc(lErrors, Length(EmaxDispatchError(aError).Details));
+    end);
+  try
+    PostRange(lBus, 1, 3);
+    lScheduler.Failing := True;
+    lScheduler.Drain;
+    CheckEquals(1, lHits, 'The lane must yield after a slow handler');
+    CheckEquals(5, lErrors, 'Every undelivered callback needs its own error');
+    lScheduler.Failing := False;
+    PostRange(lBus, 4, 4);
+    lScheduler.Drain;
+    CheckEquals(3, lHits, 'A rejected backlog must not block the topic');
+    CheckEquals(5, lErrors);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
 end;
 
 procedure TTestAsyncLane.LongHandlerGivesUpItsWorker;
@@ -1125,6 +1196,86 @@ begin
     FinishWorkers(lWorkers);
   end;
   CheckEquals(0, lRejected, 'A post saw neither an empty topic nor its new subscriber');
+end;
+
+procedure CheckCleared(const aName: string; const aStats: TmaxTopicStats);
+begin
+  Assert.AreEqual<UInt64>(0, aStats.PostsTotal, aName + ' posts');
+  Assert.AreEqual<UInt64>(0, aStats.DeliveredTotal, aName + ' deliveries');
+  Assert.AreEqual<UInt64>(0, aStats.ExceptionsTotal, aName + ' exceptions');
+end;
+
+procedure TTestTopicClaim.ClearInAHandlerLeavesNoCounts;
+const
+  cTopic = 'claim.clear';
+var
+  lBus: ImaxBus;
+  lClear: TmaxProc;
+  lFail, lMixed: Boolean;
+  lMailbox: ImaxMailbox;
+  lSubs: array[0..1] of ImaxSubscription;
+
+  procedure RunOnce(const aAction: TProc);
+  begin
+    try
+      aAction();
+      Check(not lFail, 'The handler error must surface');
+    except
+      on e: Exception do
+        Check(lFail, e.Message);
+    end;
+  end;
+
+begin
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  lMailbox := TmaxMailbox.Create;
+  lClear :=
+    procedure
+    begin
+      lBus.Clear;
+      if lFail then
+        raise EInvalidOpException.Create('after Clear');
+    end;
+  for lFail in [False, True] do
+  begin
+    for lMixed in [False, True] do
+    begin
+      lSubs[0] := maxBusObj(lBus).Subscribe<Integer>(
+        procedure(const aValue: Integer)
+        begin
+          lClear();
+        end);
+      // A second delivery mode takes the general path.
+      if lMixed then
+        lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(IndexedHandler(0, nil), TmaxDelivery.Main);
+      RunOnce(
+        procedure
+        begin
+          PostRange(lBus, 1, 1);
+        end);
+      CheckCleared('typed', maxBusObj(lBus).GetStatsFor<Integer>);
+    end;
+    lSubs[0] := lBus.SubscribeNamed(cTopic, lClear);
+    RunOnce(
+      procedure
+      begin
+        lBus.PostNamed(cTopic);
+      end);
+    CheckCleared('named', maxBusObj(lBus).GetStatsNamed(cTopic));
+    lSubs[0] := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+      procedure(const aValue: Integer)
+      begin
+        lClear();
+      end);
+    PostRange(lBus, 1, 1);
+    RunOnce(
+      procedure
+      begin
+        lMailbox.PumpAll;
+      end);
+    CheckCleared('mailbox', maxBusObj(lBus).GetStatsFor<Integer>);
+  end;
+  lMailbox.Close;
 end;
 
 procedure TTestTopicClaim.ClearNeverReentersAHandler;

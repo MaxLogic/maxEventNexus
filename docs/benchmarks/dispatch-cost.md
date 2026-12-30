@@ -109,11 +109,19 @@ At 200 us the worker has gone back to sleep before the next event arrives. Wakin
 
 ## When another design is faster
 
-EventNexus runs the async handlers of one topic in post order, one at a time. iPub and NX Horizon start an independent task for every callback, so handlers can overlap and overtake each other. For slow or CPU-heavy handlers that don't need an order, their approach uses more cores. With EventNexus, use separate topics or hand the work to your own pool. We did not measure that case.
+The frameworks promise different things for async handlers of one topic.
+
+| Framework | Post order kept? | Two callbacks of one subscriber at once? | Two subscribers at once? |
+| --- | --- | --- | --- |
+| EventNexus | Yes | No | No |
+| iPub | No | No, a lock per subscriber | Yes |
+| NX Horizon | No | Yes | Yes |
+
+For slow or CPU-heavy handlers the last two use more cores, NX Horizon most of all. With EventNexus, use separate topics or hand the work to your own pool. We did not measure that case.
 
 ## How we measured
 
-We used Delphi 12 Release builds of commit `c4448b9` on a shared Threadripper PRO 3975WX running Windows. All processes shared the affinity mask `0x3c3c00` (eight logical CPUs). The peers are the [pinned sources](../../bench/readme.md#benchmark-prerequisites). `weak` and `strong` use the TTask scheduler. `maxasync` is a weak subscription on the default scheduler.
+We used Delphi 12 Release builds of commit `c4448b9` on a shared Threadripper PRO 3975WX running Windows. A later commit fixed the counters and the shared cache slot. We repeated the synchronous runs with it and saw no difference. All processes shared the affinity mask `0x3c3c00` (eight logical CPUs). The peers are the [pinned sources](../../bench/readme.md#benchmark-prerequisites). `weak` and `strong` use the TTask scheduler. `maxasync` is a weak subscription on the default scheduler.
 
 [DispatchCost](../../bench/DispatchCost.dpr) sends the same interfaced event through each framework's normal API and checks the ID total of every receiver. Each process runs a warmup and then seven synchronous or five async batches, and reports their medians. The [sampling script](sample_dispatch.py) shuffles all 76 configurations in each of five rounds. All 380 processes succeeded. The [samples](dispatch-samples.csv) contain every process. See the [benchmark guide](../../bench/readme.md#dispatch-cost) to repeat the run.
 

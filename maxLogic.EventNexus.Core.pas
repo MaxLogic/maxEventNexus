@@ -292,9 +292,10 @@ type
     function GetPolicy: TmaxQueuePolicy;
     function HasExplicitPolicy: boolean; inline;
     procedure AddPost; inline;
-    procedure AddDelivered(aCount: integer); inline;
+    function Epoch: Integer; inline;
+    procedure AddDelivered(aEpoch, aCount: Integer); inline;
     procedure AddDropped; inline;
-    procedure AddException; inline;
+    procedure AddException(aEpoch: Integer); inline;
     function GetStats: TmaxTopicStats; inline;
     function IsProcessing: boolean;
     procedure ResetTopic; virtual;
@@ -807,7 +808,7 @@ type
       aIndex: Integer); static;
     class procedure RecordPostingFault<t>(const aTopicName: TmaxString; aTopic: TTypedTopic<t>;
       const aSub: TTypedSubscriber<t>; aIndex: Integer; aError: Exception; aRaiseMainThreadRequired: Boolean;
-      var aFailure: EmaxDispatchError); static;
+      aEpoch: Integer; var aFailure: EmaxDispatchError); static;
     function InvokePosting<t>(const aTopicName: TmaxString; aTopic: TTypedTopic<t>;
       const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: Boolean;
       var aFailure: EmaxDispatchError): Integer;
@@ -2315,9 +2316,16 @@ begin
 	TouchMetrics;
 end;
 
-procedure TmaxTopicBase.AddDelivered(aCount: integer);
+function TmaxTopicBase.Epoch: Integer;
 begin
-	if aCount > 0 then
+	Result := fState and not cStateFlags;
+end;
+
+// Pass the epoch from before the handler ran. ResetTopic changes it, so a cleared handler counts for nothing.
+// A Clear on another thread can still slip in between the check and the update. We accept that for a statistic.
+procedure TmaxTopicBase.AddDelivered(aEpoch, aCount: Integer);
+begin
+	if (aCount > 0) and (aEpoch = Epoch) then
 		TInterlocked.Add(fDeliveredTotal.Value, Int64(aCount));
 	TouchMetrics;
 end;
@@ -2328,9 +2336,10 @@ begin
 	TouchMetrics;
 end;
 
-procedure TmaxTopicBase.AddException;
+procedure TmaxTopicBase.AddException(aEpoch: Integer);
 begin
-	TInterlocked.Add(fExceptionsTotal.Value, 1);
+	if aEpoch = Epoch then
+		TInterlocked.Add(fExceptionsTotal.Value, 1);
 	TouchMetrics;
 end;
 
@@ -4043,11 +4052,13 @@ end;
 
 function TMailboxTypedDispatchItem<T>.Invoke: Boolean;
 var
+  lEpoch: Integer;
   lPin: ImaxBus;
   lFrame: TmaxInvocation;
   lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
+  lEpoch := fTopic.Epoch;
   if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
     Exit;
   try
@@ -4058,13 +4069,13 @@ begin
         lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
         fHandler(fValue);
         lTrace.Finish;
-        fTopic.AddDelivered(1);
+        fTopic.AddDelivered(lEpoch, 1);
         Result := True;
       except
         on e: Exception do
         begin
           lTrace.Finish(e);
-          fTopic.AddException;
+          fTopic.AddException(lEpoch);
           if (e is EAccessViolation) or (e is EInvalidPointer) then
           begin
             fTopic.RemoveByToken(fToken);
@@ -4104,11 +4115,13 @@ end;
 
 function TMailboxNamedDispatchItem.Invoke: Boolean;
 var
+  lEpoch: Integer;
   lPin: ImaxBus;
   lFrame: TmaxInvocation;
   lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
+  lEpoch := fTopic.Epoch;
   if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
     Exit;
   try
@@ -4119,13 +4132,13 @@ begin
         lTrace.Start(fTopic.MetricName, Posting, fToken, -1);
         fHandler();
         lTrace.Finish;
-        fTopic.AddDelivered(1);
+        fTopic.AddDelivered(lEpoch, 1);
         Result := True;
       except
         on e: Exception do
         begin
           lTrace.Finish(e);
-          fTopic.AddException;
+          fTopic.AddException(lEpoch);
           if (e is EAccessViolation) or (e is EInvalidPointer) then
           begin
             fTopic.RemoveByToken(fToken);
@@ -4583,9 +4596,9 @@ end;
 
 class procedure TmaxBus.RecordPostingFault<t>(const aTopicName: TmaxString; aTopic: TTypedTopic<t>;
   const aSub: TTypedSubscriber<t>; aIndex: Integer; aError: Exception; aRaiseMainThreadRequired: Boolean;
-  var aFailure: EmaxDispatchError);
+  aEpoch: Integer; var aFailure: EmaxDispatchError);
 begin
-  aTopic.AddException;
+  aTopic.AddException(aEpoch);
   if aSub.Target.AutoRemoveOnFault and ((aError is EAccessViolation) or (aError is EInvalidPointer)) then
     aTopic.RemoveByToken(aSub.Token)
   else if not (aRaiseMainThreadRequired and (aError is EmaxMainThreadRequired)) then
@@ -4597,12 +4610,13 @@ function TmaxBus.InvokePosting<t>(const aTopicName: TmaxString; aTopic: TTypedTo
   const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: Boolean;
   var aFailure: EmaxDispatchError): Integer;
 var
-  i, lCount: Integer;
+  i, lCount, lEpoch: Integer;
   lFrame: TmaxInvocation;
   lStack: PPmaxInvocation;
   lState: TmaxSubscriptionState;
 begin
   Result := 0;
+  lEpoch := aTopic.Epoch;
   i := 0;
   lCount := Length(aSubs);
   // One stack frame serves every subscriber in turn. Threadvar access is too costly to repeat.
@@ -4637,7 +4651,7 @@ begin
     except
       on e: Exception do
       begin
-        RecordPostingFault<t>(aTopicName, aTopic, aSubs[i], i, e, aRaiseMainThreadRequired, aFailure);
+        RecordPostingFault<t>(aTopicName, aTopic, aSubs[i], i, e, aRaiseMainThreadRequired, lEpoch, aFailure);
         lStack^ := lFrame.Previous;
         aSubs[i].StateObj.Retire;
         if aRaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
@@ -5051,8 +5065,10 @@ type
 var
   lHandler: TBridgeObjProc;
   lScheduled: TmaxProc;
+  lEpoch: Integer;
   lFailed: Boolean;
 begin
+  lEpoch := aOwner.Epoch;
   lFailed := False;
   TMethod(lHandler) := aSnapshot.MethodPtr;
   lScheduled :=
@@ -5078,7 +5094,7 @@ begin
           begin
             lTrace.Finish(e);
             lFailed := True;
-            aOwner.AddException;
+            aOwner.AddException(lEpoch);
             raise;
           end;
         end;
@@ -5094,7 +5110,7 @@ begin
   except
     // A scheduler rejection never reached the invocation above.
     if not lFailed then
-      aOwner.AddException;
+      aOwner.AddException(lEpoch);
     raise;
   end;
 end;
@@ -5378,8 +5394,10 @@ procedure TmaxBus.DispatchTypedSubscribers<t>(const aTopicName: TmaxString; cons
 var
   lDispatch: TTypedDispatch;
   lFailure: EmaxDispatchError;
+  lEpoch: Integer;
   lHasDeferred: Boolean;
 begin
+  lEpoch := aTopic.Epoch;
   lDispatch := Default(TTypedDispatch);
   lDispatch.RaiseMainThreadRequired := aRaiseMainThreadRequired;
   lHasDeferred := aTopic.HasDeferredSubscribers;
@@ -5396,7 +5414,7 @@ begin
   if Length(aAutoSubs) <> 0 then
     DispatchAutoBridge<t>(aTopicName, aTopic, aAutoSubs, aValue, Length(aSubs), lDispatch);
   if lDispatch.Delivered > 0 then
-    aTopic.AddDelivered(lDispatch.Delivered);
+    aTopic.AddDelivered(lEpoch, lDispatch.Delivered);
   aMailboxAccepted := lDispatch.MailboxAccepted;
   aAnyAccepted := (lDispatch.Delivered > 0) or lDispatch.DeferredAccepted or aMailboxAccepted;
   if lDispatch.Errors <> nil then
@@ -6108,7 +6126,7 @@ begin
       if aReplayOwner = nil then
         raise;
       // A rejected replay never reaches the handler's exception counter.
-      aReplayOwner.AddException;
+      aReplayOwner.AddException(aReplayOwner.Epoch);
       TmaxTopicBase.ReportAsyncError(aTopic, e);
       Exit;
     end;
@@ -6199,9 +6217,11 @@ begin
         DispatchSubscriber(aMetric, aMode,
           procedure
           var
+            lEpoch: Integer;
             lFrame: TmaxInvocation;
             lTrace: TmaxBus.TInvokeTrace;
           begin
+            lEpoch := aTopic.Epoch;
             if not EnterTypedSubscriber<t>(aTopic, lSub, lFrame) then
               Exit;
             try
@@ -6209,7 +6229,7 @@ begin
                 lTrace.Start(aMetric, aMode, lSub.Token, -1);
                 lSub.Handler(lLast);
                 lTrace.Finish;
-                aTopic.AddDelivered(1);
+                aTopic.AddDelivered(lEpoch, 1);
               except
                 on e: Exception do
                 begin
@@ -6217,7 +6237,7 @@ begin
                   if not (aRemoveOnFault and ((e is EAccessViolation) or (e is EInvalidPointer))) then
                     raise;
                   aTopic.RemoveByToken(lSub.Token);
-                  aTopic.AddException;
+                  aTopic.AddException(lEpoch);
                 end;
               end;
             finally
@@ -6226,7 +6246,7 @@ begin
           end,
           procedure
           begin
-            aTopic.AddException;
+            aTopic.AddException(aTopic.Epoch);
           end, aTopic);
       end);
   end;
@@ -6541,8 +6561,11 @@ var
   lMetric: TmaxString;
   lCreated, lCacheOnly: Boolean;
 begin
-  lAutoSubs := SnapshotAutoBridgeTyped(TypeInfo(t));
   lTopic := FindTypedTopic<t>(TypeInfo(t), True);
+  // The caller may have missed the topic because another type uses the same cache slot.
+  if TryPostDirect<t>(lTopic, aEvent, Result, aMailboxAccepted) then
+    Exit;
+  lAutoSubs := SnapshotAutoBridgeTyped(TypeInfo(t));
   lCacheOnly := False;
   if lTopic = nil then
   begin
@@ -6600,8 +6623,10 @@ var
   lCreated, lCacheOnly: Boolean;
 begin
   lGuid := GuidForType(TypeInfo(t));
-  lAutoSubs := SnapshotAutoBridgeGuid(lGuid);
   lTopic := FindGuidTopic<t>(lGuid, True);
+  if TryPostDirect<t>(lTopic, aEvent, Result, aMailboxAccepted) then
+    Exit;
+  lAutoSubs := SnapshotAutoBridgeGuid(lGuid);
   lCacheOnly := False;
   if lTopic = nil then
   begin
@@ -6722,7 +6747,9 @@ begin
         lFailure);
       if lDelivered <> 0 then
       begin
-        AtomicIncrement(aTopic.fDeliveredTotal.Value, lDelivered);
+        // A handler may have called Clear, which also resets the counters.
+        if (lOwner and not TmaxTopicBase.cStateFlags) = aTopic.Epoch then
+          AtomicIncrement(aTopic.fDeliveredTotal.Value, lDelivered);
         aAccepted := True;
       end;
       if lFailure <> nil then
@@ -7017,10 +7044,12 @@ end;
 function TmaxBus.InvokeNamedSubscriber(aTopic: TNamedTopic; const aSub: TNamedSubscriber;
   aKind: TmaxDispatchSubscriberKind; aIndex: Integer): Boolean;
 var
+  lEpoch: Integer;
   lFrame: TmaxInvocation;
   lTrace: TInvokeTrace;
 begin
   Result := False;
+  lEpoch := aTopic.Epoch;
   if not aSub.State.TryEnter(lFrame) then
     Exit;
   try
@@ -7034,12 +7063,12 @@ begin
       aSub.Handler();
       lTrace.Finish;
       Result := True;
-      aTopic.AddDelivered(1);
+      aTopic.AddDelivered(lEpoch, 1);
     except
       on e: Exception do
       begin
         lTrace.Finish(e);
-        aTopic.AddException;
+        aTopic.AddException(lEpoch);
         if not ((e is EAccessViolation) or (e is EInvalidPointer)) then
           raise;
         if aKind = TmaxDispatchSubscriberKind.Wildcard then

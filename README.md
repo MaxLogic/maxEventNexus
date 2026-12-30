@@ -118,7 +118,7 @@ The shared bus uses [maxAsync](maxLogic.EventNexus.Threading.MaxAsync.pas) by de
 
 Pass an `IEventNexusScheduler` to `maxSetAsyncScheduler` to change the shared scheduler. For example, with the TTask adapter in your `uses` clause, call `maxSetAsyncScheduler(CreateTTaskScheduler)`. Pass `nil` to restore the default. Work already in progress may finish on the previous scheduler.
 
-Async handlers of one payload topic run in post order, one at a time. The bus drains a burst on a single worker, so many small handlers finish quickly. Slow or CPU-heavy handlers on the same topic wait for each other. Use separate topics or hand the work to your own pool if they should run in parallel.
+Async handlers of one payload topic run in post order, one at a time. This covers handlers from the `Subscribe*` methods. Methods registered with `AutoSubscribe` are scheduled one by one, so they can overlap or change places. The bus drains a burst on a single worker, so many small handlers finish quickly. Slow or CPU-heavy handlers on the same topic wait for each other. Use separate topics or hand the work to your own pool if they should run in parallel.
 
 If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
 
