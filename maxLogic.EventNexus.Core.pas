@@ -823,7 +823,8 @@ type
           procedure RefreshNamedWildcardSnapshotLocked;
           function AddAutoBridgeSubscription(aFamily: TmaxTopicFamily; const aParamType: PTypeInfo;
             const aNameKey: TmaxString; const aGuidKey: TGuid; const aMethodPtr: TMethod; aDelivery: TmaxDelivery;
-            const aTarget: TObject): ImaxSubscription;
+            const aTarget: TObject; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
+          procedure PublishAttributed(aPending: TObjectList<TmaxAutoBridgeEntry>);
           procedure RemoveAutoBridgeByToken(aToken: TmaxSubscriptionToken);
     function MatchAttributed(aFamily: TmaxTopicFamily; aKey: PTypeInfo; const aName: TmaxString; const aGuid: TGuid;
       out aVersion: Integer): TArray<TmaxAutoBridgeSnapshot>;
@@ -3023,16 +3024,29 @@ begin
   fHead.fItems[fItem].Value := Default(t);
 end;
 
-// Moves the taken value into an empty item. No code of the payload runs, so this is safe under the monitor.
+// Swaps the taken value with an empty item. No code of the payload runs, so this is safe under the monitor.
+// Even an empty record can own something, so neither side may be overwritten.
 procedure TLaneQueue<t>.MoveItemTo(var aItem: TLaneItem<t>);
+var
+  i, lValue: Integer;
+  lSource, lTarget: PInteger;
 begin
   if System.HasWeakRef(t) then
   begin
     aItem := fHead.fItems[fItem];
     ReleaseItem;
   end else begin
-    Move(fHead.fItems[fItem], aItem, SizeOf(TLaneItem<t>));
-    FillChar(fHead.fItems[fItem], SizeOf(TLaneItem<t>), 0);
+    // The Integer fields of an item make its size a multiple of four.
+    lSource := PInteger(@fHead.fItems[fItem]);
+    lTarget := PInteger(@aItem);
+    for i := 1 to SizeOf(TLaneItem<t>) div SizeOf(Integer) do
+    begin
+      lValue := lTarget^;
+      lTarget^ := lSource^;
+      lSource^ := lValue;
+      Inc(lSource);
+      Inc(lTarget);
+    end;
   end;
 end;
 
@@ -3413,6 +3427,17 @@ begin
   end;
   if lEmitTrace then
     TmaxTopicBase.NotifyTrace(lTrace);
+  try
+    lPrevious := Default(t);
+  except
+    on e: Exception do
+    begin
+      // The caller never learns about its claim, so end it here.
+      if Result then
+        DrainQueue(aOwner, e);
+      raise;
+    end;
+  end;
 end;
 
 procedure TTypedTopic<t>.AttachLaneLocked(var aSub: TTypedSubscriber<t>);
@@ -4691,7 +4716,7 @@ end;
 
 function TmaxBus.AddAutoBridgeSubscription(aFamily: TmaxTopicFamily; const aParamType: PTypeInfo;
   const aNameKey: TmaxString; const aGuidKey: TGuid; const aMethodPtr: TMethod; aDelivery: TmaxDelivery;
-  const aTarget: TObject): ImaxSubscription;
+  const aTarget: TObject; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
 var
   lState: ImaxSubscriptionState;
   lStateObj: TmaxSubscriptionState;
@@ -4704,10 +4729,29 @@ begin
     lEntry := TmaxAutoBridgeEntry.Create(aFamily, fAutoBridgeNextToken, aParamType, aNameKey, aGuidKey, aMethodPtr,
       aDelivery, lState, lStateObj, aTarget);
     Inc(fAutoBridgeNextToken);
-    fAutoBridgeSubs.Add(lEntry);
-    TInterlocked.Increment(fAutoBridgeCount);
+  finally
+    TMonitor.Exit(fAutoBridgeLock);
+  end;
+  aPending.Add(lEntry);
+  Result := TmaxAutoBridgeSubscription.Create(Self, lEntry.Token, lState);
+end;
+
+// Other threads see all payload methods of an object at once. A handler can then leave the bus with every one of them.
+procedure TmaxBus.PublishAttributed(aPending: TObjectList<TmaxAutoBridgeEntry>);
+begin
+  if aPending.Count = 0 then
+    Exit;
+  TMonitor.Enter(fAutoBridgeLock);
+  try
+    while aPending.Count > 0 do
+      if aPending[0].StateObj.IsActive then
+      begin
+        fAutoBridgeSubs.Add(aPending.ExtractAt(0));
+        TInterlocked.Increment(fAutoBridgeCount);
+      end else
+        // A signal replay already called AutoUnsubscribe.
+        aPending.Delete(0);
     TInterlocked.Increment(fAutoBridgeVersion);
-    Result := TmaxAutoBridgeSubscription.Create(Self, lEntry.Token, lState);
   finally
     TMonitor.Exit(fAutoBridgeLock);
   end;
@@ -5653,6 +5697,7 @@ const
   cRttiMethodFlagAbstract = 1 shl 7;
 var
   lCtx: TRttiContext;
+  lPending: TObjectList<TmaxAutoBridgeEntry>;
   lType: TRttiType;
 
   function MethodIsAbstract(const aMethod: TRttiMethod): boolean;
@@ -5732,10 +5777,10 @@ var
         lMethodPtr.Data := aInstance;
         if (lParamType is TRttiInterfaceType) and not IsEqualGUID(TRttiInterfaceType(lParamType).GUID, cGuidNull) then
           lSub := AddAutoBridgeSubscription(tfGuid, lParamType.Handle, '', TRttiInterfaceType(lParamType).GUID,
-            lMethodPtr, lAttrInstance.Delivery, aInstance)
+            lMethodPtr, lAttrInstance.Delivery, aInstance, lPending)
         else
           lSub := AddAutoBridgeSubscription(tfTyped, lParamType.Handle, '', cGuidNull, lMethodPtr, lAttrInstance.Delivery,
-            aInstance);
+            aInstance, lPending);
       end
       else
       begin
@@ -5758,7 +5803,7 @@ var
           lMethodPtr.Code := lMethod.CodeAddress;
           lMethodPtr.Data := aInstance;
           lSub := AddAutoBridgeSubscription(tfNamed, lParamType.Handle, TmaxString(lAttrInstance.Name), cGuidNull,
-            lMethodPtr, lAttrInstance.Delivery, aInstance);
+            lMethodPtr, lAttrInstance.Delivery, aInstance, lPending);
         end;
       end;
 
@@ -5775,6 +5820,7 @@ begin
     Exit;
   AutoUnsubscribeInstance(aInstance);
   lCtx := TRttiContext.Create;
+  lPending := TObjectList<TmaxAutoBridgeEntry>.Create(True);
   try
     lType := lCtx.GetType(aInstance.ClassType);
     while lType <> nil do
@@ -5782,7 +5828,9 @@ begin
       ProcessType(lType);
       lType := lType.BaseType;
     end;
+    PublishAttributed(lPending);
   finally
+    lPending.Free;
     lCtx.Free;
   end;
   ReplayToInstance(aInstance);

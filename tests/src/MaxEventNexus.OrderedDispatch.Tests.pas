@@ -67,6 +67,7 @@ type
     procedure FailingReleaseKeepsTheLaneRunning;
     procedure FailingReleaseKeepsAParallelLaneRunning;
     procedure WaitingValuesMoveWithoutACopy;
+    procedure WaitingValuesKeepTheirResources;
     procedure RefusalAfterABackgroundErrorSkipsTheLanes;
     procedure RejectionNamesThePlaceInThePost;
   end;
@@ -83,6 +84,7 @@ type
     procedure EarlierAsyncSubscriberMissesNothing;
     procedure EmptyTopicAcceptsDuringSubscribe;
     procedure ClearNeverReentersAHandler;
+    procedure FailingStickyReleaseKeepsTheTopicOpen;
     procedure ClearChurnReleasesEverything;
   end;
 
@@ -1822,6 +1824,68 @@ begin
   Check(lSub.IsActive);
 end;
 
+type
+  // Owns a resource from its initialization on, like a record that creates a list for itself.
+  TOwningEvent = record
+    Id: Integer;
+    Owns: Boolean;
+    class var Live: Integer;
+    class operator Initialize(out aDest: TOwningEvent);
+    class operator Finalize(var aDest: TOwningEvent);
+    class operator Assign(var aDest: TOwningEvent; const [ref] aSource: TOwningEvent);
+  end;
+
+class operator TOwningEvent.Initialize(out aDest: TOwningEvent);
+begin
+  aDest.Id := 0;
+  aDest.Owns := True;
+  TInterlocked.Increment(Live);
+end;
+
+class operator TOwningEvent.Finalize(var aDest: TOwningEvent);
+begin
+  if aDest.Owns then
+    TInterlocked.Decrement(Live);
+  aDest.Owns := False;
+end;
+
+class operator TOwningEvent.Assign(var aDest: TOwningEvent; const [ref] aSource: TOwningEvent);
+begin
+  aDest.Id := aSource.Id;
+end;
+
+function SumOwningEvents: Integer;
+var
+  i, lSum: Integer;
+  lBus: ImaxBus;
+  lEvent: TOwningEvent;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+begin
+  lSum := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSub := maxBusObj(lBus).Subscribe<TOwningEvent>(
+    procedure(const aValue: TOwningEvent)
+    begin
+      lSum := lSum * 10 + aValue.Id;
+    end, TmaxDelivery.Parallel);
+  for i := 1 to 3 do
+  begin
+    lEvent.Id := i;
+    maxBusObj(lBus).Post<TOwningEvent>(lEvent);
+  end;
+  lHeld.Drain;
+  lSub.Unsubscribe;
+  Result := lSum;
+end;
+
+procedure TTestAsyncLane.WaitingValuesKeepTheirResources;
+begin
+  CheckEquals(123, SumOwningEvents);
+  CheckEquals(0, TOwningEvent.Live, 'A worker lost the resource of a value');
+end;
+
 procedure TTestAsyncLane.RefusalAfterABackgroundErrorSkipsTheLanes;
 var
   lBus: ImaxBus;
@@ -2355,6 +2419,38 @@ begin
     FinishWorkers(lWorkers);
   end;
   CheckEquals(0, lBad, 'Clear let a second thread into a running handler');
+end;
+
+procedure TTestTopicClaim.FailingStickyReleaseKeepsTheTopicOpen;
+var
+  lBus: ImaxBus;
+  lFailed: Boolean;
+  lHits: Integer;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lFailed := False;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  maxBusObj(lBus).EnableSticky<IInterface>(True);
+  lSub := maxBusObj(lBus).Subscribe<IInterface>(CountingHandler(lHits));
+  PostLeaving(lBus,
+    procedure
+    begin
+      raise EConvertError.Create('expected');
+    end);
+  CheckEquals(1, lHits);
+  try
+    // This post replaces the retained event, whose destructor fails.
+    maxBusObj(lBus).Post<IInterface>(nil);
+  except
+    on EConvertError do
+      lFailed := True;
+  end;
+  Check(lFailed, 'The poster must see the failure');
+  lHits := 0;
+  maxBusObj(lBus).Post<IInterface>(nil);
+  CheckEquals(1, lHits, 'The failed release left the topic claimed');
+  Check(lSub.IsActive);
 end;
 
 procedure TTestTopicClaim.ClearChurnReleasesEverything;

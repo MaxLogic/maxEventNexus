@@ -13,12 +13,14 @@ type
   TTestAutoReplay = class(TmaxTestCase)
   private
     procedure RunSticky(const aScheduler: IEventNexusScheduler; const aTest: TProc<TmaxBus, THeldScheduler>);
+    function CountSequenceFaults: Integer;
   published
     procedure EveryTopicFamilyReplays;
     procedure KnownReceiverGetsNoSecondReplay;
     procedure NothingRetainedMeansNoReplay;
     procedure AsyncReplayComesBeforeLaterPosts;
     procedure ReplayRunsAfterEveryRegistration;
+    procedure PostDuringRegistrationSeesNoPartOfIt;
     procedure FailingReplayKeepsTheSubscription;
     procedure ReplayNeverRepeatsOrSkipsAnEvent;
   end;
@@ -27,6 +29,7 @@ implementation
 
 const
   cName = 'auto.replay';
+  cSignal = 'auto.replay.signal';
   cWaitMs = 30000;
 
 type
@@ -61,6 +64,18 @@ type
     Hits: Integer;
     [maxSubscribe]
     procedure First(const aValue: Integer);
+    [maxSubscribe(cName)]
+    procedure Second(const aValue: string);
+  end;
+
+  // Its signal method runs in the middle of the registration.
+  TInterruptedReceiver = class
+  public
+    Hits: Integer;
+    [maxSubscribe]
+    procedure First(const aValue: Integer);
+    [maxSubscribe(cSignal)]
+    procedure Interrupt;
     [maxSubscribe(cName)]
     procedure Second(const aValue: string);
   end;
@@ -109,6 +124,23 @@ procedure TLeavingReceiver.Second(const aValue: string);
 begin
   Inc(Hits);
   AutoUnsubscribe(Self);
+end;
+
+procedure TInterruptedReceiver.First(const aValue: Integer);
+begin
+  Inc(Hits);
+  AutoUnsubscribe(Self);
+end;
+
+procedure TInterruptedReceiver.Interrupt;
+begin
+  // Any thread can post at this moment.
+  maxBusObj(maxBus).Post<Integer>(2);
+end;
+
+procedure TInterruptedReceiver.Second(const aValue: string);
+begin
+  Inc(Hits);
 end;
 
 procedure TFailingReceiver.Receive(const aValue: Integer);
@@ -284,6 +316,31 @@ begin
     end);
 end;
 
+procedure TTestAutoReplay.PostDuringRegistrationSeesNoPartOfIt;
+begin
+  RunSticky(nil,
+    procedure(aBus: TmaxBus; aHeld: THeldScheduler)
+    var
+      lReceiver: TInterruptedReceiver;
+    begin
+      lReceiver := TInterruptedReceiver.Create;
+      try
+        aBus.EnableStickyNamed(cSignal, True);
+        aBus.PostNamed(cSignal);
+        aBus.Post<Integer>(1);
+        AutoSubscribe(lReceiver);
+        CheckEquals(1, lReceiver.Hits);
+        aBus.Post<Integer>(3);
+        aBus.PostNamedOf<string>(cName, 'a');
+        CheckEquals(1, lReceiver.Hits, 'A method stayed registered after AutoUnsubscribe');
+      finally
+        aBus.EnableStickyNamed(cSignal, False);
+        AutoUnsubscribe(lReceiver);
+        lReceiver.Free;
+      end;
+    end);
+end;
+
 procedure TTestAutoReplay.FailingReplayKeepsTheSubscription;
 begin
   RunSticky(nil,
@@ -306,6 +363,27 @@ begin
     end);
 end;
 
+// Joins a busy topic for at least three events.
+function TTestAutoReplay.CountSequenceFaults: Integer;
+var
+  lGroup: ImaxSubscription;
+  lReceiver: TSequenceReceiver;
+begin
+  Result := 0;
+  lReceiver := TSequenceReceiver.Create;
+  lGroup := AutoSubscribeWaitable(lReceiver);
+  if not TSpinWait.SpinUntil(
+    function: Boolean
+    begin
+      Result := TInterlocked.CompareExchange(lReceiver.Hits, 0, 0) >= 3;
+    end, cWaitMs) then
+    Inc(Result);
+  // A method may still use the receiver after a timeout, so leak it rather than free it.
+  Check(lGroup.WaitAndUnsubscribe(cWaitMs), 'The receiver never became idle');
+  Inc(Result, lReceiver.Bad);
+  lReceiver.Free;
+end;
+
 procedure TTestAutoReplay.ReplayNeverRepeatsOrSkipsAnEvent;
 const
   cRounds = 3000;
@@ -314,8 +392,6 @@ begin
     procedure(aBus: TmaxBus; aHeld: THeldScheduler)
     var
       i, lBad, lStop: Integer;
-      lGroup: ImaxSubscription;
-      lReceiver: TSequenceReceiver;
       lWorker: TThread;
     begin
       lBad := 0;
@@ -338,16 +414,9 @@ begin
       try
         for i := 1 to cRounds do
         begin
-          lReceiver := TSequenceReceiver.Create;
-          lGroup := AutoSubscribeWaitable(lReceiver);
-          if not TSpinWait.SpinUntil(
-            function: Boolean
-            begin
-              Result := TInterlocked.CompareExchange(lReceiver.Hits, 0, 0) >= 3;
-            end, cWaitMs) or not lGroup.WaitAndUnsubscribe(cWaitMs) then
-            Inc(lBad);
-          Inc(lBad, lReceiver.Bad);
-          lReceiver.Free;
+          Inc(lBad, CountSequenceFaults);
+          if lBad <> 0 then
+            Break;
         end;
       finally
         TInterlocked.Exchange(lStop, 1);
