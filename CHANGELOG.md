@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Changed
+- Keep the latest coalesced post per key and preserve delivery order when key functions overlap. A full `Block` topic rejects a recursive post that would wait for its own handler to finish. (NEXUS-1212)
+- Honor automatic receivers' parameter passing modes, including `const [ref]`. Reject open arrays and nondefault calling conventions at registration. (NEXUS-1212)
+- Keep the subscriber identity and earlier errors when a strict `Main` refusal interrupts a nested or bulk post. (NEXUS-1212)
+- Start the VCL sample without a form resource, report the correct default scheduler and let both mailbox worker samples exit if the caller stops early. (NEXUS-1212)
 - Wake waiting producers when queue limits change. A rejected post no longer replaces the retained sticky value. Skipping a dead receiver no longer reports a dropped post. (NEXUS-1212)
 - Keep the subscription handle when a sticky replay drains a failing post. Validate automatic subscriptions together and let a replay unsubscribe the whole group. (NEXUS-1212)
 - Report each background failure once to the error hook. Keep earlier inline failures when a later delivery moves to another thread or strict main-thread policy refuses it. (NEXUS-1212)

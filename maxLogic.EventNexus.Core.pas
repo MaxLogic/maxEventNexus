@@ -116,6 +116,9 @@ type
   TmaxInvocation = record
     State: TObject;
     Previous: PmaxInvocation;
+  private
+    fPostingTopic: TObject;
+    fPostingEpoch: Integer;
   end;
 
   ImaxSubscriptionState = interface
@@ -149,7 +152,6 @@ type
   end;
 
   EmaxInvalidSubscription = class(Exception);
-  EmaxMainThreadRequired = class(Exception);
 
   TmaxDispatchSubscriberKind = (Unknown, Exact, Wildcard);
 
@@ -161,6 +163,12 @@ type
     SubscriberToken: UInt64;
     SubscriberKind: TmaxDispatchSubscriberKind;
     SubscriberIndex: integer;
+  end;
+
+  EmaxMainThreadRequired = class(Exception)
+  private
+    // A single refusal propagates directly. A bulk caller may need to merge it with earlier errors.
+    fDetail: TmaxDispatchErrorDetail;
   end;
 
   EmaxDispatchError = class(Exception)
@@ -250,6 +258,7 @@ type
     function FlagOwnerLocked: Boolean;
     procedure RetireLocked(const aStorage: IInterface);
     procedure ResetLocked(out aDiscarded: TmaxProcQueue);
+    function OwnsDispatchLocked: Boolean;
     function AdmitQueuedItemLocked(out aDiscarded: TArray<TmaxProc>): Boolean;
     procedure EnqueueAdmittedLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep);
     procedure EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep);
@@ -273,6 +282,7 @@ type
     [volatile] fState: Integer;
     // Dispatchers whose claim was invalidated by a reset while they were still running.
     fOrphans: Integer;
+    fQueueOwner: TThreadID;
     fRetired: TArray<IInterface>;
     fSticky: boolean;
     fPolicy: TmaxQueuePolicy;
@@ -487,6 +497,7 @@ type
     NameKey: TmaxString;
     GuidKey: TGuid;
     MethodPtr: TMethod;
+    ParamFlags: TParamFlags;
     Mode: TmaxDelivery;
     State: ImaxSubscriptionState;
     StateObj: TmaxSubscriptionState;
@@ -498,6 +509,7 @@ type
 
   TmaxAutoBridgeSnapshot = record
     MethodPtr: TMethod;
+    ParamFlags: TParamFlags;
     Mode: TmaxDelivery;
     State: ImaxSubscriptionState;
     StateObj: TmaxSubscriptionState;
@@ -560,6 +572,9 @@ type
   end;
 
   TTypedTopic<t> = class(TmaxTopicBase)
+  private type
+    TValueMethod = procedure(aValue: t) of object;
+    TReferenceMethod = procedure(const [ref] aValue: t) of object;
   private
     fDeferredActive: boolean;
     fDeferredEpoch: Integer;
@@ -575,13 +590,13 @@ type
     fStickyFast: integer;
     [volatile] fHasDeferredFast: integer;
     fAsyncOnly: boolean;
-    fCoalesce: boolean;
     fCoalesceFast: integer;
     fCoalesceEpoch: Int64;
     fKeyFunc: TmaxKeyFunc<t>;
     fWindowUs: integer;
     fPending: TDictionary<TmaxString, TPendingEvent<t>>;
-    fPendingLock: TmaxMonitorObject;
+    // Orders of selectors running outside the topic monitor, oldest first.
+    fSelecting: TList<Int64>;
     fPendingOrder: Int64;
     fFlushScheduled: boolean;
     fNextToken: TmaxSubscriptionToken;
@@ -598,7 +613,11 @@ type
       aTrackWeakTarget: Boolean; const aMailbox: ImaxMailbox;
       const aMailboxInternal: ImaxBusMailbox; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): TTypedSubscriber<t>;
     procedure PruneDeadLocked;
-    procedure ResetPending;
+    function DetachPendingLocked: TDictionary<TmaxString, TPendingEvent<t>>;
+    procedure CompleteSelection(aEpoch: Int64; const aPending: TPendingEvent<t>; const aKey: TmaxString;
+      aReady: Boolean; out aSchedule: Boolean);
+    function SelectPending(const aEvent: t; const aSubs: TArray<TTypedSubscriber<t>>; aSnapshot: Boolean;
+      out aEpoch: Int64; out aWindowUs: Integer; out aSchedule: Boolean): Boolean;
   public
     constructor Create;
     function Add(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery; out aState: ImaxSubscriptionState;
@@ -665,8 +684,7 @@ type
       fTopicName: TmaxString;
       fErrors: TmaxExceptionList;
       fErrorDetails: TArray<TmaxDispatchErrorDetail>;
-      procedure AddError(aMode: TmaxDelivery; aToken: TmaxSubscriptionToken; aSubscriberIndex: integer;
-        const aError: Exception);
+      function CaptureError(aIndex: Integer; aError: Exception): Boolean;
       procedure RecordResult(aSuccess: Boolean);
       procedure Advance;
       procedure Invoke(aIndex: Integer);
@@ -841,6 +859,8 @@ type
 			    class procedure MergeDispatchError(const aSource: EmaxDispatchError; var aErrors: TmaxExceptionList;
 			      var aDetails: TArray<TmaxDispatchErrorDetail>); overload; static;
     class procedure MergeDispatchError(aSource, aTarget: EmaxDispatchError); overload; static;
+    class procedure RaiseBulkFailure(aError: Exception; aErrors: TmaxExceptionList;
+      var aDetails: TArray<TmaxDispatchErrorDetail>); static;
     class function HotTopicSlot(aKey: PTypeInfo): Integer; static; inline;
           class function ResolveNamedOfPreset(const aPresetNames: TmaxPresetDictOfString;
             const aPresetTypes: TmaxPresetDictOfTypeInfo; const aNameKey: TmaxString;
@@ -854,9 +874,8 @@ type
 			    procedure RemoveNamedWildcardByToken(aToken: TmaxSubscriptionToken);
 			    function SnapshotNamedWildcardMatches(const aName: TmaxString): TArray<TNamedWildcardSubscriber>;
           procedure RefreshNamedWildcardSnapshotLocked;
-          function AddAutoBridgeSubscription(aFamily: TmaxTopicFamily; const aParamType: PTypeInfo;
-            const aNameKey: TmaxString; const aGuidKey: TGuid; const aMethodPtr: TMethod; aDelivery: TmaxDelivery;
-            const aTarget: TObject; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
+    function AddAutoBridgeSubscription(aParam: TRttiParameter; aAttribute: maxSubscribeAttribute;
+      const aMethodPtr: TMethod; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
           procedure PublishAttributed(aPending: TObjectList<TmaxAutoBridgeEntry>);
           procedure RemoveAutoBridgeByToken(aToken: TmaxSubscriptionToken);
     function MatchAttributed(aFamily: TmaxTopicFamily; aKey: PTypeInfo; const aName: TmaxString; const aGuid: TGuid;
@@ -1699,6 +1718,24 @@ begin
   aDetails[lCount] := aDetail;
 end;
 
+class procedure TmaxBus.RaiseBulkFailure(aError: Exception; aErrors: TmaxExceptionList;
+  var aDetails: TArray<TmaxDispatchErrorDetail>);
+var
+  lDetail: TmaxDispatchErrorDetail;
+begin
+  if (aError is EmaxMainThreadRequired) and (EmaxMainThreadRequired(aError).fDetail.SubscriberToken <> 0) then
+    lDetail := EmaxMainThreadRequired(aError).fDetail
+  else
+  begin
+    // The failed operation may precede receiver selection, for example in a key selector.
+    lDetail := DispatchErrorDetail('', Posting, 0, TmaxDispatchSubscriberKind.Unknown, -1, aError);
+    if Length(aDetails) > 0 then
+      lDetail.Topic := aDetails[0].Topic;
+  end;
+  AddDispatchError(lDetail, aErrors, aDetails);
+  raise EmaxDispatchError.Create(aErrors, aDetails);
+end;
+
 class procedure TmaxBus.MergeDispatchError(aSource, aTarget: EmaxDispatchError);
 begin
   MergeDispatchError(aSource, aTarget.fInner, aTarget.fDetails);
@@ -2190,6 +2227,7 @@ begin
   if not TryAdmit then
     Exit(False);
   aFrame.State := Self;
+  aFrame.fPostingTopic := nil;
   aFrame.Previous := gInvocation;
   gInvocation := @aFrame;
   Result := True;
@@ -2319,6 +2357,7 @@ begin
     if FlagOwnerLocked then
       Exit(False);
   until TryClaim(aOwner);
+  fQueueOwner := TThread.CurrentThread.ThreadID;
   Result := True;
 end;
 
@@ -2517,6 +2556,7 @@ end;
 
 procedure TmaxTopicBase.ResetLocked(out aDiscarded: TmaxProcQueue);
 begin
+  fQueueOwner := 0;
   // The interrupted owner finds a new epoch and leaves the queue alone.
   if (AtomicExchange(fState, (fState and not cStateFlags) + cStateEpoch) and cStateBusy) <> 0 then
     Inc(fOrphans);
@@ -2568,6 +2608,8 @@ begin
     lCurrent := ((fState xor aOwner) and not cStateFlags) = 0;
     if lCurrent and (fQueue.Count <> 0) then
     begin
+      if fQueueOwner = 0 then
+        fQueueOwner := TThread.CurrentThread.ThreadID;
       aProc := fQueue.Dequeue();
       if fCurrentQueueDepth > 0 then
         Dec(fCurrentQueueDepth);
@@ -2585,6 +2627,7 @@ begin
     end;
     if lCurrent then
     begin
+      fQueueOwner := 0;
       AtomicExchange(fState, aOwner and not cStateFlags);
       TMonitor.PulseAll(Self);
     end;
@@ -2631,6 +2674,23 @@ begin
   TouchMetrics;
 end;
 
+function TmaxTopicBase.OwnsDispatchLocked: Boolean;
+var
+  lFrame: PmaxInvocation;
+begin
+  if fQueueOwner <> 0 then
+    Exit(fQueueOwner = TThread.CurrentThread.ThreadID);
+  // A direct handler may have switched the topic from unbounded to Block.
+  lFrame := gInvocation;
+  while lFrame <> nil do
+  begin
+    if (lFrame.fPostingTopic = Self) and (lFrame.fPostingEpoch = Epoch) then
+      Exit(True);
+    lFrame := lFrame.Previous;
+  end;
+  Result := False;
+end;
+
 function TmaxTopicBase.AdmitQueuedItemLocked(out aDiscarded: TArray<TmaxProc>): Boolean;
 var
   i: Integer;
@@ -2654,7 +2714,12 @@ begin
           TInterlocked.Add(fDroppedTotal.Value, Int64(Length(aDiscarded)));
         end;
       Block:
-        TMonitor.Wait(Self, Cardinal(-1));
+        begin
+          // Only the owner can make room. Reject its recursive post instead of waiting forever.
+          if OwnsDispatchLocked then
+            Break;
+          TMonitor.Wait(Self, Cardinal(-1));
+        end;
       Deadline:
         begin
           if fPolicy.DeadlineUs <= 0 then
@@ -3293,7 +3358,6 @@ begin
   inherited Create;
   fDeferredActive := False;
   fDeferredBatches := TQueue<IDeferredBatch>.Create;
-  fPendingLock := TmaxMonitorObject.Create;
   fNextToken := 1;
   fStickyFast := 0;
   fHasDeferredFast := 0;
@@ -3498,6 +3562,8 @@ begin
   try
     aSubs := fSubs;
     Result := (Length(aSubs) <> 0) and (fPolicy.MaxDepth = 0) and (fQueue.Count = 0) and TryClaim(aOwner);
+    if Result then
+      fQueueOwner := TThread.CurrentThread.ThreadID;
     // Queued posts take their snapshot and update the cache only after admission.
     if Result or (Length(aSubs) = 0) then
       CacheLocked(aEvent, lPrevious);
@@ -3573,15 +3639,29 @@ end;
 
 function TTypedTopic<t>.NewAttributedLocked(const aEntry: TmaxAutoBridgeSnapshot): TTypedSubscriber<t>;
 var
-  lMethod: TmaxObjProcOf<t>;
+  lMethod: TMethod;
 begin
-  TMethod(lMethod) := aEntry.MethodPtr;
+  lMethod := aEntry.MethodPtr;
   Result := Default(TTypedSubscriber<t>);
-  Result.Handler :=
-    procedure(const aValue: t)
-    begin
-      lMethod(aValue);
-    end;
+  // The method pointer must match the receiver's parameter passing convention.
+  if not (pfConst in aEntry.ParamFlags) then
+    Result.Handler :=
+      procedure(const aValue: t)
+      begin
+        TValueMethod(lMethod)(aValue);
+      end
+  else if pfReference in aEntry.ParamFlags then
+    Result.Handler :=
+      procedure(const aValue: t)
+      begin
+        TReferenceMethod(lMethod)(aValue);
+      end
+  else
+    Result.Handler :=
+      procedure(const aValue: t)
+      begin
+        TmaxObjProcOf<t>(lMethod)(aValue);
+      end;
   Result.Mode := aEntry.Mode;
   Result.Token := NextTokenLocked;
   Result.Target := aEntry.Target;
@@ -3732,21 +3812,14 @@ begin
   lPrevious := nil;
 end;
 
-procedure TTypedTopic<t>.ResetPending;
-var
-  lPending: TDictionary<TmaxString, TPendingEvent<t>>;
+function TTypedTopic<t>.DetachPendingLocked: TDictionary<TmaxString, TPendingEvent<t>>;
 begin
-  TMonitor.Enter(fPendingLock);
-  try
-    Inc(fCoalesceEpoch);
-    fFlushScheduled := False;
-    TInterlocked.Exchange(fCoalesceFast, Ord(fCoalesce));
-    lPending := fPending;
-    fPending := nil;
-  finally
-    TMonitor.Exit(fPendingLock);
-  end;
-  lPending.Free;
+  Inc(fCoalesceEpoch);
+  fFlushScheduled := False;
+  if fSelecting <> nil then
+    fSelecting.Clear;
+  Result := fPending;
+  fPending := nil;
 end;
 
 function TTypedTopic<t>.DetachSubscribersLocked: TArray<TTypedSubscriber<t>>;
@@ -3763,8 +3836,8 @@ end;
 procedure TTypedTopic<t>.ResetTopic;
 var
   lBatches: TQueue<IDeferredBatch>;
+  lPending: TDictionary<TmaxString, TPendingEvent<t>>;
   lDiscarded: TmaxProcQueue;
-  lCrew: TLaneCrew<t>;
   lCrewRef: IInterface;
   lPrevious, lUndelivered: TArray<t>;
   lRemoved: TArray<TTypedSubscriber<t>>;
@@ -3772,15 +3845,15 @@ begin
   lBatches := nil;
   TMonitor.Enter(Self);
   try
-    lCrew := fCrew;
     lCrewRef := fCrewRef;
+    if fCrew <> nil then
+      fCrew.CloseLocked(lUndelivered);
     fCrew := nil;
     fCrewRef := nil;
-    if lCrew <> nil then
-      lCrew.CloseLocked(lUndelivered);
     // Deactivate old subscribers before publishing the new epoch.
     lRemoved := DetachSubscribersLocked;
     ResetLocked(lDiscarded);
+    lPending := DetachPendingLocked;
     lPrevious := fLast;
     fLast := nil;
     TInterlocked.Exchange(fStickyFast, Ord(fSticky));
@@ -3796,15 +3869,18 @@ begin
   end;
 
   try
-    ResetPending;
+    lPending.Free;
   finally
-    lDiscarded.Free;
-    lBatches.Free;
+    try
+      lDiscarded.Free;
+    finally
+      lBatches.Free;
+    end;
   end;
   lRemoved := nil;
   // No worker touches the list of a closed crew.
-  if lCrew <> nil then
-    lCrew.ReleaseLanes;
+  if lCrewRef <> nil then
+    (lCrewRef as TLaneCrew<t>).ReleaseLanes;
   lPrevious := nil;
   lUndelivered := nil;
 end;
@@ -3845,23 +3921,19 @@ var
   lPending: TDictionary<TmaxString, TPendingEvent<t>>;
   lOldKey: TmaxKeyFunc<t>;
 begin
-  TMonitor.Enter(fPendingLock);
+  TMonitor.Enter(Self);
   try
-    Inc(fCoalesceEpoch);
-    lPending := fPending;
-    fPending := nil;
-    fFlushScheduled := False;
+    lPending := DetachPendingLocked;
     lOldKey := fKeyFunc;
     fKeyFunc := aKeyOf;
-    fCoalesce := Assigned(aKeyOf);
     if aWindowUs < 0 then
       aWindowUs := 0;
     fWindowUs := aWindowUs;
-    TInterlocked.Exchange(fCoalesceFast, Ord(fCoalesce));
+    TInterlocked.Exchange(fCoalesceFast, Ord(Assigned(aKeyOf)));
   finally
-    TMonitor.Exit(fPendingLock);
+    TMonitor.Exit(Self);
   end;
-  // Release previous payloads and selector captures outside the pending lock.
+  // Release previous payloads and selector captures outside the topic monitor.
   lPending.Free;
   lOldKey := nil;
 end;
@@ -3873,71 +3945,117 @@ end;
 
 function TTypedTopic<t>.AddPending(const aEvent: t; const aSubs: TArray<TTypedSubscriber<t>>; out aEpoch: Int64;
   out aWindowUs: Integer): Boolean;
+begin
+  SelectPending(aEvent, aSubs, False, aEpoch, aWindowUs, Result);
+end;
+
+function TTypedTopic<t>.SelectPending(const aEvent: t; const aSubs: TArray<TTypedSubscriber<t>>; aSnapshot: Boolean;
+  out aEpoch: Int64; out aWindowUs: Integer; out aSchedule: Boolean): Boolean;
 var
-  lPending, lPrevious: TPendingEvent<t>;
+  lPending: TPendingEvent<t>;
   lKeyFunc: TmaxKeyFunc<t>;
   lKey: TmaxString;
+  lOldValue: t;
+  lReady: Boolean;
 begin
-  TMonitor.Enter(fPendingLock);
+  aSchedule := False;
+  TMonitor.Enter(Self);
   try
     lKeyFunc := fKeyFunc;
+    Result := Assigned(lKeyFunc);
+    if not Result then
+      Exit;
     aEpoch := fCoalesceEpoch;
     aWindowUs := fWindowUs;
-  finally
-    TMonitor.Exit(fPendingLock);
-  end;
-  if not Assigned(lKeyFunc) then
-    Exit(False);
-
-  // The selector may reconfigure this topic. Its key belongs only to its epoch.
-  lKey := lKeyFunc(aEvent);
-  lPending.Value := aEvent;
-  lPending.Subs := aSubs;
-  TMonitor.Enter(fPendingLock);
-  try
-    if aEpoch <> fCoalesceEpoch then
-      Exit(False);
-    if fPending = nil then
-      fPending := TDictionary<TmaxString, TPendingEvent<t>>.Create;
-    // Keep the replaced event until we leave the lock. Its destructor may use the bus.
+    if aSnapshot then
+    begin
+      CacheLocked(aEvent, lOldValue);
+      lPending.Subs := fSubs;
+      if Length(lPending.Subs) = 0 then
+        Exit;
+    end else
+      lPending.Subs := aSubs;
+    // Reserve the order with the snapshot, before the selector can post again.
     Inc(fPendingOrder);
     lPending.Order := fPendingOrder;
-    fPending.TryGetValue(lKey, lPrevious);
-    fPending.AddOrSetValue(lKey, lPending);
-    Result := not fFlushScheduled;
-    fFlushScheduled := True;
+    if fSelecting = nil then
+      fSelecting := TList<Int64>.Create;
+    fSelecting.Add(lPending.Order);
   finally
-    TMonitor.Exit(fPendingLock);
+    TMonitor.Exit(Self);
+  end;
+
+  lReady := False;
+  try
+    lKey := lKeyFunc(aEvent);
+    lPending.Value := aEvent;
+    lReady := True;
+  finally
+    CompleteSelection(aEpoch, lPending, lKey, lReady, aSchedule);
   end;
 end;
 
-function TTypedTopic<t>.PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): boolean;
+procedure TTypedTopic<t>.CompleteSelection(aEpoch: Int64; const aPending: TPendingEvent<t>; const aKey: TmaxString;
+  aReady: Boolean; out aSchedule: Boolean);
 var
-  lPair: TPair<TmaxString, TPendingEvent<t>>;
-var
-  lIdx: Integer;
+  lPrevious: TPendingEvent<t>;
 begin
-  SetLength(aEvents, 0);
-  TMonitor.Enter(fPendingLock);
+  aSchedule := False;
+  TMonitor.Enter(Self);
+  try
+    if aEpoch <> fCoalesceEpoch then
+      Exit;
+    fSelecting.Remove(aPending.Order);
+    if aReady then
+    begin
+      if fPending = nil then
+        fPending := TDictionary<TmaxString, TPendingEvent<t>>.Create;
+      // Hold a displaced payload until the monitor is free.
+      if not fPending.TryGetValue(aKey, lPrevious) or (lPrevious.Order < aPending.Order) then
+        fPending.AddOrSetValue(aKey, aPending);
+    end;
+    // A timer may have left newer values waiting for this selector, even if it failed.
+    aSchedule := not fFlushScheduled and (fPending <> nil) and (fPending.Count > 0);
+    if aSchedule then
+      fFlushScheduled := True;
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+function TTypedTopic<t>.PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): Boolean;
+var
+  lKey: TmaxString;
+  lCount: Integer;
+begin
+  aEvents := nil;
+  TMonitor.Enter(Self);
   try
     if fCoalesceEpoch <> aEpoch then
       Exit(False);
     fFlushScheduled := False;
     if (fPending = nil) or (fPending.Count = 0) then
       Exit(False);
-    SetLength(aEvents, fPending.Count);
-    lIdx := 0;
-    for lPair in fPending do
+    if fSelecting.Count = 0 then
     begin
-      aEvents[lIdx] := lPair.Value;
-      Inc(lIdx);
+      aEvents := fPending.Values.ToArray;
+      fPending.Clear;
+    end else begin
+      // Only a prefix can be delivered before the oldest unfinished selector.
+      SetLength(aEvents, fPending.Count);
+      lCount := 0;
+      for lKey in fPending.Keys.ToArray do
+        if fPending[lKey].Order < fSelecting.First then
+        begin
+          aEvents[lCount] := fPending[lKey];
+          Inc(lCount);
+          fPending.Remove(lKey);
+        end;
+      SetLength(aEvents, lCount);
     end;
-    fPending.Clear;
-    if lIdx <> Length(aEvents) then
-      SetLength(aEvents, lIdx);
-    Result := lIdx > 0;
+    Result := Length(aEvents) > 0;
   finally
-    TMonitor.exit(fPendingLock);
+    TMonitor.Exit(Self);
   end;
   // The dictionary has no useful order. The receivers expect the order of the posts.
   TArray.Sort<TPendingEvent<t>>(aEvents, TComparer<TPendingEvent<t>>.Construct(
@@ -3950,15 +4068,8 @@ end;
 destructor TTypedTopic<t>.Destroy;
 begin
   fDeferredBatches.Free;
-  TMonitor.Enter(fPendingLock);
-  try
-    if fPending <> nil then
-      fPending.Free;
-    fPending := nil;
-  finally
-    TMonitor.exit(fPendingLock);
-  end;
-  fPendingLock.Free;
+  fPending.Free;
+  fSelecting.Free;
   inherited Destroy;
 end;
 
@@ -4642,11 +4753,18 @@ begin
   fTopicName := aTopicName;
 end;
 
-procedure TDeferredBatchRunner<T>.AddError(aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
-  aSubscriberIndex: integer; const aError: Exception);
+function TDeferredBatchRunner<T>.CaptureError(aIndex: Integer; aError: Exception): Boolean;
+var
+  lDetail: TmaxDispatchErrorDetail;
 begin
-  TmaxBus.AddDispatchError(TmaxBus.DispatchErrorDetail(fTopicName, aMode, aToken, TmaxDispatchSubscriberKind.Exact, aSubscriberIndex, aError),
-    fErrors, fErrorDetails);
+  lDetail := TmaxBus.DispatchErrorDetail(fTopicName, fItems[aIndex].Subscriber.Mode, fItems[aIndex].Subscriber.Token,
+    TmaxDispatchSubscriberKind.Exact, fItems[aIndex].SubscriberIndex, aError);
+  fRefused := (aError is EmaxMainThreadRequired) and fRaiseMainThreadRequired;
+  Result := not fRefused or (fErrors <> nil);
+  if Result then
+    TmaxBus.AddDispatchError(lDetail, fErrors, fErrorDetails)
+  else
+    EmaxMainThreadRequired(aError).fDetail := lDetail;
 end;
 
 destructor TDeferredBatchRunner<T>.Destroy;
@@ -4828,10 +4946,8 @@ begin
         end;
         Exit(True);
       end;
-      fRefused := (e is EmaxMainThreadRequired) and fRaiseMainThreadRequired;
-      if fRefused and (fErrors = nil) then
+      if not CaptureError(aIndex, e) then
         raise;
-      AddError(lMode, fItems[aIndex].Subscriber.Token, fItems[aIndex].SubscriberIndex, e);
       Exit(True);
     end;
   end;
@@ -4865,24 +4981,37 @@ begin
     end;
 end;
 
-function TmaxBus.AddAutoBridgeSubscription(aFamily: TmaxTopicFamily; const aParamType: PTypeInfo;
-  const aNameKey: TmaxString; const aGuidKey: TGuid; const aMethodPtr: TMethod; aDelivery: TmaxDelivery;
-  const aTarget: TObject; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
+function TmaxBus.AddAutoBridgeSubscription(aParam: TRttiParameter; aAttribute: maxSubscribeAttribute;
+  const aMethodPtr: TMethod; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
 var
   lState: ImaxSubscriptionState;
   lStateObj: TmaxSubscriptionState;
   lEntry: TmaxAutoBridgeEntry;
+  lFamily: TmaxTopicFamily;
+  lGuid: TGuid;
+  lParamType: TRttiType;
 begin
+  lParamType := aParam.ParamType;
+  lGuid := cGuidNull;
+  if aAttribute.Name <> '' then
+    lFamily := tfNamed
+  else if (lParamType is TRttiInterfaceType) and not IsEqualGUID(TRttiInterfaceType(lParamType).GUID, cGuidNull) then
+  begin
+    lGuid := TRttiInterfaceType(lParamType).GUID;
+    lFamily := tfGuid;
+  end else
+    lFamily := tfTyped;
   lStateObj := TmaxSubscriptionState.Create;
   lState := lStateObj;
   TMonitor.Enter(fAutoBridgeLock);
   try
-    lEntry := TmaxAutoBridgeEntry.Create(aFamily, fAutoBridgeNextToken, aParamType, aNameKey, aGuidKey, aMethodPtr,
-      aDelivery, lState, lStateObj, aTarget);
+    lEntry := TmaxAutoBridgeEntry.Create(lFamily, fAutoBridgeNextToken, lParamType.Handle, aAttribute.Name, lGuid,
+      aMethodPtr, aAttribute.Delivery, lState, lStateObj, TObject(aMethodPtr.Data));
     Inc(fAutoBridgeNextToken);
   finally
     TMonitor.Exit(fAutoBridgeLock);
   end;
+  lEntry.ParamFlags := aParam.Flags;
   aPending.Add(lEntry);
   Result := TmaxAutoBridgeSubscription.Create(Self, lEntry.Token, lState);
 end;
@@ -4971,6 +5100,7 @@ begin
         Continue;
       SetLength(Result, lCount + 1);
       Result[lCount].MethodPtr := lEntry.MethodPtr;
+      Result[lCount].ParamFlags := lEntry.ParamFlags;
       Result[lCount].Mode := lEntry.Mode;
       Result[lCount].State := lEntry.State;
       Result[lCount].StateObj := lEntry.StateObj;
@@ -5201,7 +5331,10 @@ begin
   aTopic.AddException(aEpoch);
   if aSub.Target.AutoRemoveOnFault and ((aError is EAccessViolation) or (aError is EInvalidPointer)) then
     aTopic.RemoveByToken(aSub.Token)
-  else if not (aRaiseMainThreadRequired and (aError is EmaxMainThreadRequired)) then
+  else if aRaiseMainThreadRequired and (aError is EmaxMainThreadRequired) and (aFailure = nil) then
+    EmaxMainThreadRequired(aError).fDetail := DispatchErrorDetail(aTopicName, Posting, aSub.Token,
+      TmaxDispatchSubscriberKind.Exact, aIndex, aError)
+  else
     AddDispatchError(DispatchErrorDetail(aTopicName, Posting, aSub.Token, TmaxDispatchSubscriberKind.Exact, aIndex,
       aError), aFailure);
 end;
@@ -5210,53 +5343,53 @@ function TmaxBus.InvokePosting<t>(const aTopicName: TmaxString; aTopic: TTypedTo
   const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRaiseMainThreadRequired: Boolean;
   var aFailure: EmaxDispatchError): Integer;
 var
-  i, lCount, lEpoch: Integer;
+  i, lCount: Integer;
   lFrame: TmaxInvocation;
   lStack: PPmaxInvocation;
   lState: TmaxSubscriptionState;
 begin
   Result := 0;
-  lEpoch := aTopic.Epoch;
   i := 0;
   lCount := Length(aSubs);
   // One stack frame serves every subscriber in turn. Threadvar access is too costly to repeat.
   lStack := TmaxSubscriptionState.InvocationStack;
   lFrame.Previous := lStack^;
+  lFrame.fPostingTopic := aTopic;
+  lFrame.fPostingEpoch := aTopic.Epoch;
   while i < lCount do
   begin
     try
       while i < lCount do
       begin
         lState := aSubs[i].StateObj;
-        if (aSubs[i].Mode <> Posting) or (aSubs[i].MailboxInternal <> nil) or not lState.TryAdmit then
+        if (aSubs[i].Mode = Posting) and (aSubs[i].MailboxInternal = nil) and lState.TryAdmit then
         begin
-          Inc(i);
-          Continue;
+          lFrame.State := lState;
+          lStack^ := @lFrame;
+          if aSubs[i].Target.IsAlive then
+          begin
+            if Assigned(gDispatchTrace) then
+              InvokeTraced<t>(aTopicName, aSubs[i].Mode, aSubs[i].Token, aSubs[i].Handler, aValue, i)
+            else
+              aSubs[i].Handler(aValue);
+            Inc(Result);
+          end else
+            aTopic.RemoveByToken(aSubs[i].Token);
+          lStack^ := lFrame.Previous;
+          lState.Retire;
         end;
-        lFrame.State := lState;
-        lStack^ := @lFrame;
-        if aSubs[i].Target.IsAlive then
-        begin
-          if Assigned(gDispatchTrace) then
-            InvokeTraced<t>(aTopicName, aSubs[i].Mode, aSubs[i].Token, aSubs[i].Handler, aValue, i)
-          else
-            aSubs[i].Handler(aValue);
-          Inc(Result);
-        end else
-          aTopic.RemoveByToken(aSubs[i].Token);
-        lStack^ := lFrame.Previous;
-        lState.Retire;
         Inc(i);
       end;
     except
       on e: Exception do
       begin
-        RecordPostingFault<t>(aTopicName, aTopic, aSubs[i], i, e, aRaiseMainThreadRequired, lEpoch, aFailure);
+        RecordPostingFault<t>(aTopicName, aTopic, aSubs[i], i, e, aRaiseMainThreadRequired, lFrame.fPostingEpoch, aFailure);
         lStack^ := lFrame.Previous;
         aSubs[i].StateObj.Retire;
         if aRaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
         begin
-          FreeAndNil(aFailure);
+          if aFailure <> nil then
+            raise aFailure;
           raise;
         end;
         Inc(i);
@@ -5285,15 +5418,16 @@ begin
       Result := lBatch.fRefused;
       MergeDispatchError(e, aDispatch.Errors, aDispatch.Details);
     end;
-    on e: Exception do
+    on e: EmaxMainThreadRequired do
     begin
-      Result := lBatch.fRefused;
-      // Never hide a handler error that came first.
-      if Result and (aDispatch.Errors = nil) then
+      if aDispatch.Errors = nil then
         raise;
+      Result := True;
+      AddDispatchError(e.fDetail, aDispatch.Errors, aDispatch.Details);
+    end;
+    on e: Exception do
       AddDispatchError(DispatchErrorDetail(aTopicName, Main, 0, TmaxDispatchSubscriberKind.Unknown, -1, e),
         aDispatch.Errors, aDispatch.Details);
-    end;
   end;
 end;
 
@@ -5733,6 +5867,7 @@ begin
   lStack := TmaxSubscriptionState.InvocationStack;
   lFrame.State := lState;
   lFrame.Previous := lStack^;
+  lFrame.fPostingTopic := nil;
   lStack^ := @lFrame;
   lRemove := not aLane.fTarget.IsAlive;
   try
@@ -5854,14 +5989,16 @@ var
       end;
   end;
 
-  function SubscriptionParameter(const aType: TRttiType; aMethod: TRttiMethod; aParam: TRttiParameter): TRttiType;
+  procedure CheckSubscriptionParameter(const aType: TRttiType; aMethod: TRttiMethod; aParam: TRttiParameter);
   var
     lFlags: TParamFlags;
   begin
-    Result := aParam.ParamType;
-    if Result = nil then
+    if aParam.ParamType = nil then
       raise EmaxInvalidSubscription.CreateFmt('Unable to resolve parameter type for %s.%s', [aType.ToString, aMethod.Name]);
     lFlags := aParam.Flags;
+    if pfArray in lFlags then
+      raise EmaxInvalidSubscription.CreateFmt('Open array parameter on %s.%s requires a separate bound',
+        [aType.ToString, aMethod.Name]);
     if (pfVar in lFlags) or (pfOut in lFlags) then
       raise EmaxInvalidSubscription.CreateFmt('Parameter of %s.%s must be passed by value or const', [aType.ToString, aMethod.Name]);
   end;
@@ -5871,7 +6008,6 @@ var
     lMethod: TRttiMethod;
     lAttrInstance: maxSubscribeAttribute;
     lParams: TArray<TRttiParameter>;
-    lParamType: TRttiType;
     lSub: ImaxSubscription;
     lMethodPtr: TMethod;
     lRegistration: TNamedRegistration;
@@ -5891,54 +6027,30 @@ var
         raise EmaxInvalidSubscription.CreateFmt('Constructor %s.%s cannot be subscribed', [aType.ToString, lMethod.Name]);
       if lMethod.IsDestructor then
         raise EmaxInvalidSubscription.CreateFmt('Destructor %s.%s cannot be subscribed', [aType.ToString, lMethod.Name]);
+      if lMethod.CallingConvention <> ccReg then
+        raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must use the default calling convention',
+          [aType.ToString, lMethod.Name]);
       if lMethod.MethodKind <> mkProcedure then
         raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must be a procedure', [aType.ToString, lMethod.Name]);
       lParams := lMethod.GetParameters;
       if Length(lParams) > 1 then
         raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have at most one parameter', [aType.ToString, lMethod.Name]);
 
-      lSub := nil;
-
-      if lAttrInstance.Name = '' then
+      if MethodIsAbstract(lMethod) then
+        raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
+      lMethodPtr.Code := lMethod.CodeAddress;
+      lMethodPtr.Data := aInstance;
+      if Length(lParams) = 0 then
       begin
-        if Length(lParams) <> 1 then
-          raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have exactly one parameter for typed topics', [aType.ToString, lMethod.Name]);
-        lParamType := SubscriptionParameter(aType, lMethod, lParams[0]);
-        if MethodIsAbstract(lMethod) then
-          raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
-        lMethodPtr.Code := lMethod.CodeAddress;
-        lMethodPtr.Data := aInstance;
-        if (lParamType is TRttiInterfaceType) and not IsEqualGUID(TRttiInterfaceType(lParamType).GUID, cGuidNull) then
-          lSub := AddAutoBridgeSubscription(tfGuid, lParamType.Handle, '', TRttiInterfaceType(lParamType).GUID,
-            lMethodPtr, lAttrInstance.Delivery, aInstance, lPending)
-        else
-          lSub := AddAutoBridgeSubscription(tfTyped, lParamType.Handle, '', cGuidNull, lMethodPtr, lAttrInstance.Delivery,
-            aInstance, lPending);
-      end
-      else
-      begin
-        if Length(lParams) = 0 then
-        begin
-          if MethodIsAbstract(lMethod) then
-            raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
-          lMethodPtr.Code := lMethod.CodeAddress;
-          lMethodPtr.Data := aInstance;
-          lSub := PrepareNamed(lAttrInstance.Name, MakeNamedAutoMethodProc(lMethodPtr),
-            lAttrInstance.Delivery, aInstance, lRegistration);
-          lSignals := lSignals + [lRegistration];
-        end
-        else
-        begin
-          if Length(lParams) <> 1 then
-            raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have zero or one parameter for named topics', [aType.ToString, lMethod.Name]);
-          lParamType := SubscriptionParameter(aType, lMethod, lParams[0]);
-          if MethodIsAbstract(lMethod) then
-            raise EmaxInvalidSubscription.CreateFmt('Method %s.%s is abstract and cannot be subscribed', [aType.ToString, lMethod.Name]);
-          lMethodPtr.Code := lMethod.CodeAddress;
-          lMethodPtr.Data := aInstance;
-          lSub := AddAutoBridgeSubscription(tfNamed, lParamType.Handle, TmaxString(lAttrInstance.Name), cGuidNull,
-            lMethodPtr, lAttrInstance.Delivery, aInstance, lPending);
-        end;
+        if lAttrInstance.Name = '' then
+          raise EmaxInvalidSubscription.CreateFmt('Method %s.%s must have exactly one parameter for typed topics',
+            [aType.ToString, lMethod.Name]);
+        lSub := PrepareNamed(lAttrInstance.Name, MakeNamedAutoMethodProc(lMethodPtr),
+          lAttrInstance.Delivery, aInstance, lRegistration);
+        lSignals := lSignals + [lRegistration];
+      end else begin
+        CheckSubscriptionParameter(aType, lMethod, lParams[0]);
+        lSub := AddAutoBridgeSubscription(lParams[0], lAttrInstance, lMethodPtr, lPending);
       end;
 
       if lSub = nil then
@@ -7231,40 +7343,43 @@ begin
 end;
 
 function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
-      out aMailboxAccepted: Boolean): Boolean;
+  out aMailboxAccepted: Boolean): Boolean;
 var
   lSubs: TArray<TTypedSubscriber<t>>;
   lEpoch: Int64;
   lOwner, lWindowUs: Integer;
+  lSchedule: Boolean;
 begin
   Result := True;
   aMailboxAccepted := False;
-  if aTopic <> nil then
+  if aTopic = nil then
+    Exit;
+  aTopic.AddPost;
+  if aTopic.HasCoalesce then
   begin
-    if aTopic.HasCoalesce then
-    begin
-      lSubs := aTopic.CacheAndSnapshot(aEvent);
-      aTopic.AddPost;
-      if (Length(lSubs) <> 0) and aTopic.AddPending(aEvent, lSubs, lEpoch, lWindowUs) then
+    lSchedule := False;
+    try
+      if aTopic.SelectPending(aEvent, nil, True, lEpoch, lWindowUs, lSchedule) then
+        Exit;
+    finally
+      if lSchedule then
         ScheduleTypedCoalesce<t>(aMetric, aTopic, lEpoch, lWindowUs);
-    end else begin
-      aTopic.AddPost;
-      if aTopic.SnapshotAndTryBeginDirectDispatch(aEvent, lSubs, lOwner) then
-      begin
-        try
-          DispatchTypedSubscribers<t>(aMetric, aTopic, lSubs, aEvent, True, Result, aMailboxAccepted);
-        except
-          on e: Exception do
-          begin
-            aTopic.DrainQueue(lOwner, e);
-            raise;
-          end;
-        end;
-        aTopic.DrainQueue(lOwner);
-      end else if Length(lSubs) <> 0 then
-        Result := QueuePayload<t>(aTopic, aMetric, aEvent, aMailboxAccepted);
     end;
   end;
+  if aTopic.SnapshotAndTryBeginDirectDispatch(aEvent, lSubs, lOwner) then
+  begin
+    try
+      DispatchTypedSubscribers<t>(aMetric, aTopic, lSubs, aEvent, True, Result, aMailboxAccepted);
+    except
+      on e: Exception do
+      begin
+        aTopic.DrainQueue(lOwner, e);
+        raise;
+      end;
+    end;
+    aTopic.DrainQueue(lOwner);
+  end else if Length(lSubs) <> 0 then
+    Result := QueuePayload<t>(aTopic, aMetric, aEvent, aMailboxAccepted);
 end;
 
 function TmaxBus.DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
@@ -7625,8 +7740,12 @@ begin
       Post<t>(aEvents[lIdx]);
     except
       on e: EmaxDispatchError do
-      begin
         MergeDispatchError(e, lErrors, lDetails);
+      on e: Exception do
+      begin
+        if lErrors = nil then
+          raise;
+        RaiseBulkFailure(e, lErrors, lDetails);
       end;
     end;
   if lErrors <> nil then
@@ -7869,7 +7988,11 @@ begin
     on e: Exception do
     begin
       if (e is EmaxMainThreadRequired) and (aDispatch.Errors = nil) then
+      begin
+        EmaxMainThreadRequired(e).fDetail := DispatchErrorDetail(aDispatch.Metric, aSub.Mode, aSub.Token,
+          aKind, aIndex, e);
         raise;
+      end;
       if aSub.MailboxInternal <> nil then
         aDispatch.Topic.AddException(aDispatch.Topic.Epoch);
       AddDispatchError(DispatchErrorDetail(aDispatch.Metric, aSub.Mode, aSub.Token, aKind, aIndex, e),
@@ -8130,8 +8253,12 @@ begin
       PostNamedOf<t>(aName, aEvents[lIdx]);
     except
       on e: EmaxDispatchError do
-      begin
         MergeDispatchError(e, lErrors, lDetails);
+      on e: Exception do
+      begin
+        if lErrors = nil then
+          raise;
+        RaiseBulkFailure(e, lErrors, lDetails);
       end;
     end;
   if lErrors <> nil then
@@ -8287,8 +8414,12 @@ begin
       PostGuidOf<t>(aEvents[lIdx]);
     except
       on e: EmaxDispatchError do
-      begin
         MergeDispatchError(e, lErrors, lDetails);
+      on e: Exception do
+      begin
+        if lErrors = nil then
+          raise;
+        RaiseBulkFailure(e, lErrors, lDetails);
       end;
     end;
   if lErrors <> nil then

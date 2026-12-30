@@ -3,11 +3,8 @@ program UISample;
 {$APPTYPE GUI}
 
 uses
-  System.Classes,
-  System.SysUtils,
-  Vcl.Controls,
-  Vcl.Forms,
-  Vcl.StdCtrls,
+  System.Classes, System.SysUtils,
+  Vcl.Controls, Vcl.Forms, Vcl.StdCtrls,
   maxLogic.EventNexus in '..\maxLogic.EventNexus.pas',
   maxLogic.EventNexus.Core in '..\maxLogic.EventNexus.Core.pas';
 
@@ -18,7 +15,7 @@ type
     fButton: TButton;
     fWorker: TThread;
     fSub: ImaxSubscription;
-    procedure StartClicked(Sender: TObject);
+    procedure StartClicked(aSender: TObject);
     procedure OnValue(const aValue: Integer);
   public
     constructor Create(aOwner: TComponent); override;
@@ -32,7 +29,7 @@ type
 
 constructor TMainForm.Create(aOwner: TComponent);
 begin
-  inherited Create(aOwner);
+  inherited CreateNew(aOwner);
   Width := 200;
   Height := 100;
   Caption := 'EventNexus UI';
@@ -57,7 +54,7 @@ begin
   inherited Destroy;
 end;
 
-procedure TMainForm.StartClicked(Sender: TObject);
+procedure TMainForm.StartClicked(aSender: TObject);
 var
   lBusObj: TmaxBus;
 begin

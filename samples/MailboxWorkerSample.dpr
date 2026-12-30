@@ -3,7 +3,7 @@ program MailboxWorkerSample;
 {$APPTYPE CONSOLE}
 
 uses
-  Classes, SysUtils, SyncObjs,
+  System.Classes, System.SyncObjs, System.SysUtils,
   maxLogic.EventNexus, maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox;
 
 type
@@ -42,8 +42,9 @@ begin
       Terminate;
     end);
   fReady.SetEvent;
+  // The caller may have to terminate us before sending a message.
   while not Terminated do
-    lMailbox.PumpOne(cMaxWaitInfinite);
+    lMailbox.PumpOne(100);
 end;
 
 var

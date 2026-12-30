@@ -73,7 +73,7 @@ Names use Foundation's `TFastCaseAwareComparer.OrdinalIgnoreCase`. Posting `ŁOD
 
 ### Registering methods with attributes
 
-For a group of methods on one object, enable method RTTI and call `AutoSubscribe(lReceiver)`. An instance procedure marked `[maxSubscribe]` takes one value or `const` parameter. The parameter type selects the route. An interface with a GUID uses the GUID route. With `[maxSubscribe('orders.ready')]`, a parameterless procedure handles the signal and a procedure with one parameter handles a named payload.
+For a group of methods on one object, enable method RTTI and call `AutoSubscribe(lReceiver)`. An instance procedure marked `[maxSubscribe]` takes one value or `const` parameter. Use the default Delphi calling convention. A dynamic array such as `TArray<Integer>` is a single payload. An open array such as `array of Integer` needs a separate bound and raises `EmaxInvalidSubscription` at registration. The parameter type selects the route. An interface with a GUID uses the GUID route. With `[maxSubscribe('orders.ready')]`, a parameterless procedure handles the signal and a procedure with one parameter handles a named payload.
 
 Calling `AutoSubscribe` again replaces the object's previous automatic registrations. An invalid signature leaves no methods registered. A sticky signal handler can call `AutoUnsubscribe(Self)` to stop the entire group during registration. Call `AutoUnsubscribe(lReceiver)` before destroying it. See [AutoSubscribeSample](samples/AutoSubscribeSample.dpr) for the RTTI directive and [receiver shutdown](#receiver-shutdown) for waitable registration.
 
@@ -204,7 +204,7 @@ Use `Post` when you don't need to know whether the bus accepted an event. `TryPo
 
 A post result describes what the bus knew when it returned. Skipping a dead or unsubscribed receiver counts as a successful no-op. One mailbox can reject an event while another accepts it. Check `DroppedTotal` for later drops.
 
-All three posting styles can raise `EmaxDispatchError` for synchronous handler failures. The thread draining a topic finishes the accepted work before reporting the errors. Inspect `Details` for the topic, delivery mode, subscriber kind, token, index and exception. `PostMany<T>`, `PostManyNamedOf<T>` and `PostManyGuidOf<T>` post in input order and combine dispatch errors at the end of the batch.
+All three posting styles can raise `EmaxDispatchError` for synchronous handler failures. The thread draining a topic finishes the accepted work before reporting the errors. Inspect `Details` for the topic, delivery mode, subscriber kind, token, index and exception. `PostMany<T>`, `PostManyNamedOf<T>` and `PostManyGuidOf<T>` post in input order and combine dispatch errors at the end of the batch. If a strict `Main` refusal follows another handler failure, the aggregate includes both. A bare `EmaxMainThreadRequired` stops a batch at that item. If earlier items failed, the bus combines those errors with the refusal.
 
 Register a callback with `maxSetAsyncErrorHandler` to observe failures from scheduled callbacks, coalesced flushes and delayed posts. If a sticky replay drains a waiting post, the hook receives that post's errors and registration returns the subscription handle. Each failed `Main` or `Background` callback reaches the hook once. When the callback runs inline, its error also reaches the poster even if the next subscriber runs later. Without a hook, the publisher can miss those failures.
 
@@ -228,13 +228,15 @@ These helpers and `maxSetQueuePresetGuid` configure the shared bus. For an isola
 
 For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueuePolicy` and call `SetPolicyFor<T>`, `SetPolicyNamed` or `SetPolicyGuidOf<T>`. An explicit policy wins. A named payload otherwise uses the name preset, then the payload type preset, then `Unspecified`. Changing a preset updates topics that still inherit it. Producers waiting for queue space recheck the new policy immediately.
 
+With `Block`, a handler that fills its own topic queue cannot wait for itself to make room. The bus drops that extra post. Use `TryPost` or `PostResult` to detect the rejection. Other threads still wait for space.
+
 ## Sticky replay and coalescing
 
 Use sticky replay when a new subscriber needs the last value accepted by the topic. A post rejected by the topic queue leaves the previous value in place. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. The replay comes before later events and does not need space in a bounded queue. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` methods get the retained signal or payload too. Payloads arrive after all methods of the object are registered. Each new registration of an object replays it again.
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 
-- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted. A zero window still defers the flush. Changing the key function or window discards pending values.
+- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted. If a key function posts again or finishes out of order, the later post still wins. A zero window still defers the flush. Changing the key function or window discards pending values.
 - **For one mailbox subscription**, pass a key function when subscribing to a payload. A newer value replaces the pending item in its original queue position. Other subscriptions and keys keep their places. An empty key gives that subscription a single slot. The [progress sample](samples/MailboxLatestWinsSample.dpr) shows the order.
 
 `Clear` removes subscriptions, pending bus work, sticky values, delayed posts and counters. It purges this bus's items from shared mailboxes and returns without waiting for running handlers. It preserves sticky settings, queue policies, presets, coalescing rules, scheduler and main-thread identity.

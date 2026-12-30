@@ -3,13 +3,9 @@ program ConsoleSample;
 {$APPTYPE CONSOLE}
 
 uses
-  SysUtils,
-  maxLogic.EventNexus,
-  maxLogic.EventNexus.Core,
-  maxLogic.EventNexus.Threading.RawThread,
-  maxLogic.EventNexus.Threading.MaxAsync,
-  maxLogic.EventNexus.Threading.TTask,
-  maxLogic.EventNexus.Threading.Adapter;
+  System.SysUtils,
+  maxLogic.EventNexus, maxLogic.EventNexus.Core, maxLogic.EventNexus.Threading.Adapter,
+  maxLogic.EventNexus.Threading.MaxAsync, maxLogic.EventNexus.Threading.RawThread, maxLogic.EventNexus.Threading.TTask;
 
 type
   ITextMsg = interface
@@ -72,7 +68,7 @@ procedure ConfigureScheduler;
 begin
   if ParamCount = 0 then
   begin
-    Writeln('Scheduler: default raw-thread');
+    Writeln('Scheduler: default maxAsync');
     Exit;
   end;
   lSchedulerArg := LowerCase(ParamStr(1));
@@ -80,20 +76,18 @@ begin
   begin
     maxSetAsyncScheduler(TmaxRawThreadScheduler.Create);
     Writeln('Scheduler: raw-thread');
-  end
-  else if lSchedulerArg = 'maxasync' then
+  end else if lSchedulerArg = 'maxasync' then
   begin
     maxSetAsyncScheduler(CreateMaxAsyncScheduler);
     Writeln('Scheduler: maxAsync');
-  end
-  else if lSchedulerArg = 'ttask' then
+  end else if lSchedulerArg = 'ttask' then
   begin
     maxSetAsyncScheduler(CreateTTaskScheduler);
     Writeln('Scheduler: TTask');
   end
   else
     Writeln('Unknown scheduler "', lSchedulerArg,
-      '". Options: raw | maxasync | ttask. Using default raw-thread.');
+      '". Options: raw | maxasync | ttask. Using default maxAsync.');
 end;
 
   begin

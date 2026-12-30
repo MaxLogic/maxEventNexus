@@ -13,13 +13,13 @@ Each link below opens the program source. To build a different sample, substitut
 ## Subscriptions and scheduling
 
 - [AutoSubscribeSample](AutoSubscribeSample.dpr) handles the same integer through `[maxSubscribe]`. It enables method RTTI so `AutoSubscribe` can find the handler.
-- [ConsoleSample](ConsoleSample.dpr) posts typed values, named signals and GUID-bearing interfaces. Pass `raw`, `maxasync` or `ttask` to select a scheduler explicitly. With no argument, the sample prints `default raw-thread` but leaves the bus on its maxAsync default.
+- [ConsoleSample](ConsoleSample.dpr) posts typed values, named signals and GUID-bearing interfaces. Pass `raw`, `maxasync` or `ttask` to select a scheduler explicitly. With no argument, the sample uses the default maxAsync scheduler.
 - [UISample](UISample.dpr) updates a VCL label from a worker using `Main` delivery. [UISampleConsole](UISampleConsole.dpr) coalesces a stream of integers without a form. The [console fallback policy](../README.md#delivery-modes-and-main-thread-policy) applies there.
 - [CronSample](CronSample.dpr) posts an interval and a cron signal to an isolated bus. It triggers the daily job with `RunNow` so you can test it without waiting until 02:00. We tested with maxCron 2.3 at `9f71611`. The project looks for `maxCron.pas` in `..\..\maxCron\maxCron` relative to the project file. Set `MaxCronRoot` to override it. See [recurring posts](../README.md#recurring-posts-with-maxcron).
 
 ## Mailboxes
 
-[MailboxWorkerSample](MailboxWorkerSample.dpr) creates a mailbox on the receiving thread and waits with `PumpOne(cMaxWaitInfinite)`. Use `PumpOne(100)` if the receiver needs to check a stop flag every 100 ms while idle. Use `PumpAll` if an existing loop decides when to drain the queue.
+[MailboxWorkerSample](MailboxWorkerSample.dpr) creates a mailbox on the receiving thread and calls `PumpOne(100)` so the worker can notice termination even when the caller exits before posting. Use `PumpOne(cMaxWaitInfinite)` when a message or `Close` will always wake the receiver. Use `PumpAll` if an existing loop decides when to drain the queue.
 
 [MailboxWorkerIntegrationSample](MailboxWorkerIntegrationSample.dpr) adds a return path. The worker receives `worker.job` commands, sends typed progress and results to the caller's mailbox, then exits on `worker.stop`.
 

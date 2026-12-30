@@ -15,6 +15,11 @@ type
     procedure RunSticky(const aScheduler: IEventNexusScheduler; const aTest: TProc<TmaxBus, THeldScheduler>);
     procedure JoinBusyTopic(const aCountFaults: TFunc<Integer>);
   published
+    procedure ReferenceParameterReceivesItsValue;
+    procedure ValueAndConstRecordsReceiveTheirFields;
+    procedure OpenArrayIsNotAnInteger;
+    procedure DynamicArrayKeepsItsLength;
+    procedure NonDefaultCallingConventionIsRejected;
     procedure EveryTopicFamilyReplays;
     procedure SignalReplayCanLeaveTheGroup;
     procedure InvalidRegistrationLeavesNoSignal;
@@ -639,6 +644,156 @@ begin
       end;
       CheckEquals(0, lBad, 'A joining receiver got an event twice, missed one or got it out of order');
     end);
+end;
+
+type
+  TOpenReceiver = class
+  public
+    [maxSubscribe]
+    procedure Receive(const aValues: array of Integer);
+  end;
+
+  TDynamicReceiver = class
+  public
+    Count: Integer;
+    [maxSubscribe]
+    procedure Receive(const aValues: TArray<Integer>);
+  end;
+
+  TConventionReceiver = class
+  public
+    [maxSubscribe]
+    procedure Receive(const aValue: Integer); stdcall;
+  end;
+
+procedure TOpenReceiver.Receive(const aValues: array of Integer);
+begin
+  raise Exception.Create('An open array needs a separate bound');
+end;
+
+procedure TDynamicReceiver.Receive(const aValues: TArray<Integer>);
+begin
+  Count := Length(aValues);
+end;
+
+procedure TConventionReceiver.Receive(const aValue: Integer);
+begin
+  raise Exception.Create('The dispatcher cannot call this convention');
+end;
+
+function RejectsSignature(aReceiver: TObject): Boolean;
+begin
+  try
+    try
+      AutoSubscribe(aReceiver);
+      Result := False;
+    except
+      on EmaxInvalidSubscription do
+        Result := True;
+    end;
+  finally
+    AutoUnsubscribe(aReceiver);
+    aReceiver.Free;
+  end;
+end;
+
+procedure TTestAutoReplay.OpenArrayIsNotAnInteger;
+begin
+  Check(RejectsSignature(TOpenReceiver.Create), 'An open array was registered as its element type');
+end;
+
+procedure TTestAutoReplay.NonDefaultCallingConventionIsRejected;
+begin
+  Check(RejectsSignature(TConventionReceiver.Create), 'The call would use the wrong convention on Win32');
+end;
+
+procedure TTestAutoReplay.DynamicArrayKeepsItsLength;
+var
+  lReceiver: TDynamicReceiver;
+begin
+  lReceiver := TDynamicReceiver.Create;
+  try
+    AutoSubscribe(lReceiver);
+    maxBusObj.Post<TArray<Integer>>([17, 18]);
+    CheckEquals(2, lReceiver.Count);
+  finally
+    AutoUnsubscribe(lReceiver);
+    lReceiver.Free;
+  end;
+end;
+
+type
+  TReferenceReceiver = class
+  public
+    Seen: Integer;
+    [maxSubscribe]
+    procedure Receive(const [ref] aValue: Integer);
+  end;
+
+  TPairEvent = record
+    X, Y: Integer;
+  end;
+
+  TPairReceiver = class
+  public
+    ByValue, ByConst: TPairEvent;
+    [maxSubscribe]
+    procedure ReceiveValue(aPair: TPairEvent);
+    [maxSubscribe]
+    procedure ReceiveConst(const aPair: TPairEvent);
+  end;
+
+procedure TReferenceReceiver.Receive(const [ref] aValue: Integer);
+begin
+  // A mismatched method pointer would pass the integer itself as an address.
+  if NativeUInt(@aValue) <> 37 then
+    Seen := aValue;
+end;
+
+procedure TPairReceiver.ReceiveValue(aPair: TPairEvent);
+begin
+  ByValue := aPair;
+end;
+
+procedure TPairReceiver.ReceiveConst(const aPair: TPairEvent);
+begin
+  ByConst := aPair;
+end;
+
+procedure TTestAutoReplay.ReferenceParameterReceivesItsValue;
+var
+  lReceiver: TReferenceReceiver;
+begin
+  lReceiver := TReferenceReceiver.Create;
+  try
+    AutoSubscribe(lReceiver);
+    maxBusObj.Post<Integer>(37);
+    CheckEquals(37, lReceiver.Seen);
+  finally
+    AutoUnsubscribe(lReceiver);
+    lReceiver.Free;
+  end;
+end;
+
+procedure TTestAutoReplay.ValueAndConstRecordsReceiveTheirFields;
+var
+  lPair: TPairEvent;
+  lReceiver: TPairReceiver;
+begin
+  lPair.X := 17;
+  lPair.Y := 18;
+  lReceiver := TPairReceiver.Create;
+  try
+    AutoSubscribe(lReceiver);
+    maxBusObj.Post<TPairEvent>(lPair);
+    CheckEquals(17, lReceiver.ByValue.X);
+    CheckEquals(18, lReceiver.ByValue.Y);
+    CheckEquals(17, lReceiver.ByConst.X);
+    CheckEquals(18, lReceiver.ByConst.Y);
+  finally
+    AutoUnsubscribe(lReceiver);
+    lReceiver.Free;
+  end;
 end;
 
 initialization

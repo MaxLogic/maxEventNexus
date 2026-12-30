@@ -11,7 +11,14 @@ uses
 type
   [TestFixture]
   TTestDrainRecovery = class(TmaxTestCase)
+  private
+    procedure CheckOwnerAdmission(aChangeLimit: Boolean);
+    procedure CheckMixedFailure(const aPost: TProc; aIndex: Integer);
   published
+    procedure OwnerCannotWaitForItsOwnQueue;
+    procedure DirectOwnerCannotBlockAfterPolicyChange;
+    procedure NestedRefusalKeepsPostingErrors;
+    procedure BulkRefusalKeepsEarlierElement;
     procedure ReentrantFailureDrainsAcceptedWork;
     procedure BlockedProducerRecovers;
     procedure RemovingLimitWakesBlockedProducer;
@@ -275,6 +282,183 @@ begin
     CheckEquals(2, lErrors);
   finally
     lSub.Unsubscribe;
+  end;
+end;
+
+procedure TTestDrainRecovery.CheckMixedFailure(const aPost: TProc; aIndex: Integer);
+var
+  lDetails: TArray<TmaxDispatchErrorDetail>;
+  lPrevious: TmaxMainThreadPolicy;
+begin
+  lPrevious := gMainThreadPolicy;
+  maxSetMainThreadPolicy(TmaxMainThreadPolicy.Strict);
+  try
+    RunTestWorker(
+      procedure
+      begin
+        try
+          aPost();
+        except
+          on e: EmaxDispatchError do
+            lDetails := e.Details;
+          on EmaxMainThreadRequired do
+            lDetails := nil;
+        end;
+      end);
+    CheckEquals(2, Length(lDetails), 'A strict refusal discarded the first handler error');
+    CheckEquals('first', lDetails[0].ExceptionMessage);
+    CheckEquals('EmaxMainThreadRequired', lDetails[1].ExceptionClassName);
+    CheckEquals(lDetails[0].Topic, lDetails[1].Topic);
+    Check(lDetails[1].Delivery = TmaxDelivery.Posting);
+    Check(lDetails[1].SubscriberKind = TmaxDispatchSubscriberKind.Exact);
+    Check(lDetails[1].SubscriberToken <> 0);
+    CheckEquals(aIndex, lDetails[1].SubscriberIndex);
+  finally
+    maxSetMainThreadPolicy(lPrevious);
+  end;
+end;
+
+function StrictBus(out aMain: ImaxSubscription): ImaxBus;
+begin
+  Result := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  aMain := Result.SubscribeNamed('ui',
+    procedure
+    begin
+      raise Exception.Create('Refused handler ran');
+    end, TmaxDelivery.Main);
+end;
+
+procedure TTestDrainRecovery.NestedRefusalKeepsPostingErrors;
+var
+  lBus: ImaxBus;
+  lMain, lFirst, lSecond: ImaxSubscription;
+begin
+  lBus := StrictBus(lMain);
+  try
+    lFirst := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        raise EConvertError.Create('first');
+      end);
+    lSecond := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lBus.PostNamed('ui');
+      end);
+    CheckMixedFailure(
+      procedure
+      begin
+        maxBusObj(lBus).Post<Integer>(1);
+      end, 1);
+    Check(lMain.IsActive and lFirst.IsActive and lSecond.IsActive);
+  finally
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestDrainRecovery.BulkRefusalKeepsEarlierElement;
+var
+  lBus: ImaxBus;
+  lHandler: TmaxProcOf<Integer>;
+  lMain, lTyped, lNamed, lGuid: ImaxSubscription;
+begin
+  lBus := StrictBus(lMain);
+  try
+    lHandler :=
+      procedure(const aValue: Integer)
+      begin
+        if aValue = 1 then
+          raise EConvertError.Create('first');
+        lBus.PostNamed('ui');
+      end;
+    lTyped := maxBusObj(lBus).Subscribe<Integer>(lHandler);
+    lNamed := maxBusObj(lBus).SubscribeNamedOf<Integer>('many', lHandler);
+    lGuid := maxBusObj(lBus).SubscribeGuidOf<IIntEvent>(
+      procedure(const aValue: IIntEvent)
+      begin
+        lHandler(aValue.GetValue);
+      end);
+    CheckMixedFailure(
+      procedure
+      begin
+        maxBusObj(lBus).PostMany<Integer>([1, 2]);
+      end, 0);
+    CheckMixedFailure(
+      procedure
+      begin
+        maxBusObj(lBus).PostManyNamedOf<Integer>('many', [1, 2]);
+      end, 0);
+    CheckMixedFailure(
+      procedure
+      begin
+        maxBusObj(lBus).PostManyGuidOf<IIntEvent>([IIntEvent(TIntEvent.Create(1)), IIntEvent(TIntEvent.Create(2))]);
+      end, 0);
+    Check(lMain.IsActive and lTyped.IsActive and lNamed.IsActive and lGuid.IsActive);
+  finally
+    lBus.Clear;
+    lHandler := nil;
+  end;
+end;
+
+procedure TTestDrainRecovery.OwnerCannotWaitForItsOwnQueue;
+begin
+  CheckOwnerAdmission(False);
+end;
+
+procedure TTestDrainRecovery.DirectOwnerCannotBlockAfterPolicyChange;
+begin
+  CheckOwnerAdmission(True);
+end;
+
+procedure TTestDrainRecovery.CheckOwnerAdmission(aChangeLimit: Boolean);
+var
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lOrder: Integer;
+  lSub: ImaxSubscription;
+  lThread: TThread;
+  lAccepted: Boolean;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  if not aChangeLimit then
+    maxBusObj(lBus).SetPolicyFor<Integer>(SingleSlotBlockPolicy);
+  lGate := TTestGate.Create;
+  lOrder := 0;
+  lAccepted := True;
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lOrder := lOrder * 10 + aValue;
+      if aValue = 1 then
+      begin
+        if aChangeLimit then
+          maxBusObj(lBus).SetPolicyFor<Integer>(SingleSlotBlockPolicy);
+        maxBusObj(lBus).Post<Integer>(2);
+        lGate.Started.SetEvent;
+        lAccepted := maxBusObj(lBus).TryPost<Integer>(3);
+      end;
+    end);
+  lThread := NewTestWorker(
+    procedure
+    begin
+      maxBusObj(lBus).Post<Integer>(1);
+      lGate.Done.SetEvent;
+    end);
+  try
+    lThread.Start;
+    Check(lGate.Started.WaitFor(5000) = wrSignaled);
+    Check(lGate.Done.WaitFor(2000) = wrSignaled, 'The topic owner waited for itself to drain');
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    Check(not lAccepted);
+    CheckEquals(12, lOrder);
+    CheckEquals(1, maxBusObj(lBus).GetStatsFor<Integer>.DroppedTotal);
+    Check(lSub.IsActive);
+  finally
+    maxBusObj(lBus).SetPolicyFor<Integer>(Default(TmaxQueuePolicy));
+    lThread.Free;
+    lBus.Clear;
+    lGate.Free;
   end;
 end;
 

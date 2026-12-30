@@ -346,7 +346,10 @@ begin
         except
           on e: EmaxDispatchError do
             if (Length(e.Details) = 2) and (e.Details[0].ExceptionMessage = 'manual') and
-              (e.Details[1].ExceptionClassName = 'EmaxMainThreadRequired') then
+              (e.Details[1].ExceptionClassName = 'EmaxMainThreadRequired') and
+              (e.Details[1].Delivery = TmaxDelivery.Main) and (e.Details[1].SubscriberToken <> 0) and
+              (e.Details[1].SubscriberKind = TmaxDispatchSubscriberKind.Exact) and
+              (e.Details[1].SubscriberIndex = 1) then
               lErrors := e.Inner.Count;
         end;
       end);
