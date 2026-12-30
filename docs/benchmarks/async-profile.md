@@ -1,6 +1,6 @@
 # Why async delivery slowed down on a single busy topic
 
-This profile describes the version that scheduled every callback separately. Async bursts now run on one worker per topic. See the [current results](dispatch-cost.md).
+This profile describes the version that scheduled every callback separately. Async bursts now run on a few shared workers. See the [current results](dispatch-cost.md).
 
 We pinned the Win64 process to eight logical CPUs, but Delphi still reported 64 processors. The old private TTask pool started 64 workers on those eight CPUs. Starting with two reduced median p95 delivery latency by **34%** in both subscription modes. For 2,000 posts to four subscribers, weak went from 80.4 to 53.0 ms and strong from 88.5 to 58.0 ms. The [earlier comparison](framework-comparison-current.md) measured 87.7 and 91.6 ms on the old pool. Both are within the ranges we saw when we repeated it. We did not test an unpinned process or a host with only eight logical CPUs.
 
