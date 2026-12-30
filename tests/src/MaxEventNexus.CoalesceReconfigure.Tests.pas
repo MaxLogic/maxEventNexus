@@ -16,6 +16,8 @@ type
     procedure CheckBlockedFlush(aChange: Boolean);
     procedure CheckChange(aNewSelector, aReverse: Boolean);
   published
+    procedure WaitingProducerUsesNewWindow;
+    procedure RemovedWindowReportsInlineDelivery;
     procedure ChangeCancelsBlockedTimer;
     procedure BlockedTimerRearmsForLaterPosts;
     procedure LaterWindowCannotPassEarlierBatch;
@@ -475,6 +477,111 @@ end;
 procedure TTestCoalesceReconfigure.BlockedTimerRearmsForLaterPosts;
 begin
   CheckBlockedFlush(False);
+end;
+
+function NewWindowPoster(const aBus: ImaxBus; aGate: TTestGate): TThread;
+begin
+  Result := NewTestWorker(
+    procedure
+    begin
+      aGate.Started.SetEvent;
+      try
+        if maxBusObj(aBus).PostResult<Integer>(3) <> TmaxPostResult.Coalesced then
+          raise Exception.Create('PostResult missed the window used for delivery');
+      finally
+        aGate.Done.SetEvent;
+      end;
+    end);
+end;
+
+procedure TTestCoalesceReconfigure.WaitingProducerUsesNewWindow;
+var
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lHeld: THeldScheduler;
+  lFirst, lJoiner: ImaxSubscription;
+  lOrder: string;
+  lThread: TThread;
+begin
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  maxBusObj(lBus).SetPolicyFor<Integer>(SingleSlotBlockPolicy);
+  lGate := TTestGate.Create;
+  lThread := NewWindowPoster(lBus, lGate);
+  try
+    lFirst := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      var
+        lTopic: TmaxTopicBase;
+      begin
+        lOrder := lOrder + IntToStr(aValue);
+        if aValue <> 1 then
+          Exit;
+        maxBusObj(lBus).Post<Integer>(2);
+        lThread.Start;
+        Check(lGate.Started.WaitFor(15000) = wrSignaled);
+        Check(lGate.Done.WaitFor(50) = wrTimeout);
+        lTopic := IntegerTopic(lBus);
+        TMonitor.Enter(lTopic);
+        try
+          maxBusObj(lBus).EnableCoalesceOf<Integer>(KeyByValue);
+          lJoiner := maxBusObj(lBus).Subscribe<Integer>(
+            procedure(const aLater: Integer)
+            begin
+              lOrder := lOrder + 'j' + IntToStr(aLater);
+            end);
+        finally
+          TMonitor.Exit(lTopic);
+        end;
+      end);
+    maxBusObj(lBus).Post<Integer>(1);
+    Check(lGate.Done.WaitFor(5000) = wrSignaled);
+    lThread.WaitFor;
+    CheckEquals('12', lOrder, 'The waiting post bypassed the window');
+    Check(lThread.FatalException = nil, 'PostResult missed the window used for delivery');
+    lHeld.Drain;
+    CheckEquals('123j3', lOrder);
+    Check(lFirst.IsActive and lJoiner.IsActive);
+  finally
+    lBus.Clear;
+    lThread.Free;
+    lGate.Free;
+  end;
+end;
+
+procedure TTestCoalesceReconfigure.RemovedWindowReportsInlineDelivery;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lHits: Integer;
+  lResult: TmaxPostResult;
+  lSub: ImaxSubscription;
+begin
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lHits := 0;
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+    end);
+  maxBusObj(lBus).EnableCoalesceOf<Integer>(KeyByValue);
+  // The first sample runs after the post starts, before it takes its receiver snapshot.
+  maxSetMetricCallback(
+    procedure(const aName: string; const aStats: TmaxTopicStats)
+    begin
+      maxBusObj(lBus).EnableCoalesceOf<Integer>(nil);
+    end);
+  try
+    lResult := maxBusObj(lBus).PostResult<Integer>(1);
+    CheckEquals(1, lHits);
+    CheckEquals(0, lHeld.Queue.Count);
+    Check(lResult = TmaxPostResult.DispatchedInline, 'An inline delivery was reported as coalesced');
+    Check(lSub.IsActive);
+  finally
+    maxSetMetricCallback(nil);
+    lBus.Clear;
+  end;
 end;
 
 initialization

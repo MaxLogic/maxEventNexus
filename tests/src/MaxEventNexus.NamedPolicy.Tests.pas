@@ -3,7 +3,7 @@ unit MaxEventNexus.NamedPolicy.Tests;
 interface
 
 uses
-  System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
+  System.Classes, System.Diagnostics, System.Generics.Collections, System.Rtti, System.SyncObjs, System.SysUtils,
   DUnitX.TestFramework,
   maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.Adapter,
   maxLogic.EventNexus.Threading.RawThread, MaxEventNexus.Main.Tests, MaxEventNexus.Testing;
@@ -16,6 +16,7 @@ type
   published
     procedure FirstCreationUsesCurrentPolicy;
     procedure ClearKeepsExplicitPolicy;
+    procedure ConcurrentPresetsHonorNamePriority;
   end;
 
 implementation
@@ -76,6 +77,56 @@ begin
   maxBusObj(lBus).SetQueuePresetForType(TypeInfo(Integer), TmaxQueuePreset.Action);
   lBus.Clear;
   CheckAdmission(lBus);
+end;
+
+procedure TTestNamedPolicy.ConcurrentPresetsHonorNamePriority;
+var
+  lBus: ImaxBus;
+  lContext: TRttiContext;
+  lLock: TObject;
+  lWatch: TStopwatch;
+  lSub: ImaxSubscription;
+  lThread: TThread;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lSub := maxBusObj(lBus).SubscribeNamedOf<Integer>('Route',
+    procedure(const aValue: Integer)
+    begin
+    end);
+  lContext := TRttiContext.Create;
+  try
+    lLock := lContext.GetType(TmaxBus).GetField('fTypedLock').GetValue(maxBusObj(lBus)).AsObject;
+  finally
+    lContext.Free;
+  end;
+  lThread := NewTestWorker(
+    procedure
+    begin
+      maxBusObj(lBus).SetQueuePresetForType(TypeInfo(Integer), TmaxQueuePreset.State);
+    end);
+  try
+    // Pause propagation after the type preset is visible but before it reaches Route.
+    TMonitor.Enter(lLock);
+    try
+      lThread.Start;
+      lWatch := TStopwatch.StartNew;
+      while maxBusObj(lBus).GetPolicyFor<Integer>.MaxDepth <> 256 do
+      begin
+        Check(lWatch.ElapsedMilliseconds < 15000, 'Type preset was not published');
+        TThread.Sleep(1);
+      end;
+      maxBusObj(lBus).SetQueuePresetNamed('ROUTE', TmaxQueuePreset.ControlPlane);
+    finally
+      TMonitor.Exit(lLock);
+    end;
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    Check(lSub.IsActive);
+    CheckAdmission(lBus);
+  finally
+    lThread.Free;
+    lBus.Clear;
+  end;
 end;
 
 initialization

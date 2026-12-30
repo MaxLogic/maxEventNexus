@@ -34,6 +34,8 @@ type
   [TestFixture]
   TTestDeferredReset = class(TmaxTestCase)
   published
+    procedure ReplayDrainReportsMainOnce;
+    procedure ScheduledFailuresArriveOnce;
     procedure LastOwnerStopsAnotherTopic;
     procedure BackgroundErrorsArriveOnce;
     procedure BusReleaseStopsBackgroundBacklog;
@@ -494,6 +496,96 @@ begin
   lHeld.Drain;
   CheckEquals(1, lHits, 'The first callback became the owner of the second');
   Check(not lFirst.IsActive and not lSecond.IsActive);
+end;
+
+procedure TTestDeferredReset.ScheduledFailuresArriveOnce;
+var
+  lBus: ImaxBus;
+  lErrors: string;
+  lHeld: THeldScheduler;
+  lNamed, lPosting, lTyped: ImaxSubscription;
+begin
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lTyped := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EConvertError.Create('typed' + IntToStr(aValue));
+    end, TmaxDelivery.Background);
+  lNamed := lBus.SubscribeNamed('delayed',
+    procedure
+    begin
+      raise EAbort.Create('named');
+    end, TmaxDelivery.Background);
+  lPosting := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      if aValue = 2 then
+        raise EAbort.Create('posting');
+    end);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    var
+      lDetail: TmaxDispatchErrorDetail;
+    begin
+      if aError is EmaxDispatchError then
+      begin
+        for lDetail in EmaxDispatchError(aError).Details do
+          lErrors := lErrors + 'aggregate-' + lDetail.ExceptionMessage + '/';
+      end else
+        lErrors := lErrors + aError.Message + '/';
+    end);
+  try
+    maxBusObj(lBus).PostDelayed<Integer>(1, 1);
+    lBus.PostDelayedNamed('delayed', 1);
+    RunTestWorker(lHeld.Drain);
+    maxBusObj(lBus).EnableCoalesceOf<Integer>(
+      function(const aValue: Integer): string
+      begin
+        Result := '';
+      end, 1000);
+    maxBusObj(lBus).Post<Integer>(2);
+    RunTestWorker(lHeld.Drain);
+    CheckEquals('typed1/named/typed2/aggregate-posting/', lErrors);
+    CheckEquals(4, maxBusObj(lBus).GetTotals.ExceptionsTotal);
+    Check(lNamed.IsActive and lPosting.IsActive and lTyped.IsActive);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+end;
+
+procedure TTestDeferredReset.ReplayDrainReportsMainOnce;
+var
+  lBus: ImaxBus;
+  lErrors: string;
+  lFirst, lJoiner: ImaxSubscription;
+begin
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      if aValue = 2 then
+        raise EConvertError.Create('main');
+    end, TmaxDelivery.Main);
+  maxBusObj(lBus).Post<Integer>(1);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      lErrors := lErrors + aError.Message + '/';
+    end);
+  try
+    lJoiner := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        if aValue = 1 then
+          maxBusObj(lBus).Post<Integer>(2);
+      end);
+    CheckEquals('main/', lErrors);
+    Check(lFirst.IsActive and lJoiner.IsActive);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
 end;
 
 initialization

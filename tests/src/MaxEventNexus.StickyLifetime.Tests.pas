@@ -13,6 +13,7 @@ type
   [TestFixture]
   TTestStickyLifetime = class(TmaxTestCase)
   published
+    procedure ClearedReceiverDoesNotCountAsDropped;
     procedure WildcardUnsubscribeReleasesCapture;
     procedure NamedUnsubscribeReleasesCapture;
     procedure SelectorFailurePreservesOtherReceivers;
@@ -969,6 +970,71 @@ begin
     CheckEquals(1, lReleased, 'The wildcard list kept a detached handler until the next post');
   finally
     lBus.Clear;
+  end;
+end;
+
+procedure RetainBarrier(const aBus: ImaxBus; const aOnRelease: TmaxProc);
+var
+  lItem: TTracked;
+  lValue: IIntEvent;
+begin
+  maxBusObj(aBus).EnableStickyNamed('barrier', True);
+  lItem := TTracked.Create(1);
+  lValue := lItem;
+  lItem.OnRelease := aOnRelease;
+  maxBusObj(aBus).PostNamedOf<IIntEvent>('barrier', lValue);
+end;
+
+procedure TTestStickyLifetime.ClearedReceiverDoesNotCountAsDropped;
+var
+  lBus: ImaxBus;
+  lCompleted: Boolean;
+  lFirst, lSecond: ImaxSubscription;
+  lGate: TTestGate;
+  lMailbox: ImaxMailbox;
+  lThread: TThread;
+begin
+  lCompleted := False;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  lMailbox := TmaxMailbox.Create;
+  lGate := TTestGate.Create;
+  lThread := NewTestWorker(
+    procedure
+    begin
+      maxBusObj(lBus).Post<Integer>(1);
+      lGate.Done.SetEvent;
+    end);
+  try
+    // Clear releases this sticky value after resetting the integer topic.
+    RetainBarrier(lBus,
+      procedure
+      begin
+        lGate.Release.SetEvent;
+        lCompleted := lGate.Done.WaitFor(5000) = wrSignaled;
+      end);
+    lFirst := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lGate.Started.SetEvent;
+        Check(lGate.Release.WaitFor(15000) = wrSignaled);
+      end);
+    lSecond := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+      procedure(const aValue: Integer)
+      begin
+        raise Exception.Create('Cleared receiver ran');
+      end);
+    lThread.Start;
+    Check(lGate.Started.WaitFor(5000) = wrSignaled);
+    lBus.Clear;
+    Check(lCompleted, 'The post must finish while Clear releases the retained value');
+    Check(not (lFirst.IsActive or lSecond.IsActive));
+    CheckEquals(0, lMailbox.PendingCount);
+    CheckEquals(0, maxBusObj(lBus).GetStatsFor<Integer>.DroppedTotal);
+  finally
+    lGate.Release.SetEvent;
+    lThread.Free;
+    lBus.Clear;
+    lGate.Free;
   end;
 end;
 

@@ -3,8 +3,10 @@
 ## [Unreleased]
 
 ### Changed
+- Keep a post when settings change and a competing handler fails. Prevent a newly registered callback from blocking on its own queue. (NEXUS-1212)
+- Apply the current name and type presets to existing topics. A waiting producer uses the coalescing window in effect when the topic accepts its event. Report the actual delivery path in `PostResult`. (NEXUS-1212)
 - Preserve post order across overlapping coalescing windows and key functions. Cancel waiting timers when the selector or window changes. (NEXUS-1212)
-- Release cleared mailbox producers without evicting unrelated work. Apply sticky and coalescing settings to the same subscriber snapshot. (NEXUS-1212)
+- Release cleared mailbox producers without evicting unrelated work or counting cancelled deliveries as drops. Apply sticky and coalescing settings to the same subscriber snapshot. (NEXUS-1212)
 - Count successful deliveries even when a later callback is refused under strict main-thread policy. (NEXUS-1212)
 - Keep the latest coalesced post per key. A full `Block` topic rejects a recursive post that would wait for its own handler to finish. (NEXUS-1212)
 - Honor automatic receivers' parameter passing modes, including `const [ref]`. Reject open arrays and nondefault calling conventions at registration. (NEXUS-1212)
@@ -12,7 +14,7 @@
 - Start the VCL sample without a form resource and stop its producer promptly on close. Report the correct default scheduler and let both mailbox worker samples exit if the caller stops early. (NEXUS-1212)
 - Wake waiting producers when queue limits change. A rejected post no longer replaces the retained sticky value. Skipping a dead receiver no longer reports a dropped post. (NEXUS-1212)
 - Keep the subscription handle when a sticky replay drains a failing post. Validate automatic subscriptions together and let a replay unsubscribe the whole group. (NEXUS-1212)
-- Report each background failure once to the error hook. Keep earlier inline failures when a later delivery moves to another thread or strict main-thread policy refuses it. (NEXUS-1212)
+- Report each failed `Main` or `Background` callback once to the error hook, including during delayed posts, coalesced flushes and sticky replay. Keep earlier inline failures when a later delivery moves to another thread or strict main-thread policy refuses it. (NEXUS-1212)
 - Skip cancelled mailbox entries when pumping. Release discarded events outside queue locks and keep `Clear` from using a mailbox during destruction. (NEXUS-1212)
 - Stop queued callbacks when an isolated bus loses its last owner, release detached exact and wildcard signal handlers and restore weak receiver cleanup at shutdown. (NEXUS-1212)
 - Let any number of events wait for a slow `Main` or `Background` handler. A few thousand waiting events could overflow the stack, which crashed the process or stopped `Main` and `Background` delivery of that topic for good. (NEXUS-1211)

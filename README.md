@@ -226,7 +226,7 @@ maxSetQueuePresetForType(TypeInfo(TOrderPlaced), TmaxQueuePreset.Action);
 
 These helpers and `maxSetQueuePresetGuid` configure the shared bus. For an isolated bus, call the corresponding `SetQueuePreset*` methods on its `TmaxBus`.
 
-For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueuePolicy` and call `SetPolicyFor<T>`, `SetPolicyNamed` or `SetPolicyGuidOf<T>`. An explicit policy wins. A named payload otherwise uses the name preset, then the payload type preset, then `Unspecified`. Changing a preset updates topics that still inherit it. Producers waiting for queue space recheck the new policy immediately.
+For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueuePolicy` and call `SetPolicyFor<T>`, `SetPolicyNamed` or `SetPolicyGuidOf<T>`. An explicit policy wins. A named payload otherwise uses the name preset, then the payload type preset, then `Unspecified`. Changing a preset updates topics that still inherit it. A name preset keeps priority even when another thread updates the type preset at the same time. Producers waiting for queue space recheck the new policy immediately.
 
 With `Block`, a handler that fills its own topic queue cannot wait for itself to make room. The bus drops that extra post. Use `TryPost` or `PostResult` to detect the rejection. Other threads still wait for space.
 
@@ -236,7 +236,7 @@ Use sticky replay when a new subscriber needs the last value accepted by the top
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 
-- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted, even across overlapping windows. If a key function posts again or finishes out of order, the later post still wins. A zero window still defers the flush. Changing the key function or window discards pending values.
+- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted, even across overlapping windows. If a key function posts again or finishes out of order, the later post still wins. A zero window still defers the flush. Changing the key function or window discards pending values. An event still waiting for queue space uses the window in effect when the topic accepts it. If the event enters that window, `PostResult` returns `Coalesced`.
 - **For one mailbox subscription**, pass a key function when subscribing to a payload. A newer value replaces the pending item in its original queue position. Other subscriptions and keys keep their places. An empty key gives that subscription a single slot. The [progress sample](samples/MailboxLatestWinsSample.dpr) shows the order.
 
 `Clear` removes subscriptions, pending bus work, sticky values, delayed posts and counters. It purges this bus's items from shared mailboxes and wakes producers waiting to deliver them. A cleared post cannot evict other work when its key function returns. Running handlers can still finish. It preserves sticky settings, queue policies, presets, coalescing rules, scheduler and main-thread identity.

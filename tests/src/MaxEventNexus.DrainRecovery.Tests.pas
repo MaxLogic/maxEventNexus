@@ -12,9 +12,13 @@ type
   [TestFixture]
   TTestDrainRecovery = class(TmaxTestCase)
   private
+    procedure ChurnBackground(const aBus: ImaxBus; const aHandler: TmaxProcOf<Integer>;
+      aThread: TThread; aGate: TTestGate);
     procedure CheckOwnerAdmission(aChangeLimit: Boolean);
     procedure CheckMixedFailure(const aPost: TProc; aIndex: Integer);
   published
+    procedure ChangingStickyCannotLoseAPostBehindAnError;
+    procedure JoiningBackgroundHandlerCanPostAgain;
     procedure RefusalCountsCompletedSubscribers;
     procedure OwnerCannotWaitForItsOwnQueue;
     procedure DirectOwnerCannotBlockAfterPolicyChange;
@@ -518,6 +522,154 @@ begin
   finally
     maxSetMainThreadPolicy(lPrevious);
     lBus.Clear;
+  end;
+end;
+
+procedure TTestDrainRecovery.ChurnBackground(const aBus: ImaxBus; const aHandler: TmaxProcOf<Integer>;
+  aThread: TThread; aGate: TTestGate);
+const
+  cRounds = 25000;
+var
+  i: Integer;
+  lSub: ImaxSubscription;
+begin
+  lSub := maxBusObj(aBus).Subscribe<Integer>(aHandler, TmaxDelivery.Background);
+  aThread.Start;
+  Check(aGate.Started.WaitFor(5000) = wrSignaled, 'No background delivery');
+  lSub.Unsubscribe;
+  for i := 1 to cRounds do
+  begin
+    lSub := maxBusObj(aBus).Subscribe<Integer>(aHandler, TmaxDelivery.Background);
+    lSub.Unsubscribe;
+  end;
+end;
+
+procedure TTestDrainRecovery.JoiningBackgroundHandlerCanPostAgain;
+var
+  lCalls, lRejected: Integer;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lHandler: TmaxProcOf<Integer>;
+  lKeep: ImaxSubscription;
+  lThread: TThread;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lCalls := 0;
+  lRejected := 0;
+  lKeep := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end);
+  lGate := TTestGate.Create;
+  lHandler :=
+    procedure(const aValue: Integer)
+    begin
+      if aValue <> 1 then
+        Exit;
+      Inc(lCalls);
+      if lCalls = 1 then
+        lGate.Started.SetEvent;
+      maxBusObj(lBus).SetPolicyFor<Integer>(SingleSlotBlockPolicy);
+      maxBusObj(lBus).Post<Integer>(2);
+      if not maxBusObj(lBus).TryPost<Integer>(3) then
+        Inc(lRejected);
+      maxBusObj(lBus).SetPolicyFor<Integer>(Default(TmaxQueuePolicy));
+    end;
+  lThread := NewTestWorker(
+    procedure
+    begin
+      try
+        while not TThread.CheckTerminated do
+          maxBusObj(lBus).Post<Integer>(1);
+      finally
+        lGate.Done.SetEvent;
+      end;
+    end);
+  try
+    ChurnBackground(lBus, lHandler, lThread, lGate);
+    lThread.Terminate;
+    Check(lGate.Done.WaitFor(3000) = wrSignaled, 'A joining receiver waited for its own queue');
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    CheckEquals(lCalls, lRejected);
+    Check(lKeep.IsActive);
+  finally
+    lThread.Terminate;
+    maxBusObj(lBus).SetPolicyFor<Integer>(Default(TmaxQueuePolicy));
+    lThread.Free;
+    lGate.Free;
+    lBus.Clear;
+  end;
+end;
+
+procedure PostAndCountErrors(const aBus: ImaxBus; aValue: Integer; var aErrors: Integer);
+begin
+  try
+    maxBusObj(aBus).Post<Integer>(aValue);
+  except
+    on e: EmaxDispatchError do
+      TInterlocked.Add(aErrors, Length(e.Details));
+  end;
+end;
+
+procedure TTestDrainRecovery.ChangingStickyCannotLoseAPostBehindAnError;
+const
+  cRounds = 500;
+var
+  i, lErrors, lHits: Integer;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lSub: ImaxSubscription;
+  lThread: TThread;
+begin
+  lErrors := 0;
+  lHits := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      if aValue = 2 then
+        raise EConvertError.Create('competing post');
+      Inc(lHits);
+    end);
+  lGate := TTestGate.Create;
+  lThread := NewTestWorker(
+    procedure
+    var
+      j: Integer;
+    begin
+      for j := 1 to cRounds do
+      begin
+        if lGate.Started.WaitFor(5000) <> wrSignaled then
+          Exit;
+        lGate.Started.ResetEvent;
+        if lGate.Release.WaitFor(0) = wrSignaled then
+          Exit;
+        PostAndCountErrors(lBus, 2, lErrors);
+        maxBusObj(lBus).EnableSticky<Integer>(True);
+        lGate.Done.SetEvent;
+      end;
+    end);
+  try
+    lThread.Start;
+    for i := 1 to cRounds do
+    begin
+      maxBusObj(lBus).EnableSticky<Integer>(False);
+      lGate.Started.SetEvent;
+      PostAndCountErrors(lBus, 1, lErrors);
+      Check(lGate.Done.WaitFor(5000) = wrSignaled, 'Competing post stalled');
+      lGate.Done.ResetEvent;
+    end;
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    CheckEquals(cRounds, lHits, 'An error interrupted a post that had to retry');
+    CheckEquals(cRounds, lErrors, 'Each failed delivery must reach a poster once');
+    Check(lSub.IsActive);
+  finally
+    lGate.Release.SetEvent;
+    lGate.Started.SetEvent;
+    lThread.Free;
+    lGate.Free;
   end;
 end;
 
