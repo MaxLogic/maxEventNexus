@@ -73,7 +73,7 @@ Names use Foundation's `TFastCaseAwareComparer.OrdinalIgnoreCase`. Posting `ŁOD
 
 ### Registering methods with attributes
 
-For a group of methods on one object, enable method RTTI and call `AutoSubscribe(lReceiver)`. An instance procedure marked `[maxSubscribe]` takes one value or `const` parameter. Use the default Delphi calling convention. A dynamic array such as `TArray<Integer>` is a single payload. An open array such as `array of Integer` needs a separate bound and raises `EmaxInvalidSubscription` at registration. The parameter type selects the route. An interface with a GUID uses the GUID route. With `[maxSubscribe('orders.ready')]`, a parameterless procedure handles the signal and a procedure with one parameter handles a named payload.
+For a group of methods on one object, enable method RTTI and call `AutoSubscribe(lReceiver)`. An instance procedure marked `[maxSubscribe]` takes one value, `const` or `const [ref]` parameter. Use the default Delphi calling convention. A dynamic array such as `TArray<Integer>` is a single payload. An open array such as `array of Integer` needs a separate bound and raises `EmaxInvalidSubscription` at registration. The parameter type selects the route. An interface with a GUID uses the GUID route. With `[maxSubscribe('orders.ready')]`, a parameterless procedure handles the signal and a procedure with one parameter handles a named payload.
 
 Calling `AutoSubscribe` again replaces the object's previous automatic registrations. An invalid signature leaves no methods registered. A sticky signal handler can call `AutoUnsubscribe(Self)` to stop the entire group during registration. Call `AutoUnsubscribe(lReceiver)` before destroying it. See [AutoSubscribeSample](samples/AutoSubscribeSample.dpr) for the RTTI directive and [receiver shutdown](#receiver-shutdown) for waitable registration.
 
@@ -159,7 +159,7 @@ The other routes use `SubscribeNamedIn`, `SubscribeNamedOfIn<T>` and `SubscribeG
 
 `PumpOne` skips cancelled entries and waits for one live callback within the original timeout. A zero timeout checks the queue without waiting.
 
-A mailbox starts with an unbounded FIFO queue. All subscriptions and direct `TryPost` calls share its capacity. Set `TmaxMailboxPolicy` at construction to use `MailboxDropNewest`, `MailboxDropOldest`, `MailboxBlock` or `MailboxDeadline`. A topic's queue policy has no effect on mailbox capacity. A blocking post to a full mailbox can deadlock if the posting thread is the only one that can pump it.
+A mailbox starts with an unbounded FIFO queue. All subscriptions and direct `TryPost` calls share its capacity. Set `TmaxMailboxPolicy` at construction to use `MailboxDropNewest`, `MailboxDropOldest`, `MailboxBlock` or `MailboxDeadline`. A topic's queue policy has no effect on mailbox capacity. Temporary mailbox overflow drops only that delivery and leaves the subscription active. A blocking post to a full mailbox can deadlock if the posting thread is the only one that can pump it.
 
 `Close(False)` rejects new work and lets the owner drain the queue. `Close(True)` discards pending items. An item the owner already took from the queue may still finish.
 

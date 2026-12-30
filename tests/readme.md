@@ -31,7 +31,10 @@ A normal DUnitX run deletes and recreates `tests\logs` at startup. Save any logs
 tests\MaxEventNexusTests.exe --run:MaxEventNexus.Shutdown.Tests.TTestShutdown
 tests\MaxEventNexusTests.exe --run:MaxEventNexus.MailboxIdentity.Tests.TTestMailboxIdentity
 tests\MaxEventNexusTests.exe --stress-suite
+.\run-stress.bat
 ```
+
+`.\run-stress.bat` builds the test project first and exits with the build error code if compilation fails.
 
 The [platform probe](PlatformLifetimeProbe.dpr) checks live and destroyed weak targets, owner-thread mailbox delivery, and [receiver cleanup](LateReceiver.pas) after the bus unit finalizes. Both PASS lines and exit code zero are required. Compile it for the OS you want to test.
 
@@ -60,7 +63,10 @@ From the checkout on a Windows drive, run the following in WSL.
 ```bash
 ./build-and-run-tests-linux.sh
 ./build-and-run-tests-linux.sh --run:MaxEventNexus.PlatformLifetime.Tests.TTestPlatformLifetime
+./build-and-run-tests-linux.sh --sustained
 ```
+
+Any extra arguments (such as `--sustained`, `--stress-suite` or `--deadline-probe`) are passed through to the Linux64 test executable.
 
 The [build helper](../build/Build-LinuxTests.ps1) cross-compiles on Windows. It needs PowerShell 7.3 or later, the Delphi 12 Linux64 compiler with its bundled DUnitX units, the Ubuntu 22.04 SDK and the pinned MaxLogicFoundation checkout.
 

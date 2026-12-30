@@ -6,6 +6,10 @@ Rebuild every consumer of `ImaxSubscription`, including packages. Its interface 
 
 Check topic names that rely on locale-specific comparisons. Exact names, wildcard prefixes, attributed handlers, policies and metrics now use the same ordinal ignore-case rules. For example, `łodz` and `ŁODZ` share a topic, but `straße` and `STRASSE` are distinct. Metric and trace names use uppercase UTF-16 code units. Mailbox coalescing keys still distinguish `K` from `k`.
 
+Check handlers that share state across `Async` subscribers on the same topic. Each `Async` payload subscriber now has its own ordered queue and runs in parallel with other subscribers on that topic, so shared state needs its own lock. If one subscriber does not need post order and can run several callbacks at once, use `TmaxDelivery.Parallel`.
+
+Check attributed receivers on sticky topics. `AutoSubscribe` payload methods now receive the retained sticky value during registration instead of waiting for the next post, and registration rejects open-array parameters and non-default calling conventions with `EmaxInvalidSubscription`.
+
 If you used `maxAsBus` or cast an interface to a concrete class, switch to `maxBusObj(lBus)`. Keep `lBus: ImaxBus` alive for as long as you use the returned `TmaxBus`. Use `maxBusObj` without an argument for the shared bus. Delphi 12 requires generic methods such as `Post<T>` to live on the [class](docs/decisions/ADR-0002-delphi-interface-bridge.md).
 
 ### Receiver lifetime
@@ -46,7 +50,7 @@ EventNexus chooses delivery when subscribing. If a publisher uses Horizon's `Sen
 
 ## Choosing a delivery mode
 
-Use `Posting` for inline work and `Async` when the scheduler should run the handler. `Background` schedules work from the main thread and runs inline on a worker. For a VCL receiver, initialize the bus on the UI thread and subscribe with `Main`.
+Use `Posting` for inline work, `Async` for ordered scheduler delivery per subscriber and `Parallel` when one subscriber can handle several events at once without order guarantees. `Background` schedules work from the main thread and runs inline on a worker. For a VCL receiver, initialize the bus on the UI thread and subscribe with `Main`.
 
 Check console applications that assume `Main` always switches threads. When a worker posts in a console application, the default `DegradeToPosting` policy can run the handler on that worker. Choose `DegradeToAsync` to schedule it or call `maxSetMainThreadPolicy(TmaxMainThreadPolicy.Strict)` to surface a failed main-thread request.
 

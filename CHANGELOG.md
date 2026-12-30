@@ -114,6 +114,7 @@
 - Scheduler benchmark project search paths now include `reference/` so iPub/EventHorizon comparison units build in CLI workflows. (T-1082)
 
 ### Fixed
+- Prevent use-after-free in `BenchHarness` `mailbox-direct` mode when producers exit before the receiver drains, fix `RunStressSuite` teardown races, propagate build and analyzer failures in `run-stress.bat` and `build-static-analysis.bat`, and bind all subscription handles in `ConsoleSample`. (NEXUS-1212)
 - Completed delayed posts now release their payloads even when the caller keeps the cancellation handle.
 - Deferred auto-subscribed handlers on the same topic each receive their own callback and target.
 - Long topic and mailbox deadlines no longer wrap into short waits or overflow during queued delivery.
