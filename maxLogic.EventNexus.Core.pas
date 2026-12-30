@@ -285,6 +285,8 @@ type
     function Enqueue(const aProc: TmaxProc): boolean;
     function EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: boolean): boolean;
     procedure RemoveByTarget(const aTarget: TObject); virtual; abstract;
+    // Hands the retained event of a sticky topic to new AutoSubscribe methods.
+    procedure ReplayToAttributed(aBus: TObject); virtual;
     class procedure EnterBusy(aMonitor: TObject); static;
     procedure SetSticky(aEnable: boolean); virtual;
     procedure SetPolicy(const aPolicy: TmaxQueuePolicy);
@@ -564,9 +566,10 @@ type
     function HasDeferredLocked(const aSubs: TArray<TTypedSubscriber<t>>): Boolean;
     procedure AttachLaneLocked(var aSub: TTypedSubscriber<t>);
     function NextTokenLocked: TmaxSubscriptionToken;
-    function FindAttributedLocked(aState: TmaxSubscriptionState): Integer;
+    function FindAttributedLocked(aState: TmaxSubscriptionState; aFrom: Integer = 0): Integer;
     function NewAttributedLocked(const aEntry: TmaxAutoBridgeSnapshot): TTypedSubscriber<t>;
-    procedure AdoptAttributed(const aEntries: TArray<TmaxAutoBridgeSnapshot>; aVersion: Integer);
+    function AdoptAttributedLocked(const aEntries: TArray<TmaxAutoBridgeSnapshot>;
+      aVersion: Integer): TArray<TTypedSubscriber<t>>;
     function RegisterSubscriber(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery; const aTarget: TObject;
       aTrackWeakTarget: Boolean; const aMailbox: ImaxMailbox;
       const aMailboxInternal: ImaxBusMailbox; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): TTypedSubscriber<t>;
@@ -585,6 +588,7 @@ type
     function EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
     function CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: TmaxProc): boolean;
     procedure RemoveByTarget(const aTarget: TObject); override;
+    procedure ReplayToAttributed(aBus: TObject); override;
     procedure SetSticky(aEnable: boolean); override;
     procedure ResetTopic; override;
     procedure CacheLocked(const aEvent: t; var aPrevious: t);
@@ -826,6 +830,10 @@ type
     function HasAttributed(aFamily: TmaxTopicFamily; aKey: PTypeInfo; const aName: TmaxString;
       const aGuid: TGuid): Boolean;
     procedure SyncAttributed<t>(aTopic: TTypedTopic<t>);
+    procedure AdoptAttributed<t>(aTopic: TTypedTopic<t>; const aEntries: TArray<TmaxAutoBridgeSnapshot>;
+      aVersion: Integer);
+    function FindTopic(const aSettings: TTopicSettings): TmaxTopicBase;
+    procedure ReplayToInstance(aInstance: TObject);
           procedure DescribeAutoBridgeDispatch(const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
             out aHasInline, aHasDeferred: boolean);
           function DeliveryRunsInline(aDelivery: TmaxDelivery): boolean;
@@ -2674,6 +2682,11 @@ begin
     DrainQueue(lOwner);
 end;
 
+procedure TmaxTopicBase.ReplayToAttributed(aBus: TObject);
+begin
+  // A signal topic replays while it registers the method.
+end;
+
 procedure TmaxTopicBase.SetSticky(aEnable: boolean);
 begin
   fSticky := aEnable;
@@ -3436,9 +3449,9 @@ begin
 end;
 
 // Finds one attributed subscriber, or the first one for nil. Returns the list length when there is none.
-function TTypedTopic<t>.FindAttributedLocked(aState: TmaxSubscriptionState): Integer;
+function TTypedTopic<t>.FindAttributedLocked(aState: TmaxSubscriptionState; aFrom: Integer): Integer;
 begin
-  Result := 0;
+  Result := aFrom;
   while (Result < Length(fSubs)) and
     (not fSubs[Result].Attributed or ((aState <> nil) and (fSubs[Result].StateObj <> aState))) do
     Inc(Result);
@@ -3464,38 +3477,52 @@ begin
   AttachLaneLocked(Result);
 end;
 
-procedure TTypedTopic<t>.AdoptAttributed(const aEntries: TArray<TmaxAutoBridgeSnapshot>; aVersion: Integer);
+// Returns the subscribers that were not in the list before.
+function TTypedTopic<t>.AdoptAttributedLocked(const aEntries: TArray<TmaxAutoBridgeSnapshot>;
+  aVersion: Integer): TArray<TTypedSubscriber<t>>;
 var
-  i, lIndex, lOld: Integer;
+  i, lCount, lIndex, lNext: Integer;
   lNew: TArray<TTypedSubscriber<t>>;
 begin
-  TMonitor.Enter(Self);
-  try
-    // Another post may have brought a newer list.
-    if aVersion - fAttributedVersion <= 0 then
-      Exit;
-    lOld := FindAttributedLocked(nil);
-    if (lOld < Length(fSubs)) or (aEntries <> nil) then
+  Result := nil;
+  // Another post may have brought a newer list.
+  if aVersion - fAttributedVersion <= 0 then
+    Exit;
+  lCount := FindAttributedLocked(nil);
+  if (lCount < Length(fSubs)) or (aEntries <> nil) then
+  begin
+    lNext := lCount;
+    lNew := Copy(fSubs, 0, lCount);
+    SetLength(lNew, lCount + Length(aEntries));
+    for i := 0 to High(aEntries) do
     begin
-      lNew := Copy(fSubs, 0, lOld);
-      for i := 0 to High(aEntries) do
+      if not aEntries[i].StateObj.IsActive then
+        Continue;
+      // Both lists are in registration order, so the search never has to go back.
+      lIndex := FindAttributedLocked(aEntries[i].StateObj, lNext);
+      // Keep the lane of a known subscriber, because it may still hold values.
+      if lIndex < Length(fSubs) then
       begin
-        if not aEntries[i].StateObj.IsActive then
-          Continue;
-        lIndex := FindAttributedLocked(aEntries[i].StateObj);
-        // Keep the lane of a known subscriber, because it may still hold values.
-        if lIndex < Length(fSubs) then
-          lNew := lNew + [fSubs[lIndex]]
-        else
-          lNew := lNew + [NewAttributedLocked(aEntries[i])];
+        lNew[lCount] := fSubs[lIndex];
+        lNext := lIndex + 1;
+      end else begin
+        lNew[lCount] := NewAttributedLocked(aEntries[i]);
+        Result := Result + [lNew[lCount]];
       end;
-      ReplaceSubsLocked(lNew);
+      Inc(lCount);
     end;
-    // Direct posts read the version before the list.
-    AtomicExchange(fAttributedVersion, aVersion);
-  finally
-    TMonitor.Exit(Self);
+    SetLength(lNew, lCount);
+    ReplaceSubsLocked(lNew);
   end;
+  // Direct posts read the version before the list.
+  AtomicExchange(fAttributedVersion, aVersion);
+end;
+
+procedure TTypedTopic<t>.ReplayToAttributed(aBus: TObject);
+begin
+  // Without a retained event the next post can take over the new methods.
+  if fStickyFast <> 0 then
+    TmaxBus(aBus).SyncAttributed<t>(Self);
 end;
 
 function TTypedTopic<t>.EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
@@ -4769,6 +4796,7 @@ begin
 end;
 
 // AutoSubscribe only knows its parameter types at run time, so the first later post brings the topic up to date.
+// Whoever does it also replays the retained event, in the same step. So a new method gets each event once.
 procedure TmaxBus.SyncAttributed<t>(aTopic: TTypedTopic<t>);
 var
   lEntries: TArray<TmaxAutoBridgeSnapshot>;
@@ -4781,7 +4809,102 @@ begin
   if aTopic.fFamily = tfGuid then
     lGuid := GuidForType(TypeInfo(t));
   lEntries := MatchAttributed(aTopic.fFamily, TypeInfo(t), aTopic.fNameKey, lGuid, lVersion);
-  aTopic.AdoptAttributed(lEntries, lVersion);
+  AdoptAttributed<t>(aTopic, lEntries, lVersion);
+end;
+
+procedure TmaxBus.AdoptAttributed<t>(aTopic: TTypedTopic<t>; const aEntries: TArray<TmaxAutoBridgeSnapshot>;
+  aVersion: Integer);
+var
+  lJoined: TArray<TTypedSubscriber<t>>;
+  lLast: t;
+  lPost: Integer;
+  lRunner: IAsyncRunner;
+  lSub: TTypedSubscriber<t>;
+begin
+  lPost := TLaneCrew<t>.cReplay;
+  TMonitor.Enter(aTopic);
+  try
+    lJoined := aTopic.AdoptAttributedLocked(aEntries, aVersion);
+    if (lJoined = nil) or not aTopic.TryGetCached(lLast) then
+      Exit;
+    // The retained value must come before every later post.
+    lRunner := AppendAsyncLocked<t>(aTopic.fMetricName, aTopic, lJoined, lLast, lPost);
+  finally
+    TMonitor.Exit(aTopic);
+  end;
+  if lRunner <> nil then
+    lRunner.Submit(0);
+  for lSub in lJoined do
+    if lSub.Lane = nil then
+      ReplayQueued<t>(aTopic, aTopic.MetricName, lSub, lLast, False);
+end;
+
+function TmaxBus.FindTopic(const aSettings: TTopicSettings): TmaxTopicBase;
+var
+  lTypes: TmaxTypeTopicDict;
+begin
+  Result := nil;
+  case aSettings.Family of
+    tfTyped:
+      begin
+        TMonitor.Enter(fTypedLock);
+        try
+          fTyped.TryGetValue(aSettings.Key, Result);
+        finally
+          TMonitor.Exit(fTypedLock);
+        end;
+      end;
+    tfGuid:
+      begin
+        TMonitor.Enter(fGuidLock);
+        try
+          fGuid.TryGetValue(aSettings.Guid, Result);
+        finally
+          TMonitor.Exit(fGuidLock);
+        end;
+      end;
+    tfNamed:
+      begin
+        TMonitor.Enter(fNamedTypedLock);
+        try
+          if fNamedTyped.TryGetValue(aSettings.Name, lTypes) then
+            lTypes.TryGetValue(aSettings.Key, Result);
+        finally
+          TMonitor.Exit(fNamedTypedLock);
+        end;
+      end;
+  end;
+end;
+
+// Runs after every method is registered, because a replay may call AutoUnsubscribe or free the receiver.
+procedure TmaxBus.ReplayToInstance(aInstance: TObject);
+var
+  i: Integer;
+  lKey: TTopicSettings;
+  lKeys: TArray<TTopicSettings>;
+  lTopic: TmaxTopicBase;
+begin
+  TMonitor.Enter(fAutoBridgeLock);
+  try
+    for i := 0 to fAutoBridgeSubs.Count - 1 do
+      if fAutoBridgeSubs[i].MethodPtr.Data = Pointer(aInstance) then
+      begin
+        lKey := Default(TTopicSettings);
+        lKey.Family := fAutoBridgeSubs[i].Family;
+        lKey.Key := fAutoBridgeSubs[i].ParamType;
+        lKey.Name := fAutoBridgeSubs[i].NameKey;
+        lKey.Guid := fAutoBridgeSubs[i].GuidKey;
+        lKeys := lKeys + [lKey];
+      end;
+  finally
+    TMonitor.Exit(fAutoBridgeLock);
+  end;
+  for lKey in lKeys do
+  begin
+    lTopic := FindTopic(lKey);
+    if lTopic <> nil then
+      lTopic.ReplayToAttributed(Self);
+  end;
 end;
 
 procedure TmaxBus.DescribeAutoBridgeDispatch(const aSnapshots: TArray<TmaxAutoBridgeSnapshot>;
@@ -5662,6 +5785,7 @@ begin
   finally
     lCtx.Free;
   end;
+  ReplayToInstance(aInstance);
 end;
 
 { TmaxBus }

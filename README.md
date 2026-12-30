@@ -228,7 +228,7 @@ For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueueP
 
 ## Sticky replay and coalescing
 
-Use sticky replay when a new subscriber needs the last known value. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` replays a retained signal to a method without a parameter. A method that takes a payload gets no replay, only later events.
+Use sticky replay when a new subscriber needs the last known value. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` methods get the retained signal or payload too, after all methods of the object are registered. Each new registration of an object replays it again.
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 
