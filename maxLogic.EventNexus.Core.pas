@@ -251,7 +251,7 @@ type
     procedure RetireLocked(const aStorage: IInterface);
     function WaitUntilDeadlineLocked: Boolean;
     function AdmitQueuedItemLocked: Boolean;
-    function EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep): Boolean;
+    procedure EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep);
     procedure FinishEnqueue(const aStep: TmaxQueuedStep);
     function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
     function TakeQueued(aOwner: Integer; out aProc: TmaxProc; out aRetired: TArray<IInterface>): Boolean;
@@ -547,11 +547,21 @@ type
     destructor Destroy; override;
   end;
 
+  // The Main and Background callbacks of one post.
+  IDeferredBatch = interface
+    procedure Invoke(aIndex: Integer);
+    // Runs the batch from aIndex and then the batches that wait behind it.
+    procedure Continue(aIndex: Integer);
+    // False when a scheduled callback continues later.
+    function RunItems(aIndex: Integer): Boolean;
+    procedure RaiseErrors;
+  end;
+
   TTypedTopic<t> = class(TmaxTopicBase)
   private
     fDeferredActive: boolean;
     fDeferredEpoch: Integer;
-    fDeferredBatches: TQueue<TmaxProc>;
+    fDeferredBatches: TQueue<IDeferredBatch>;
     fCrew: TLaneCrew<t>;
     fCrewRef: IInterface;
     // The bus registry version that the attributed subscribers in fSubs reflect.
@@ -596,8 +606,8 @@ type
     // Both keep a sticky event in the same step. A new subscriber gets it either from the list or as a replay.
     function CacheAndSnapshot(const aEvent: t): TArray<TTypedSubscriber<t>>;
     function SnapshotAndTryBeginDirectDispatch(const aEvent: t; out aSubs: TArray<TTypedSubscriber<t>>; out aOwner: Integer): boolean;
-    function EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
-    function CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: TmaxProc): boolean;
+    function EnqueueDeferredBatch(const aBatch: IDeferredBatch; out aEpoch: Integer): boolean;
+    function CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: IDeferredBatch): boolean;
     procedure RemoveByTarget(const aTarget: TObject); override;
     procedure ReplayToAttributed(aBus: TObject); override;
     procedure SetSticky(aEnable: boolean); override;
@@ -620,12 +630,6 @@ type
       Subscriber: TTypedSubscriber<T>;
       SubscriberIndex: Integer;
       Value: T;
-    end;
-
-    IDeferredBatch = interface
-      procedure Start;
-      procedure Invoke(aIndex: Integer);
-      procedure RunNext(aIndex: Integer);
     end;
 
     TMailboxTypedDispatchItem<T> = class(TInterfacedObject, ImaxMailboxWorkItem)
@@ -653,6 +657,7 @@ type
       fItems: TArray<TDeferredDispatchItem<T>>;
       fRaiseMainThreadRequired: boolean;
       fRefused: Boolean;
+      fReplay: Boolean;
       fTopic: TTypedTopic<T>;
       fTopicName: TmaxString;
       fErrors: TmaxExceptionList;
@@ -662,18 +667,20 @@ type
       procedure RecordResult(aSuccess: Boolean);
       procedure Advance;
       procedure Invoke(aIndex: Integer);
-      procedure Finish;
+      procedure RaiseErrors;
       function NextLive(aIndex: Integer): Integer;
-      procedure RunNext(aIndex: integer);
+      function RunItem(aIndex: Integer): Boolean;
+      function RunItems(aIndex: Integer): Boolean;
     public
       constructor Create(const aBus: TmaxBus; const aTopicName: TmaxString; const aTopic: TTypedTopic<T>;
         const aItems: TArray<TDeferredDispatchItem<T>>; aRaiseMainThreadRequired: boolean);
       destructor Destroy; override;
-      procedure Start;
+      procedure Continue(aIndex: Integer);
     end;
 
     IAsyncRunner = interface
       procedure Submit(aPost: Integer);
+      procedure Wake;
       procedure Run(aHandoff: PInteger; aScheduler: Pointer);
     end;
 
@@ -913,6 +920,8 @@ type
     function TryPostAsyncOnly<t>(aTopic: TTypedTopic<t>; const aEvent: t; out aAccepted: Boolean): Boolean;
     procedure PostToLanes<t>(const aTopicName: TmaxString; aTopic: TTypedTopic<t>;
       const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; var aDispatch: TTypedDispatch);
+    function AppendLanesLocked<t>(aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>;
+      const aValue: t; var aPost: Integer): Boolean;
     function AppendAsyncLocked<t>(const aTopicName: TmaxString; aTopic: TTypedTopic<t>;
       const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; var aPost: Integer): IAsyncRunner;
     function StartDeferredBatch<t>(const aTopicName: TmaxString; const aTopic: TTypedTopic<t>;
@@ -938,6 +947,8 @@ type
       const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; aRemoveOnFault: Boolean): TmaxProc;
     procedure Replay<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
       aValue: t; aRemoveOnFault: Boolean);
+    procedure ReplayDeferred<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+      const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t);
     function AttachMailbox<t>(aTopic: TTypedTopic<t>; const aMailbox: ImaxMailbox; const aInternal: ImaxBusMailbox;
       const aHandler: TmaxProcOf<t>; const aKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
     function SubscribeHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxProcOf<t>;
@@ -2629,7 +2640,8 @@ begin
     DropNewest:
       Result := fQueue.Count < fPolicy.MaxDepth;
     DropOldest:
-      if fQueue.Count >= fPolicy.MaxDepth then
+      // A sticky replay can exceed the limit.
+      while fQueue.Count >= fPolicy.MaxDepth do
       begin
         fQueue.Dequeue;
         if fCurrentQueueDepth > 0 then
@@ -2668,19 +2680,10 @@ begin
     end;
 end;
 
-// The caller must pass aStep to FinishEnqueue after it leaves the monitor.
-function TmaxTopicBase.EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep): Boolean;
+// Adds a step even to a full queue. The caller must pass aStep to FinishEnqueue after it leaves the monitor.
+procedure TmaxTopicBase.EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep);
 begin
-  aStep.Claimed := False;
-  aStep.Traced := False;
-  Result := AdmitQueuedItemLocked;
-  if not Result then
-    Exit;
-  if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs > 0) and
-    (((fState and cStateBusy) <> 0) or (fQueue.Count > 0)) then
-    fQueue.Enqueue(WithQueueDeadline(aProc))
-  else
-    fQueue.Enqueue(aProc);
+  fQueue.Enqueue(aProc);
   Inc(fCurrentQueueDepth);
   if fCurrentQueueDepth > fMaxQueueDepth then
     fMaxQueueDepth := fCurrentQueueDepth;
@@ -2711,9 +2714,17 @@ function TmaxTopicBase.EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispa
 var
   lStep: TmaxQueuedStep;
 begin
+  lStep.Claimed := False;
+  lStep.Traced := False;
   TMonitor.Enter(Self);
   try
-    Result := EnqueueLocked(aProc, lStep);
+    Result := AdmitQueuedItemLocked;
+    if Result then
+      if (fPolicy.Overflow = Deadline) and (fPolicy.DeadlineUs > 0) and
+        (((fState and cStateBusy) <> 0) or (fQueue.Count > 0)) then
+        EnqueueLocked(WithQueueDeadline(aProc), lStep)
+      else
+        EnqueueLocked(aProc, lStep);
   finally
     TMonitor.Exit(Self);
   end;
@@ -3246,7 +3257,7 @@ constructor TTypedTopic<t>.Create;
 begin
   inherited Create;
   fDeferredActive := False;
-  fDeferredBatches := TQueue<TmaxProc>.Create;
+  fDeferredBatches := TQueue<IDeferredBatch>.Create;
   fPendingLock := TmaxMonitorObject.Create;
   fNextToken := 1;
   fStickyFast := 0;
@@ -3588,12 +3599,9 @@ begin
     TmaxBus(aBus).SyncAttributed<t>(Self);
 end;
 
-function TTypedTopic<t>.EnqueueDeferredBatch(const aBatch: TmaxProc; out aEpoch: Integer): boolean;
+function TTypedTopic<t>.EnqueueDeferredBatch(const aBatch: IDeferredBatch; out aEpoch: Integer): boolean;
 begin
   Result := False;
-  if not Assigned(aBatch) then
-    Exit;
-
   TMonitor.Enter(Self);
   try
     aEpoch := fDeferredEpoch;
@@ -3608,7 +3616,7 @@ begin
   end;
 end;
 
-function TTypedTopic<t>.CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: TmaxProc): boolean;
+function TTypedTopic<t>.CompleteDeferredBatch(aEpoch: Integer; out aNextBatch: IDeferredBatch): boolean;
 begin
   aNextBatch := nil;
   TMonitor.Enter(Self);
@@ -3621,9 +3629,7 @@ begin
       Exit(False);
     end;
     aNextBatch := fDeferredBatches.Dequeue();
-    Result := Assigned(aNextBatch);
-    if not Result then
-      fDeferredActive := False;
+    Result := True;
   finally
     TMonitor.Exit(Self);
   end;
@@ -4589,24 +4595,26 @@ begin
   inherited;
 end;
 
+// A loop, because thousands of batches can wait behind a slow handler.
 procedure TDeferredBatchRunner<T>.Advance;
 var
-  lNextBatch: TmaxProc;
+  lNextBatch: IDeferredBatch;
 begin
-  if fTopic.CompleteDeferredBatch(fEpoch, lNextBatch) then
+  while fTopic.CompleteDeferredBatch(fEpoch, lNextBatch) do
     try
-      lNextBatch();
+      if not lNextBatch.RunItems(0) then
+        Exit;
+      lNextBatch.RaiseErrors;
     except
       on e: Exception do
         TmaxTopicBase.ReportAsyncError(fTopicName, e);
     end;
 end;
 
-procedure TDeferredBatchRunner<T>.Finish;
+procedure TDeferredBatchRunner<T>.RaiseErrors;
 var
   lErrors: TmaxExceptionList;
 begin
-  Advance;
   if fErrors <> nil then
   begin
     lErrors := fErrors;
@@ -4677,18 +4685,39 @@ begin
   end;
 end;
 
-procedure TDeferredBatchRunner<T>.RunNext(aIndex: Integer);
+procedure TDeferredBatchRunner<T>.Continue(aIndex: Integer);
+begin
+  try
+    if not RunItems(aIndex) then
+      Exit;
+  except
+    // A refused Main delivery ends this batch only.
+    Advance;
+    raise;
+  end;
+  Advance;
+  RaiseErrors;
+end;
+
+function TDeferredBatchRunner<T>.RunItems(aIndex: Integer): Boolean;
+begin
+  aIndex := NextLive(aIndex);
+  while (aIndex <= High(fItems)) and not fRefused do
+  begin
+    if not RunItem(aIndex) then
+      Exit(False);
+    aIndex := NextLive(aIndex + 1);
+  end;
+  Result := True;
+end;
+
+// False when the scheduled callback continues the batch.
+function TDeferredBatchRunner<T>.RunItem(aIndex: Integer): Boolean;
 var
   lRunner: IDeferredBatch;
   lDispatchState: Integer;
   lMode: TmaxDelivery;
 begin
-  aIndex := NextLive(aIndex);
-  if aIndex > High(fItems) then
-  begin
-    Finish;
-    Exit;
-  end;
   // The queued closure owns the runner. Only the last of submission and
   // invocation to finish advances the batch, including inline schedulers.
   lRunner := Self;
@@ -4702,35 +4731,30 @@ begin
           lRunner.Invoke(aIndex);
         finally
           if TInterlocked.Exchange(lDispatchState, 2) = 1 then
-            lRunner.RunNext(aIndex + 1);
+            lRunner.Continue(aIndex + 1);
         end;
       end, nil);
   except
     on e: Exception do
     begin
+      if fReplay then
+      begin
+        // A handler that failed was already counted.
+        if lDispatchState <> 2 then
+        begin
+          RecordResult(False);
+          TmaxTopicBase.ReportAsyncError(fTopicName, e);
+        end;
+        Exit(True);
+      end;
       fRefused := (e is EmaxMainThreadRequired) and fRaiseMainThreadRequired;
       if fRefused and (fErrors = nil) then
-      begin
-        Advance;
         raise;
-      end;
       AddError(lMode, fItems[aIndex].Subscriber.Token, fItems[aIndex].SubscriberIndex, e);
-      if fRefused then
-      begin
-        Finish;
-        Exit;
-      end;
-      RunNext(aIndex + 1);
-      Exit;
+      Exit(True);
     end;
   end;
-  if TInterlocked.CompareExchange(lDispatchState, 1, 0) = 2 then
-    RunNext(aIndex + 1);
-end;
-
-procedure TDeferredBatchRunner<T>.Start;
-begin
-  RunNext(0);
+  Result := TInterlocked.CompareExchange(lDispatchState, 1, 0) = 2;
 end;
 
 function TmaxBus.NamedHandler(aTopic: TNamedTopic; aSub: TNamedSubscriber;
@@ -5166,20 +5190,14 @@ function TmaxBus.StartDeferredBatch<t>(const aTopicName: TmaxString; const aTopi
 var
   lBatch: TDeferredBatchRunner<t>;
   lRunner: IDeferredBatch;
-  lBatchStart: TmaxProc;
 begin
   lBatch := TDeferredBatchRunner<t>.Create(Self, aTopicName, aTopic, aItems, aDispatch.RaiseMainThreadRequired);
   lRunner := lBatch;
-  lBatchStart :=
-    procedure
-    begin
-      lRunner.Start;
-    end;
   Result := False;
-  if not aTopic.EnqueueDeferredBatch(lBatchStart, lBatch.fEpoch) then
+  if not aTopic.EnqueueDeferredBatch(lRunner, lBatch.fEpoch) then
     Exit;
   try
-    lRunner.Start;
+    lRunner.Continue(0);
   except
     on e: EmaxDispatchError do
     begin
@@ -5286,12 +5304,19 @@ end;
 // The caller submits the returned runner after it leaves the monitor. Zero asks for a new post.
 function TmaxBus.AppendAsyncLocked<t>(const aTopicName: TmaxString; aTopic: TTypedTopic<t>;
   const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t; var aPost: Integer): IAsyncRunner;
-var
-  i: Integer;
-  lAppended: Boolean;
 begin
   Result := nil;
-  lAppended := False;
+  if AppendLanesLocked<t>(aTopic, aSubs, aValue, aPost) and aTopic.fCrew.GrantLocked then
+    Result := TCrewRunner<t>.Create(Self, aTopicName, aTopic);
+end;
+
+// The values wait until a later call grants a worker.
+function TmaxBus.AppendLanesLocked<t>(aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>;
+  const aValue: t; var aPost: Integer): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
   for i := 0 to High(aSubs) do
     // Clear deactivates its subscribers, so an active lane belongs to the current crew.
     if (aSubs[i].Lane <> nil) and (aSubs[i].StateObj.fActive <> 0) then
@@ -5299,10 +5324,8 @@ begin
       if aPost = 0 then
         aPost := aTopic.fCrew.NextPostLocked;
       aTopic.fCrew.AppendLocked(aSubs[i].Lane, aValue, aPost, i);
-      lAppended := True;
+      Result := True;
     end;
-  if lAppended and aTopic.fCrew.GrantLocked then
-    Result := TCrewRunner<t>.Create(Self, aTopicName, aTopic);
 end;
 
 { TCrewRunner<T> }
@@ -6748,7 +6771,8 @@ begin
   if (aSubs = nil) or not aTopic.TryGetCached(lLast) then
     Exit;
   lPost := TLaneCrew<t>.cReplay;
-  aReplay.Runner := AppendAsyncLocked<t>(aMetric, aTopic, aSubs, lLast, lPost);
+  if AppendLanesLocked<t>(aTopic, aSubs, lLast, lPost) then
+    aReplay.Runner := TCrewRunner<t>.Create(Self, aMetric, aTopic);
   for lSub in aSubs do
     aReplay.Queued := aReplay.Queued or (lSub.Lane = nil);
   if aReplay.Queued then
@@ -6757,11 +6781,14 @@ end;
 
 procedure TmaxBus.FinishReplay(aTopic: TmaxTopicBase; const aReplay: TPendingReplay);
 begin
-  // Submit first. The other replays may run handlers that fail.
-  if aReplay.Runner <> nil then
-    aReplay.Runner.Submit(0);
-  if aReplay.Queued then
-    aTopic.FinishEnqueue(aReplay.Step);
+  try
+    // End the claim first. An inline scheduler may run handlers that wait for space in this queue.
+    if aReplay.Queued then
+      aTopic.FinishEnqueue(aReplay.Step);
+  finally
+    if aReplay.Runner <> nil then
+      aReplay.Runner.Wake;
+  end;
 end;
 
 // Replays to every subscriber without a lane.
@@ -6774,9 +6801,32 @@ begin
       lSub: TTypedSubscriber<t>;
     begin
       for lSub in aSubs do
-        if (lSub.Lane = nil) and lSub.State.IsActive then
+        if (lSub.Mode = Posting) and lSub.State.IsActive then
           Replay<t>(aTopic, aMetric, lSub, aValue, aRemoveOnFault);
+      ReplayDeferred<t>(aTopic, aMetric, aSubs, aValue);
     end;
+end;
+
+// Main and Background replays wait in line with the deferred callbacks of ordinary posts.
+procedure TmaxBus.ReplayDeferred<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString;
+  const aSubs: TArray<TTypedSubscriber<t>>; const aValue: t);
+var
+  i: Integer;
+  lBatch: TDeferredBatchRunner<t>;
+  lItems: TArray<TDeferredDispatchItem<t>>;
+  lRunner: IDeferredBatch;
+begin
+  lItems := DeferredItems<t>(aSubs, aValue, Length(aSubs));
+  if lItems = nil then
+    Exit;
+  // A replay belongs to no list.
+  for i := 0 to High(lItems) do
+    lItems[i].SubscriberIndex := -1;
+  lBatch := TDeferredBatchRunner<t>.Create(Self, aMetric, aTopic, lItems, False);
+  lRunner := lBatch;
+  lBatch.fReplay := True;
+  if aTopic.EnqueueDeferredBatch(lRunner, lBatch.fEpoch) then
+    lRunner.Continue(0);
 end;
 
 procedure TmaxBus.Replay<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
@@ -7496,24 +7546,27 @@ function TmaxBus.AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; con
   aMode: TmaxDelivery; aTarget: TObject): ImaxSubscription;
 var
   lReplay: Boolean;
+  lStep: TmaxQueuedStep;
   lSub: TNamedSubscriber;
 begin
   TMonitor.Enter(aTopic);
   try
     lSub := aTopic.RegisterSubscriber(aHandler, aMode, nil, nil, aTarget);
     lReplay := aTopic.HasCached;
+    if lReplay then
+      aTopic.EnqueueLocked(
+        procedure
+        begin
+          if not lSub.State.IsActive then
+            Exit;
+          DispatchSubscriber(aMetric, aMode,
+            NamedHandler(aTopic, lSub, TmaxDispatchSubscriberKind.Exact, -1), nil, aTopic);
+        end, lStep);
   finally
     TMonitor.Exit(aTopic);
   end;
   if lReplay then
-    aTopic.Enqueue(
-      procedure
-      begin
-        if not lSub.State.IsActive then
-          Exit;
-        DispatchSubscriber(aMetric, aMode,
-          NamedHandler(aTopic, lSub, TmaxDispatchSubscriberKind.Exact, -1), nil, aTopic);
-      end);
+    aTopic.FinishEnqueue(lStep);
   Result := TmaxNamedSubscription.Create(aTopic, lSub.Token, lSub.State);
 end;
 

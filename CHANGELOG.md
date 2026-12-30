@@ -3,8 +3,10 @@
 ## [Unreleased]
 
 ### Changed
+- Let any number of events wait for a slow `Main` or `Background` handler. A few thousand waiting events could overflow the stack, which crashed the process or stopped `Main` and `Background` delivery of that topic for good. (NEXUS-1211)
 - Keep the default scheduler running when its queue is full. Busy `Async` topics could make every worker wait for free space that only a worker can make, and all async delivery stopped. This happened within seconds under overload with 4 or 8 workers. (NEXUS-1210)
-- Deliver a sticky value before later posts to subscribers of every delivery mode, not only `Async`. A `Posting` subscriber that joined a busy topic could see the old value after a newer one. (NEXUS-1210)
+- Deliver a sticky value before later posts to subscribers of every delivery mode, not only `Async`. A subscriber that joined a busy topic could see the old value after a newer one. (NEXUS-1210)
+- Deliver a sticky value even when the topic queue is full. The replay could get lost, replace a waiting event or block a handler that subscribed to its own topic. (NEXUS-1211)
 - Flush coalesced events in the order of their latest posts. Events with different keys came out in random order. (NEXUS-1210)
 - Keep a topic open when the destructor of a queued event fails. Later posts waited forever. (NEXUS-1210)
 - Never run new handlers on two threads when `Clear` and a new subscription race with a post. A post that lost its claim to `Clear` could still pick up the new subscribers. (NEXUS-1206)

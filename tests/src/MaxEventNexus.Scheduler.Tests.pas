@@ -528,28 +528,48 @@ begin
   end;
 end;
 
-// Occupies every worker of the scheduler until aRelease is set. Then each of them submits aProc.
-procedure HoldWorkers(const aScheduler: IEventNexusScheduler; aCount: Integer; aRelease: TEvent; const aProc: TmaxProc);
-var
-  i: Integer;
-  lReady: TEvent;
+function CountReached(const aCount: TFunc<Integer>; aExpected: Integer): Boolean;
 begin
-  lReady := TEvent.Create(nil, False, False, '');
-  try
-    for i := 1 to aCount do
+  Result := TSpinWait.SpinUntil(
+    function: Boolean
     begin
-      // One at a time, because a worker takes several waiting tasks at once.
-      aScheduler.RunAsync(
-        procedure
-        begin
-          lReady.SetEvent;
-          aRelease.WaitFor(INFINITE);
-          aScheduler.RunAsync(aProc);
-        end);
-      Assert.AreEqual(wrSignaled, lReady.WaitFor(10000), 'The pool never started every worker');
+      Result := aCount() = aExpected;
+    end, 10000);
+end;
+
+// Occupies every worker of the scheduler until the result is called. Then each of them submits aProc.
+// The workers share only captured variables, so a late one is safe after a failed test.
+function HoldWorkers(const aScheduler: IEventNexusScheduler; aCount: Integer; const aProc: TmaxProc): TmaxProc;
+var
+  i, lReady, lReleased: Integer;
+begin
+  lReady := 0;
+  lReleased := 0;
+  Result :=
+    procedure
+    begin
+      TInterlocked.Exchange(lReleased, 1);
     end;
-  finally
-    lReady.Free;
+  for i := 1 to aCount do
+  begin
+    // One at a time, because a worker takes several waiting tasks at once.
+    aScheduler.RunAsync(
+      procedure
+      begin
+        TInterlocked.Increment(lReady);
+        while TInterlocked.CompareExchange(lReleased, 0, 0) = 0 do
+          TThread.Sleep(1);
+        aScheduler.RunAsync(aProc);
+      end);
+    if not CountReached(
+      function: Integer
+      begin
+        Result := TInterlocked.CompareExchange(lReady, 0, 0);
+      end, i) then
+    begin
+      Result();
+      Assert.Fail('The pool never started every worker');
+    end;
   end;
 end;
 
@@ -557,8 +577,7 @@ end;
 procedure TTestSchedulerContracts.MaxAsyncWorkersSurviveAFullQueue;
 var
   i, lCapacity, lDone, lWorkers: Integer;
-  lCount: TmaxProc;
-  lRelease: TEvent;
+  lCount, lRelease: TmaxProc;
   lScheduler: IEventNexusScheduler;
 begin
   // The limits of the adapter.
@@ -569,28 +588,21 @@ begin
   while lCapacity < lWorkers * 256 do
     lCapacity := lCapacity * 2;
   lDone := 0;
-  lRelease := TEvent.Create(nil, True, False, '');
-  try
-    lCount :=
-      procedure
-      begin
-        TInterlocked.Increment(lDone);
-      end;
-    lScheduler := CreateMaxAsyncScheduler;
-    HoldWorkers(lScheduler, lWorkers, lRelease, lCount);
-    for i := 1 to lCapacity do
-      lScheduler.RunAsync(lCount);
-    lRelease.SetEvent;
-    Check(TSpinWait.SpinUntil(
-      function: Boolean
-      begin
-        Result := TInterlocked.CompareExchange(lDone, 0, 0) = lWorkers + lCapacity;
-      end, 10000), 'Every worker waits for a free place that only a worker can make');
-  finally
-    lRelease.SetEvent;
-    lScheduler := nil;
-    lRelease.Free;
-  end;
+  lCount :=
+    procedure
+    begin
+      TInterlocked.Increment(lDone);
+    end;
+  lScheduler := CreateMaxAsyncScheduler;
+  lRelease := HoldWorkers(lScheduler, lWorkers, lCount);
+  for i := 1 to lCapacity do
+    lScheduler.RunAsync(lCount);
+  lRelease();
+  Check(CountReached(
+    function: Integer
+    begin
+      Result := TInterlocked.CompareExchange(lDone, 0, 0);
+    end, lWorkers + lCapacity), 'Every worker waits for a free place that only a worker can make');
 end;
 
 procedure TTestSchedulerContracts.MaxAsyncEnqueueFailureFallsBackOffThread;

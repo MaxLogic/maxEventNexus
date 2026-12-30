@@ -39,6 +39,8 @@ type
     procedure RejectedBatchReleasesBoxes;
     procedure DeadMainCannotRejectLiveAsync;
     procedure CancelAfterSubmission;
+    procedure BacklogNeedsNoStack;
+    procedure AbandonedBacklogKeepsTheTopicAlive;
   end;
 
 implementation
@@ -133,6 +135,66 @@ begin
   CheckEquals(0, lHits);
   CheckEquals(2, lCount);
   Check(not lSub.IsActive);
+end;
+
+// A worker runs the rest of a Background backlog inline. Each event must not call the next one.
+procedure TTestDeferredReset.BacklogNeedsNoStack;
+const
+  cPosts = 50000;
+var
+  i, lBad, lHits: Integer;
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+begin
+  lBad := 0;
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+      if aValue <> lHits then
+        Inc(lBad);
+    end, TmaxDelivery.Background);
+  for i := 1 to cPosts do
+    maxBusObj(lBus).Post<Integer>(i);
+  CheckEquals(1, lHeld.Queue.Count);
+  RunTestWorker(lHeld.Drain);
+  CheckEquals(cPosts, lHits);
+  CheckEquals(0, lBad, 'The backlog must keep post order');
+  Check(lSub.IsActive);
+end;
+
+procedure TTestDeferredReset.AbandonedBacklogKeepsTheTopicAlive;
+var
+  i, lHits: Integer;
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Background);
+  for i := 1 to 50000 do
+    maxBusObj(lBus).Post<Integer>(i);
+  lSub.Unsubscribe;
+  lHeld.Drain;
+  CheckEquals(0, lHits);
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Background);
+  maxBusObj(lBus).Post<Integer>(1);
+  lHeld.Drain;
+  CheckEquals(1, lHits, 'Skipping the old events stopped the topic');
 end;
 
 procedure TTestDeferredReset.OldCompletionCannotAdvanceNewQueue;

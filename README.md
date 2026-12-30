@@ -129,7 +129,7 @@ Both modes also work with `AutoSubscribe`. One topic uses at most one worker per
 
 A named signal without a payload has no such queue. Each `Async` or `Parallel` callback is scheduled on its own and can overlap another one.
 
-The maxAsync queue is bounded. A thread that posts to a full queue waits for space. A handler waits only briefly, because the workers must keep running. If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
+The maxAsync queue is bounded. A thread that posts to a full queue waits for space. A handler on one of its workers waits only briefly, because the workers must keep running. If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
 
 ## Mailbox delivery
 
@@ -228,7 +228,7 @@ For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueueP
 
 ## Sticky replay and coalescing
 
-Use sticky replay when a new subscriber needs the last known value. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` methods get the retained signal or payload too. Payloads arrive after all methods of the object are registered. Each new registration of an object replays it again.
+Use sticky replay when a new subscriber needs the last known value. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. The replay comes before later events and does not need space in a bounded queue. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` methods get the retained signal or payload too. Payloads arrive after all methods of the object are registered. Each new registration of an object replays it again.
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 

@@ -3,10 +3,11 @@ unit MaxEventNexus.StickyLifetime.Tests;
 interface
 
 uses
-  System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
+  System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils, System.TypInfo,
   DUnitX.TestFramework,
   maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.Adapter,
-  maxLogic.EventNexus.Threading.RawThread, MaxEventNexus.Main.Tests, MaxEventNexus.Testing;
+  maxLogic.EventNexus.Threading.RawThread, MaxEventNexus.DeferredReset.Tests, MaxEventNexus.Main.Tests,
+  MaxEventNexus.Testing;
 
 type
   [TestFixture]
@@ -17,6 +18,9 @@ type
     procedure RejectedCoalesced;
     procedure RejectedNamed;
     procedure RejectedReplay;
+    procedure BackgroundReplayKeepsItsPlace;
+    procedure MainReplayKeepsItsPlace;
+    procedure FullQueueNeverBlocksOrDropsAReplay;
     procedure ReplaySubmissionFailure;
     procedure ReplayHandlerFailure;
     procedure ClearReleasesPayload;
@@ -56,6 +60,120 @@ type
 function TRejectReplayScheduler.CreateProcThread(const aProc: TmaxProc; aDelayMs: Integer): TThread;
 begin
   raise Exception.Create('replay rejected');
+end;
+
+// The scheduler still holds the replay when the next post arrives.
+procedure TTestStickyLifetime.BackgroundReplayKeepsItsPlace;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lSeen: string;
+  lSub: ImaxSubscription;
+begin
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  maxBusObj(lBus).Post<Integer>(1);
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lSeen := lSeen + IntToStr(aValue);
+    end, Background);
+  RunTestWorker(
+    procedure
+    begin
+      maxBusObj(lBus).Post<Integer>(2);
+    end);
+  lHeld.Drain;
+  CheckEquals('12', lSeen);
+  CheckEquals(2, maxBusObj(lBus).GetStatsFor<Integer>.DeliveredTotal);
+  Check(lSub.IsActive);
+end;
+
+procedure TTestStickyLifetime.MainReplayKeepsItsPlace;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lSeen: string;
+  lSub: ImaxSubscription;
+begin
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  maxBusObj(lBus).Post<Integer>(1);
+  maxSetMainThreadPolicy(DegradeToAsync);
+  try
+    RunTestWorker(
+      procedure
+      begin
+        lSub := maxBusObj(lBus).Subscribe<Integer>(
+          procedure(const aValue: Integer)
+          begin
+            lSeen := lSeen + IntToStr(aValue);
+          end, Main);
+      end);
+    maxBusObj(lBus).Post<Integer>(2);
+    lHeld.Drain;
+  finally
+    maxSetMainThreadPolicy(DegradeToPosting);
+  end;
+  CheckEquals('12', lSeen);
+  Check(lSub.IsActive);
+end;
+
+// A handler fills the only place of its topic and then adds a subscriber.
+procedure TTestStickyLifetime.FullQueueNeverBlocksOrDropsAReplay;
+var
+  lBus: ImaxBus;
+  lFirst, lLate: string;
+  lOverflow: TmaxOverflow;
+  lPolicy: TmaxQueuePolicy;
+  lSubs: array[1..2] of ImaxSubscription;
+  lWorker: TThread;
+begin
+  for lOverflow := Low(TmaxOverflow) to High(TmaxOverflow) do
+  begin
+    lFirst := '';
+    lLate := '';
+    lBus := TmaxBus.Create(THeldScheduler.Create);
+    maxBusObj(lBus).EnableSticky<Integer>(True);
+    lPolicy := SingleSlotBlockPolicy;
+    lPolicy.Overflow := lOverflow;
+    lPolicy.DeadlineUs := 5000000;
+    maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
+    lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lFirst := lFirst + IntToStr(aValue);
+        if aValue <> 1 then
+          Exit;
+        maxBusObj(lBus).Post<Integer>(2);
+        lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
+          procedure(const aLate: Integer)
+          begin
+            lLate := lLate + IntToStr(aLate);
+          end);
+      end);
+    lWorker := NewTestWorker(
+      procedure
+      begin
+        maxBusObj(lBus).Post<Integer>(1);
+      end);
+    try
+      lWorker.Start;
+      if not TSpinWait.SpinUntil(
+        function: Boolean
+        begin
+          Result := lWorker.Finished;
+        end, 2000) then
+        // Clear releases a blocked thread.
+        lBus.Clear;
+      lWorker.WaitFor;
+    finally
+      lWorker.Free;
+    end;
+    CheckEquals('12/2', lFirst + '/' + lLate, GetEnumName(TypeInfo(TmaxOverflow), Ord(lOverflow)));
+  end;
 end;
 
 procedure TTestStickyLifetime.ReplaySubmissionFailure;

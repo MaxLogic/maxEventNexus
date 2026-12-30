@@ -6,7 +6,7 @@ uses
   System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
   DUnitX.TestFramework,
   maxLogic.EventNexus.Core, maxLogic.EventNexus.Threading.Adapter, maxLogic.EventNexus.Threading.TTask,
-  MaxEventNexus.DeferredReset.Tests, MaxEventNexus.Testing;
+  MaxEventNexus.Coalesce.Tests, MaxEventNexus.DeferredReset.Tests, MaxEventNexus.Testing;
 
 type
   [TestFixture]
@@ -25,6 +25,7 @@ type
     procedure ReplayNeverRepeatsOrSkipsAnEvent;
     procedure PostingReplayComesBeforeLaterPosts;
     procedure ExplicitPostingReplayComesBeforeLaterPosts;
+    procedure PostingAndAsyncReplaysShareASingleSlot;
   end;
 
 implementation
@@ -87,6 +88,20 @@ type
     Hits: Integer;
     [maxSubscribe]
     procedure Receive(const aValue: Integer);
+  end;
+
+  TMixedEvent = record
+    Value: Integer;
+  end;
+
+  // Its Async method posts to the topic that replays to it.
+  TMixedReceiver = class
+  public
+    Direct, Queued: string;
+    [maxSubscribe]
+    procedure OnDirect(const aValue: TMixedEvent);
+    [maxSubscribe(TmaxDelivery.Async)]
+    procedure OnQueued(const aValue: TMixedEvent);
   end;
 
   TSequenceReceiver = class
@@ -161,6 +176,26 @@ begin
   Inc(Hits);
   if Hits = 1 then
     raise EConvertError.Create('expected');
+end;
+
+procedure PostMixed(aValue: Integer);
+var
+  lEvent: TMixedEvent;
+begin
+  lEvent.Value := aValue;
+  maxBusObj(maxBus).Post<TMixedEvent>(lEvent);
+end;
+
+procedure TMixedReceiver.OnDirect(const aValue: TMixedEvent);
+begin
+  Direct := Direct + IntToStr(aValue.Value);
+end;
+
+procedure TMixedReceiver.OnQueued(const aValue: TMixedEvent);
+begin
+  Queued := Queued + IntToStr(aValue.Value);
+  if aValue.Value = 1 then
+    PostMixed(2);
 end;
 
 procedure TSequenceReceiver.Count(const aValue: Integer);
@@ -435,6 +470,44 @@ begin
     begin
       lReceiver := TSequenceReceiver.Create;
       Result := CountSequenceFaults(lReceiver, maxBusObj(maxBus).Subscribe<Integer>(lReceiver.Count));
+    end);
+end;
+
+procedure TTestAutoReplay.PostingAndAsyncReplaysShareASingleSlot;
+begin
+  // The scheduler runs the Async method at once, as the last fallback of the built-in schedulers does.
+  RunSticky(TZeroDelayInlineScheduler.Create,
+    procedure(aBus: TmaxBus; aHeld: THeldScheduler)
+    var
+      lReceiver: TMixedReceiver;
+      lWorker: TThread;
+    begin
+      aBus.EnableSticky<TMixedEvent>(True);
+      aBus.SetPolicyFor<TMixedEvent>(SingleSlotBlockPolicy);
+      PostMixed(1);
+      lReceiver := TMixedReceiver.Create;
+      lWorker := NewTestWorker(
+        procedure
+        begin
+          AutoSubscribe(lReceiver);
+        end);
+      try
+        lWorker.Start;
+        if not TSpinWait.SpinUntil(
+          function: Boolean
+          begin
+            Result := lWorker.Finished;
+          end, 2000) then
+          // Clear releases a blocked thread.
+          aBus.Clear;
+        lWorker.WaitFor;
+        CheckEquals('12/12', lReceiver.Direct + '/' + lReceiver.Queued);
+      finally
+        lWorker.Free;
+        AutoUnsubscribe(lReceiver);
+        lReceiver.Free;
+        aBus.EnableSticky<TMixedEvent>(False);
+      end;
     end);
 end;
 
