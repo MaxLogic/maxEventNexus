@@ -65,10 +65,10 @@ if defined PAL_EXE (
   set "DAK_PASCAL_ANALYZER=1"
 ) else (
   findstr /C:"PascalAnalyzer.Path=<empty>" "%OUT_DIR%\doctor.txt" >nul
-  if %ERRORLEVEL%==0 (
-    set "DAK_PASCAL_ANALYZER=0"
-  ) else (
+  if errorlevel 1 (
     set "DAK_PASCAL_ANALYZER=1"
+  ) else (
+    set "DAK_PASCAL_ANALYZER=0"
   )
 )
 
@@ -87,7 +87,7 @@ if exist "%THRESHOLD_BACKUP%" (
 if not exist "%OUT_DIR%\summary.md" (
   type "%OUT_DIR%\analyze.log"
   set "EXITCODE=%ANALYZE_EXIT%"
-  if "%EXITCODE%"=="0" set "EXITCODE=1"
+  if "%ANALYZE_EXIT%"=="0" set "EXITCODE=1"
   goto :cleanup
 )
 

@@ -219,24 +219,26 @@ var
   var
     lIdx: Integer;
     lLock: TObject;
-    lValue: Integer;
+    lSub: ImaxSubscription;
   begin
     lAsyncDone := TEvent.Create(nil, True, False, '');
     lLock := TObject.Create;
     lAsyncHits := 0;
     try
       lBus.Clear;
-      maxBusObj(lBus).Subscribe<Integer>(
+      lSub := maxBusObj(lBus).Subscribe<Integer>(
         procedure(const aEvent: Integer)
+        var
+          lReady: Boolean;
         begin
           TMonitor.Enter(lLock);
           try
             Inc(lAsyncHits);
-            lValue := lAsyncHits;
+            lReady := lAsyncHits = cAsyncPosts;
           finally
             TMonitor.Exit(lLock);
           end;
-          if lValue = cAsyncPosts then
+          if lReady then
             lAsyncDone.SetEvent;
         end,
         TmaxDelivery.Async);
@@ -247,6 +249,8 @@ var
       if lAsyncHits <> cAsyncPosts then
         raise Exception.CreateFmt('Stress async phase expected %d hits but got %d', [cAsyncPosts, lAsyncHits]);
     finally
+      if lSub <> nil then
+        lSub.WaitAndUnsubscribe(5000);
       lLock.Free;
       lAsyncDone.Free;
     end;
@@ -256,24 +260,26 @@ var
   var
     lIdx: Integer;
     lLock: TObject;
-    lValue: Integer;
+    lSub: ImaxSubscription;
   begin
     lDelayedDone := TEvent.Create(nil, True, False, '');
     lLock := TObject.Create;
     lDelayedHits := 0;
     try
       lBus.Clear;
-      lBus.SubscribeNamed('stress.delayed',
+      lSub := lBus.SubscribeNamed('stress.delayed',
         procedure
+        var
+          lReady: Boolean;
         begin
           TMonitor.Enter(lLock);
           try
             Inc(lDelayedHits);
-            lValue := lDelayedHits;
+            lReady := lDelayedHits = cDelayedPosts;
           finally
             TMonitor.Exit(lLock);
           end;
-          if lValue = cDelayedPosts then
+          if lReady then
             lDelayedDone.SetEvent;
         end,
         TmaxDelivery.Posting);
@@ -285,6 +291,8 @@ var
         raise Exception.CreateFmt('Stress delayed-post phase expected %d hits but got %d',
           [cDelayedPosts, lDelayedHits]);
     finally
+      if lSub <> nil then
+        lSub.WaitAndUnsubscribe(5000);
       lLock.Free;
       lDelayedDone.Free;
     end;
@@ -294,6 +302,7 @@ var
   var
     lEvent: TKeyed;
     lIdx: Integer;
+    lSub: ImaxSubscription;
   begin
     lCoalesceDone := TEvent.Create(nil, True, False, '');
     lCoalesceHits := 0;
@@ -307,19 +316,22 @@ var
           Result := aValue.Key;
         end,
         0);
-      maxBusObj(lBus).Subscribe<TKeyed>(
+      lSub := maxBusObj(lBus).Subscribe<TKeyed>(
         procedure(const aValue: TKeyed)
+        var
+          lReady: Boolean;
         begin
           TMonitor.Enter(lCoalesceLock);
           try
             lDeliveredByKey.AddOrSetValue(aValue.Key, aValue.Value);
             Inc(lCoalesceHits);
-            if (lDeliveredByKey.Count = 2) and lDeliveredByKey.ContainsKey('A') and lDeliveredByKey.ContainsKey('B') and
-              (lDeliveredByKey['A'] = 100) and (lDeliveredByKey['B'] = 200) then
-              lCoalesceDone.SetEvent;
+            lReady := (lDeliveredByKey.Count = 2) and lDeliveredByKey.ContainsKey('A') and lDeliveredByKey.ContainsKey('B') and
+              (lDeliveredByKey['A'] = 100) and (lDeliveredByKey['B'] = 200);
           finally
             TMonitor.Exit(lCoalesceLock);
           end;
+          if lReady then
+            lCoalesceDone.SetEvent;
         end,
         TmaxDelivery.Posting);
       for lIdx := 1 to 100 do
@@ -339,6 +351,8 @@ var
       if lCoalesceHits < 2 then
         raise Exception.CreateFmt('Stress coalesce phase expected at least 2 deliveries but got %d', [lCoalesceHits]);
     finally
+      if lSub <> nil then
+        lSub.WaitAndUnsubscribe(5000);
       lDeliveredByKey.Free;
       lCoalesceLock.Free;
       lCoalesceDone.Free;

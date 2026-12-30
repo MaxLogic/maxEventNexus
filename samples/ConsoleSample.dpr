@@ -37,6 +37,9 @@ end;
     lBusObj: TmaxBus;
     lPolicy: TmaxQueuePolicy;
     lSub: ImaxSubscription;
+    lNamedSub: ImaxSubscription;
+    lGuidSub: ImaxSubscription;
+    lAsyncSub: ImaxSubscription;
     lSchedulerArg: string;
 
 procedure OnInt(const aValue: Integer);
@@ -102,9 +105,9 @@ end;
     lBusObj.EnableSticky<Integer>(True);
     lBusObj.EnableCoalesceOf<Integer>(KeyOfInt);
     lSub := lBusObj.Subscribe<Integer>(OnInt);
-    lBusObj.SubscribeNamed('tick', OnNamed);
-    lBusObj.SubscribeGuidOf<ITextMsg>(OnGuid);
-    lBusObj.Subscribe<string>(OnAsync, TmaxDelivery.Async);
+    lNamedSub := lBusObj.SubscribeNamed('tick', OnNamed);
+    lGuidSub := lBusObj.SubscribeGuidOf<ITextMsg>(OnGuid);
+    lAsyncSub := lBusObj.Subscribe<string>(OnAsync, TmaxDelivery.Async);
 
   lBusObj.Post<Integer>(1);
   lBusObj.Post<Integer>(2);
@@ -115,5 +118,8 @@ end;
   lBusObj.PostGuidOf<ITextMsg>(TTextMsg.Create('hello'));
   lBusObj.Post<string>('world');
   Sleep(50);
+  lAsyncSub.Unsubscribe;
+  lGuidSub.Unsubscribe;
+  lNamedSub.Unsubscribe;
   lSub.Unsubscribe;
 end.

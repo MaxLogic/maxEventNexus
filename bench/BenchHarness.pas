@@ -210,8 +210,10 @@ procedure TMailboxProducer.Execute;
 var
   i: Integer;
   lAccepted: Boolean;
+  lReceiver: TMailboxReceiverThread;
 begin
   try
+    lReceiver := fReceiver;
     for i := 1 to fEvents do
     begin
       case fMode of
@@ -219,8 +221,8 @@ begin
           lAccepted := fMailbox.TryPost(
             procedure
             begin
-              if TInterlocked.Increment(fReceiver.fPumped) = fReceiver.fExpectedTotal then
-                fReceiver.fDone.SetEvent;
+              if TInterlocked.Increment(lReceiver.fPumped) = lReceiver.fExpectedTotal then
+                lReceiver.fDone.SetEvent;
             end);
         BenchmarkMailboxBus:
           begin
@@ -563,6 +565,8 @@ begin
   end;
 
   lReceiver.Terminate;
+  if lMailbox <> nil then
+    lMailbox.Close(True);
   lReceiver.WaitFor;
   lReceiver.Free;
   lReady.Free;
