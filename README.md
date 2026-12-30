@@ -75,7 +75,7 @@ Names use Foundation's `TFastCaseAwareComparer.OrdinalIgnoreCase`. Posting `ŁOD
 
 For a group of methods on one object, enable method RTTI and call `AutoSubscribe(lReceiver)`. An instance procedure marked `[maxSubscribe]` takes one value or `const` parameter. The parameter type selects the route. An interface with a GUID uses the GUID route. With `[maxSubscribe('orders.ready')]`, a parameterless procedure handles the signal and a procedure with one parameter handles a named payload.
 
-Calling `AutoSubscribe` again replaces the object's previous automatic registrations. Call `AutoUnsubscribe(lReceiver)` before destroying it. See [AutoSubscribeSample](samples/AutoSubscribeSample.dpr) for the RTTI directive and [receiver shutdown](#receiver-shutdown) for waitable registration.
+Calling `AutoSubscribe` again replaces the object's previous automatic registrations. An invalid signature leaves no methods registered. A sticky signal handler can call `AutoUnsubscribe(Self)` to stop the entire group during registration. Call `AutoUnsubscribe(lReceiver)` before destroying it. See [AutoSubscribeSample](samples/AutoSubscribeSample.dpr) for the RTTI directive and [receiver shutdown](#receiver-shutdown) for waitable registration.
 
 ### Shared and isolated buses
 
@@ -157,6 +157,8 @@ end;
 
 The other routes use `SubscribeNamedIn`, `SubscribeNamedOfIn<T>` and `SubscribeGuidOfIn<T>`. The [worker example](samples/MailboxWorkerIntegrationSample.dpr) uses two mailboxes so commands go to the worker and progress comes back to the caller.
 
+`PumpOne` skips cancelled entries and waits for one live callback within the original timeout. A zero timeout checks the queue without waiting.
+
 A mailbox starts with an unbounded FIFO queue. All subscriptions and direct `TryPost` calls share its capacity. Set `TmaxMailboxPolicy` at construction to use `MailboxDropNewest`, `MailboxDropOldest`, `MailboxBlock` or `MailboxDeadline`. A topic's queue policy has no effect on mailbox capacity. A blocking post to a full mailbox can deadlock if the posting thread is the only one that can pump it.
 
 `Close(False)` rejects new work and lets the owner drain the queue. `Close(True)` discards pending items. An item the owner already took from the queue may still finish.
@@ -200,11 +202,11 @@ Use `Post` when you don't need to know whether the bus accepted an event. `TryPo
 | `Queued` | The topic was busy, the bus deferred dispatch, or a mailbox accepted the item. |
 | `DispatchedInline` | The bus processed the post inline. It may have cached a value or scheduled a handler to run later. |
 
-A post result describes what the bus knew when it returned. One mailbox can reject an event while another accepts it. Check `DroppedTotal` for later drops.
+A post result describes what the bus knew when it returned. Skipping a dead or unsubscribed receiver counts as a successful no-op. One mailbox can reject an event while another accepts it. Check `DroppedTotal` for later drops.
 
 All three posting styles can raise `EmaxDispatchError` for synchronous handler failures. The thread draining a topic finishes the accepted work before reporting the errors. Inspect `Details` for the topic, delivery mode, subscriber kind, token, index and exception. `PostMany<T>`, `PostManyNamedOf<T>` and `PostManyGuidOf<T>` post in input order and combine dispatch errors at the end of the batch.
 
-Register a callback with `maxSetAsyncErrorHandler` to observe failures from scheduled callbacks, coalesced flushes and delayed posts. Without a hook, the publisher can miss those failures.
+Register a callback with `maxSetAsyncErrorHandler` to observe failures from scheduled callbacks, coalesced flushes and delayed posts. If a sticky replay drains a waiting post, the hook receives that post's errors and registration returns the subscription handle. Each failed `Main` or `Background` callback reaches the hook once. When the callback runs inline, its error also reaches the poster even if the next subscriber runs later. Without a hook, the publisher can miss those failures.
 
 ## Queue policies
 
@@ -224,11 +226,11 @@ maxSetQueuePresetForType(TypeInfo(TOrderPlaced), TmaxQueuePreset.Action);
 
 These helpers and `maxSetQueuePresetGuid` configure the shared bus. For an isolated bus, call the corresponding `SetQueuePreset*` methods on its `TmaxBus`.
 
-For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueuePolicy` and call `SetPolicyFor<T>`, `SetPolicyNamed` or `SetPolicyGuidOf<T>`. An explicit policy wins. A named payload otherwise uses the name preset, then the payload type preset, then `Unspecified`. Changing a preset updates topics that still inherit it.
+For a custom limit, set `MaxDepth`, `Overflow` and `DeadlineUs` on a `TmaxQueuePolicy` and call `SetPolicyFor<T>`, `SetPolicyNamed` or `SetPolicyGuidOf<T>`. An explicit policy wins. A named payload otherwise uses the name preset, then the payload type preset, then `Unspecified`. Changing a preset updates topics that still inherit it. Producers waiting for queue space recheck the new policy immediately.
 
 ## Sticky replay and coalescing
 
-Use sticky replay when a new subscriber needs the last known value. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. The replay comes before later events and does not need space in a bounded queue. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` methods get the retained signal or payload too. Payloads arrive after all methods of the object are registered. Each new registration of an object replays it again.
+Use sticky replay when a new subscriber needs the last value accepted by the topic. A post rejected by the topic queue leaves the previous value in place. `EnableSticky<T>(True)` and `EnableStickyNamed(name, True)` cache it for late subscribers. Replay follows the subscriber's delivery mode, so a handler can run during registration. The replay comes before later events and does not need space in a bounded queue. If the scheduler rejects a replay, the subscription stays active. The bus counts the exception and calls the async error hook if installed. `AutoSubscribe` methods get the retained signal or payload too. Payloads arrive after all methods of the object are registered. Each new registration of an object replays it again.
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 

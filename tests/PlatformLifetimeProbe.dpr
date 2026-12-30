@@ -4,19 +4,9 @@ program PlatformLifetimeProbe;
 
 uses
   System.Classes, System.SysUtils,
+  // This unit must finalize after the bus.
+  LateReceiver,
   maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.RawThread;
-
-type
-  TReceiver = class
-  public
-    class var Hits: Integer;
-    procedure Receive(const aValue: Integer);
-  end;
-
-procedure TReceiver.Receive(const aValue: Integer);
-begin
-  Inc(Hits, aValue);
-end;
 
 procedure RunProbe;
 var
@@ -66,6 +56,8 @@ begin
   if not lMailbox.PumpOne(1000) or (lThreadId <> lOwner) then
     raise Exception.Create('Owner-thread mailbox delivery failed');
   lQueued.Unsubscribe;
+  lWeak := maxBusObj(lBus).Subscribe<Integer>(LateTarget.Receive);
+  lWeak.Unsubscribe;
   lBus.Clear;
 end;
 

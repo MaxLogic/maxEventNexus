@@ -34,7 +34,11 @@ type
   [TestFixture]
   TTestDeferredReset = class(TmaxTestCase)
   published
+    procedure LastOwnerStopsAnotherTopic;
+    procedure BackgroundErrorsArriveOnce;
+    procedure BusReleaseStopsBackgroundBacklog;
     procedure HeldBatchesReleaseOnClear;
+    procedure InlineFailureReachesPosterBeforeHandoff;
     procedure OldCompletionCannotAdvanceNewQueue;
     procedure RejectedBatchReleasesBoxes;
     procedure DeadMainCannotRejectLiveAsync;
@@ -110,6 +114,40 @@ var
 begin
   lValue := TTrackedEvent.Create(aCount);
   maxBusObj(aBus).Post<IInterface>(lValue);
+end;
+
+procedure TTestDeferredReset.InlineFailureReachesPosterBeforeHandoff;
+var
+  lBus: ImaxBus;
+  lFailure: string;
+  lFirst, lNext: ImaxSubscription;
+  lHeld: THeldScheduler;
+  lHits: Integer;
+begin
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EConvertError.Create('inline');
+    end, TmaxDelivery.Main);
+  lNext := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Background);
+  try
+    maxBusObj(lBus).Post<Integer>(1);
+  except
+    on e: EmaxDispatchError do
+      lFailure := e.Details[0].ExceptionMessage;
+  end;
+  CheckEquals(0, lHits);
+  lHeld.Drain;
+  CheckEquals(1, lHits);
+  CheckEquals('inline', lFailure, 'The scheduled callback took the earlier synchronous failure');
+  Check(lFirst.IsActive and lNext.IsActive);
 end;
 
 procedure TTestDeferredReset.HeldBatchesReleaseOnClear;
@@ -358,6 +396,104 @@ begin
   CheckEquals(1, lCount);
   CheckEquals(0, TWeakTargetProbe.HitsInt);
   Check(not s2.IsActive);
+end;
+
+procedure TTestDeferredReset.BackgroundErrorsArriveOnce;
+var
+  lBus: ImaxBus;
+  lErrors: string;
+  lFirst, lSecond: ImaxSubscription;
+  lHeld: THeldScheduler;
+begin
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EConvertError.Create('a' + IntToStr(aValue));
+    end, TmaxDelivery.Background);
+  lSecond := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EAbort.Create('b' + IntToStr(aValue));
+    end, TmaxDelivery.Background);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      lErrors := lErrors + aError.Message + '/';
+    end);
+  try
+    maxBusObj(lBus).Post<Integer>(1);
+    maxBusObj(lBus).Post<Integer>(2);
+    RunTestWorker(lHeld.Drain);
+    CheckEquals('a1/b1/a2/b2/', lErrors);
+    CheckEquals(4, maxBusObj(lBus).GetTotals.ExceptionsTotal);
+    Check(lFirst.IsActive and lSecond.IsActive);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+end;
+
+procedure TTestDeferredReset.BusReleaseStopsBackgroundBacklog;
+var
+  i, lHits, lReleased: Integer;
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lScheduler: IEventNexusScheduler;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lReleased := 0;
+  lHeld := THeldScheduler.Create;
+  lScheduler := lHeld;
+  lBus := TmaxBus.Create(lScheduler);
+  lSub := maxBusObj(lBus).Subscribe<IInterface>(
+    procedure(const aValue: IInterface)
+    begin
+      Inc(lHits);
+      lBus := nil;
+    end, TmaxDelivery.Background);
+  for i := 1 to 50 do
+  begin
+    PostTracked(lBus, lReleased);
+    CheckEquals(0, lReleased, 'Premature release at post ' + IntToStr(i));
+  end;
+  RunTestWorker(lHeld.Drain);
+  CheckEquals(1, lHits);
+  CheckEquals(50, lReleased);
+  Check(not lSub.IsActive);
+end;
+
+procedure TTestDeferredReset.LastOwnerStopsAnotherTopic;
+var
+  lBus: ImaxBus;
+  lFirst, lSecond: ImaxSubscription;
+  lHeld: THeldScheduler;
+  lHits: Integer;
+  lScheduler: IEventNexusScheduler;
+begin
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lScheduler := lHeld;
+  lBus := TmaxBus.Create(lScheduler);
+  lFirst := lBus.SubscribeNamed('first',
+    procedure
+    begin
+      Inc(lHits);
+      lBus := nil;
+      lHeld.Step;
+    end, TmaxDelivery.Async);
+  lSecond := lBus.SubscribeNamed('second',
+    procedure
+    begin
+      Inc(lHits, 10);
+    end, TmaxDelivery.Async);
+  lBus.PostNamed('first');
+  lBus.PostNamed('second');
+  CheckEquals(2, lHeld.Queue.Count);
+  lHeld.Drain;
+  CheckEquals(1, lHits, 'The first callback became the owner of the second');
+  Check(not lFirst.IsActive and not lSecond.IsActive);
 end;
 
 initialization

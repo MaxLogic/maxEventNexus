@@ -13,6 +13,13 @@ type
   [TestFixture]
   TTestStickyLifetime = class(TmaxTestCase)
   published
+    procedure NamedUnsubscribeReleasesCapture;
+    procedure SelectorFailurePreservesOtherReceivers;
+    procedure NamedReplayDrainPreservesHandle;
+    procedure ReplayDrainPreservesHandle;
+    procedure RejectedPostKeepsAcceptedReplay;
+    procedure MailboxReplayContainsSelectorFailure;
+    procedure MailboxEvictionCanClose;
     procedure RejectedCallback;
     procedure RejectedTyped;
     procedure RejectedCoalesced;
@@ -684,6 +691,259 @@ begin
       end);
     CheckEquals(i, lHits);
     lSub.Unsubscribe;
+  end;
+end;
+
+procedure TTestStickyLifetime.ReplayDrainPreservesHandle;
+var
+  lBus: ImaxBus;
+  lErrors: string;
+  lFirst, lJoiner: ImaxSubscription;
+  lSeen: string;
+begin
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      if aValue = 2 then
+        raise EConvertError.Create('queued');
+    end);
+  maxBusObj(lBus).Post<Integer>(1);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      if aError is EmaxDispatchError then
+        lErrors := lErrors + EmaxDispatchError(aError).Details[0].ExceptionMessage;
+    end);
+  try
+    lJoiner := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lSeen := lSeen + IntToStr(aValue);
+        if aValue = 1 then
+          maxBusObj(lBus).Post<Integer>(2);
+      end);
+    Check(lFirst.IsActive and lJoiner.IsActive);
+    lJoiner.Unsubscribe;
+    maxBusObj(lBus).Post<Integer>(3);
+    CheckEquals('12', lSeen);
+    CheckEquals('queued', lErrors);
+  finally
+    maxSetAsyncErrorHandler(nil);
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestStickyLifetime.RejectedPostKeepsAcceptedReplay;
+var
+  lBus: ImaxBus;
+  lFirst, lLate: ImaxSubscription;
+  lPolicy: TmaxQueuePolicy;
+  lRejected: Boolean;
+  lReplay: Integer;
+begin
+  lReplay := 0;
+  lRejected := False;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  lPolicy := SingleSlotBlockPolicy;
+  lPolicy.Overflow := DropNewest;
+  maxBusObj(lBus).SetPolicyFor<Integer>(lPolicy);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      if aValue <> 1 then
+        Exit;
+      maxBusObj(lBus).Post<Integer>(2);
+      lRejected := not maxBusObj(lBus).TryPost<Integer>(3);
+    end);
+  maxBusObj(lBus).Post<Integer>(1);
+  lLate := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lReplay := aValue;
+    end);
+  Check(lRejected and lFirst.IsActive and lLate.IsActive);
+  CheckEquals(2, lReplay, 'A rejected post replaced the retained value');
+end;
+
+function KeyAfterFirst(const aValue: Integer): string;
+begin
+  if aValue = 1 then
+    raise EConvertError.Create('key failure');
+  Result := IntToStr(aValue);
+end;
+
+procedure TTestStickyLifetime.MailboxReplayContainsSelectorFailure;
+var
+  lBus: ImaxBus;
+  lErrors: string;
+  lMailbox: ImaxMailbox;
+  lSeen: Integer;
+  lSub: ImaxSubscription;
+begin
+  lSeen := 0;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  lMailbox := TmaxMailbox.Create;
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  maxBusObj(lBus).Post<Integer>(1);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      lErrors := lErrors + aError.Message;
+    end);
+  try
+    lSub := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+      procedure(const aValue: Integer)
+      begin
+        lSeen := aValue;
+      end, KeyAfterFirst);
+    Check(lSub.IsActive);
+    CheckEquals('key failure', lErrors);
+    CheckEquals(1, maxBusObj(lBus).GetTotals.ExceptionsTotal);
+    maxBusObj(lBus).Post<Integer>(2);
+    CheckEquals(1, lMailbox.PumpAll);
+    CheckEquals(2, lSeen);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+end;
+
+procedure TTestStickyLifetime.MailboxEvictionCanClose;
+var
+  lBus: ImaxBus;
+  lMailbox: ImaxMailbox;
+  lPolicy: TmaxMailboxPolicy;
+  lProbe: TTracked;
+  lSub: ImaxSubscription;
+begin
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  lPolicy := Default(TmaxMailboxPolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := MailboxDropOldest;
+  lMailbox := TmaxMailbox.Create(lPolicy);
+  lSub := maxBusObj(lBus).SubscribeNamedOfIn<IIntEvent>('probe', lMailbox,
+    procedure(const aValue: IIntEvent)
+    begin
+      raise Exception.Create('Discarded work was invoked');
+    end);
+  SendFinalizer(lBus, lProbe,
+    procedure
+    begin
+      lMailbox.Close(True);
+    end);
+  CheckEquals(1, lMailbox.PendingCount);
+  Check(lMailbox.TryPost(
+    procedure
+    begin
+      raise Exception.Create('The mailbox was closed');
+    end));
+  Check(lMailbox.IsClosed and lSub.IsActive);
+  CheckEquals(0, lMailbox.PendingCount, 'An entry was added after Close(True)');
+end;
+
+procedure TTestStickyLifetime.SelectorFailurePreservesOtherReceivers;
+var
+  lBus: ImaxBus;
+  lFirst, lBroken, lLast: ImaxSubscription;
+  lErrors: string;
+  lMailbox: ImaxMailbox;
+  lSeen: Integer;
+begin
+  lSeen := 0;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  lMailbox := TmaxMailbox.Create;
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EConvertError.Create('first');
+    end);
+  lBroken := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      Inc(lSeen, 10);
+    end, KeyAfterFirst);
+  lLast := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      Inc(lSeen);
+    end);
+  try
+    maxBusObj(lBus).Post<Integer>(1);
+  except
+    on e: EmaxDispatchError do
+      lErrors := e.Details[0].ExceptionMessage + '/' + e.Details[1].ExceptionMessage;
+  end;
+  CheckEquals('first/key failure', lErrors);
+  CheckEquals(1, lMailbox.PumpAll);
+  CheckEquals(1, lSeen);
+  Check(lFirst.IsActive and lBroken.IsActive and lLast.IsActive);
+end;
+
+procedure TTestStickyLifetime.NamedReplayDrainPreservesHandle;
+var
+  lBus: ImaxBus;
+  lErrors, lSeen: Integer;
+  lFirst, lJoiner: ImaxSubscription;
+begin
+  lSeen := 0;
+  lErrors := 0;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  maxBusObj(lBus).EnableStickyNamed('signal', True);
+  lFirst := lBus.SubscribeNamed('signal',
+    procedure
+    begin
+      if lSeen = 1 then
+        raise EConvertError.Create('queued');
+    end);
+  lBus.PostNamed('signal');
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      if aError is EmaxDispatchError then
+        Inc(lErrors);
+    end);
+  try
+    lJoiner := lBus.SubscribeNamed('signal',
+      procedure
+      begin
+        Inc(lSeen);
+        if lSeen = 1 then
+          lBus.PostNamed('signal');
+      end);
+    Check(lFirst.IsActive and lJoiner.IsActive);
+    lJoiner.Unsubscribe;
+    lBus.PostNamed('signal');
+    CheckEquals(2, lSeen);
+    CheckEquals(1, lErrors);
+  finally
+    maxSetAsyncErrorHandler(nil);
+    lBus.Clear;
+  end;
+end;
+
+procedure DropNamedReceiver(const aBus: ImaxBus; var aReleased: Integer);
+var
+  lSub: ImaxSubscription;
+begin
+  lSub := maxBusObj(aBus).SubscribeNamedIn('end', FullMailbox, TrackedCallback(aReleased));
+  aBus.PostNamed('end');
+  lSub.Unsubscribe;
+end;
+
+procedure TTestStickyLifetime.NamedUnsubscribeReleasesCapture;
+var
+  lBus: ImaxBus;
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  DropNamedReceiver(lBus, lReleased);
+  try
+    CheckEquals(1, lReleased, 'The topic still owns a detached handler');
+  finally
+    lBus.Clear;
   end;
 end;
 

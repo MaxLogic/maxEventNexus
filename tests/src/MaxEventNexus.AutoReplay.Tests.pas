@@ -16,6 +16,8 @@ type
     procedure JoinBusyTopic(const aCountFaults: TFunc<Integer>);
   published
     procedure EveryTopicFamilyReplays;
+    procedure SignalReplayCanLeaveTheGroup;
+    procedure InvalidRegistrationLeavesNoSignal;
     procedure KnownReceiverGetsNoSecondReplay;
     procedure NothingRetainedMeansNoReplay;
     procedure AsyncReplayComesBeforeLaterPosts;
@@ -54,6 +56,24 @@ type
     procedure OnGuid(const aValue: IReplayEvent);
   end;
 
+  TSignalReceiver = class
+  public
+    Hits: Integer;
+    [maxSubscribe(cSignal)]
+    procedure Leave;
+    [maxSubscribe]
+    procedure Receive(const aValue: Integer);
+  end;
+
+  TInvalidReceiver = class
+  public
+    Hits: Integer;
+    [maxSubscribe(cSignal)]
+    procedure OnSignal;
+    [maxSubscribe]
+    procedure Invalid(var aValue: Integer);
+  end;
+
   TAsyncReceiver = class
   public
     Seen: string;
@@ -71,7 +91,7 @@ type
     procedure Second(const aValue: string);
   end;
 
-  // Its signal method runs in the middle of the registration.
+  // The signal replay posts while the payload methods are still unpublished.
   TInterruptedReceiver = class
   public
     Hits: Integer;
@@ -135,6 +155,27 @@ end;
 procedure TFamilyReceiver.OnGuid(const aValue: IReplayEvent);
 begin
   Seen := Seen + 'G';
+end;
+
+procedure TSignalReceiver.Leave;
+begin
+  Inc(Hits);
+  AutoUnsubscribe(Self);
+end;
+
+procedure TSignalReceiver.Receive(const aValue: Integer);
+begin
+  Inc(Hits);
+end;
+
+procedure TInvalidReceiver.OnSignal;
+begin
+  Inc(Hits);
+end;
+
+procedure TInvalidReceiver.Invalid(var aValue: Integer);
+begin
+  Inc(aValue);
 end;
 
 procedure TAsyncReceiver.Receive(const aValue: Integer);
@@ -271,6 +312,51 @@ begin
         lReceiver.Free;
       end;
     end);
+end;
+
+procedure TTestAutoReplay.SignalReplayCanLeaveTheGroup;
+var
+  lGroup: ImaxSubscription;
+  lReceiver: TSignalReceiver;
+begin
+  lReceiver := TSignalReceiver.Create;
+  maxBusObj.EnableStickyNamed(cSignal, True);
+  try
+    maxBus.PostNamed(cSignal);
+    lGroup := AutoSubscribeWaitable(lReceiver);
+    CheckEquals(1, lReceiver.Hits);
+    maxBus.PostNamed(cSignal);
+    maxBusObj.Post<Integer>(1);
+    CheckEquals(1, lReceiver.Hits, 'AutoUnsubscribe in the signal replay must stop the whole group');
+    Check(not lGroup.IsActive);
+  finally
+    maxBusObj.EnableStickyNamed(cSignal, False);
+    AutoUnsubscribe(lReceiver);
+    lReceiver.Free;
+  end;
+end;
+
+procedure TTestAutoReplay.InvalidRegistrationLeavesNoSignal;
+var
+  lReceiver: TInvalidReceiver;
+  lRejected: Boolean;
+begin
+  lReceiver := TInvalidReceiver.Create;
+  try
+    lRejected := False;
+    try
+      AutoSubscribe(lReceiver);
+    except
+      on EmaxInvalidSubscription do
+        lRejected := True;
+    end;
+    Check(lRejected);
+    maxBus.PostNamed(cSignal);
+    CheckEquals(0, lReceiver.Hits, 'A rejected registration left an active signal handler');
+  finally
+    AutoUnsubscribe(lReceiver);
+    lReceiver.Free;
+  end;
 end;
 
 procedure TTestAutoReplay.KnownReceiverGetsNoSecondReplay;

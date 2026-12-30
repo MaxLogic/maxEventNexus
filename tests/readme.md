@@ -33,7 +33,7 @@ tests\MaxEventNexusTests.exe --run:MaxEventNexus.MailboxIdentity.Tests.TTestMail
 tests\MaxEventNexusTests.exe --stress-suite
 ```
 
-The [platform probe](PlatformLifetimeProbe.dpr) is a standalone check for live and destroyed weak targets and mailbox delivery on the owner thread. Compile it for the OS you want to test.
+The [platform probe](PlatformLifetimeProbe.dpr) checks live and destroyed weak targets, owner-thread mailbox delivery, and [receiver cleanup](LateReceiver.pas) after the bus unit finalizes. Both PASS lines and exit code zero are required. Compile it for the OS you want to test.
 
 ## Integrated checks
 

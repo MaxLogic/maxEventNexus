@@ -3,8 +3,8 @@ unit maxLogic.EventNexus.Mailbox;
 interface
 
 uses
-  Classes, SysUtils, TypInfo,
-  System.Diagnostics, System.Generics.Collections, System.Generics.Defaults,
+  System.Classes, System.Diagnostics, System.Generics.Collections, System.Generics.Defaults,
+  System.SyncObjs, System.SysUtils, System.TypInfo,
   maxLogic.EventNexus.Threading.Adapter;
 
 const
@@ -60,6 +60,15 @@ type
     function TryPostCoalescedItem(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem): Boolean;
     procedure PurgeOwner(const aOwner: TObject; aGeneration: Int64);
   end;
+
+  // The bus keeps this reference so it can purge pending work even after unsubscribe.
+  ImaxMailboxReference = interface
+    ['{6EAA760F-0907-4116-B06E-1D157B047D3D}']
+    function Identity: TObject;
+    function Pin: ImaxBusMailbox;
+    procedure Detach;
+  end;
+
   TmaxMailbox = class(TInterfacedObject, ImaxMailbox, ImaxBusMailbox)
   private
     fClosed: Boolean;
@@ -68,21 +77,27 @@ type
     fOwnerThreadId: TThreadID;
     fPolicy: TmaxMailboxPolicy;
     fQueue: TQueue<TmaxMailboxQueueEntry>;
-    procedure ClearPendingEntries;
+    fReference: ImaxMailboxReference;
+    function TryPin: ImaxBusMailbox;
+    procedure DiscardLocked(aRemoved: TObjectList<TmaxMailboxQueueEntry>; aAll: Boolean;
+      aOwner: TObject; aGeneration: Int64);
+    function TakeNext(aTimeoutMs: Cardinal; const aStarted: TStopwatch): TmaxMailboxQueueEntry;
     class function DeadlineMsFromPolicy(const aPolicy: TmaxMailboxPolicy): Int64; static;
-    procedure DropOldestLocked;
+    function DropOldestLocked: TmaxMailboxQueueEntry;
     procedure EnsureCurrentThread;
     procedure EnqueueLocked(const aEntry: TmaxMailboxQueueEntry);
     function HasPendingCapacityLocked: Boolean;
     class function NormalizePolicy(const aPolicy: TmaxMailboxPolicy): TmaxMailboxPolicy; static;
     procedure RemoveCoalesceIdentityForEntry(const aEntry: TmaxMailboxQueueEntry);
-    function TryReplacePendingLocked(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem): Boolean;
+    function TryReplacePendingLocked(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem;
+      out aPrevious: ImaxMailboxWorkItem): Boolean;
     function TryPostWorkItem(const aItem: ImaxMailboxWorkItem; aHasCoalesceIdentity: Boolean;
       const aCoalesceIdentity: string): Boolean;
     function TryWaitForCapacityLocked(const aStarted: TStopwatch; aDeadlineMs: Int64): Boolean;
   public
     constructor Create; overload;
     constructor Create(const aPolicy: TmaxMailboxPolicy); overload;
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
     function IsCurrent: Boolean;
     function Describe: string;
@@ -98,9 +113,23 @@ type
     function TryPostCoalescedItem(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem): Boolean;
     procedure PurgeOwner(const aOwner: TObject; aGeneration: Int64);
   end;
+
+function MailboxReference(const aMailbox: ImaxBusMailbox): ImaxMailboxReference;
+
 implementation
 
 type
+  TMailboxReference = class(TInterfacedObject, ImaxMailboxReference)
+  private
+    fOwner: TmaxMailbox;
+    fAdapter: ImaxBusMailbox;
+  public
+    constructor Create(aOwner: TmaxMailbox; const aAdapter: ImaxBusMailbox);
+    function Identity: TObject;
+    function Pin: ImaxBusMailbox;
+    procedure Detach;
+  end;
+
   TmaxMailboxProcItem = class(TInterfacedObject, ImaxMailboxWorkItem)
   private
     fProc: TmaxProc;
@@ -109,6 +138,56 @@ type
     function ShouldPurge(const aOwner: TObject; aGeneration: Int64): Boolean;
     function Invoke: Boolean;
   end;
+
+function MailboxReference(const aMailbox: ImaxBusMailbox): ImaxMailboxReference;
+var
+  lOwner: TObject;
+begin
+  lOwner := aMailbox.GetObject;
+  if lOwner is TmaxMailbox then
+    Result := TmaxMailbox(lOwner).fReference
+  else
+    // An external adapter without a pin protocol must supply a real reference.
+    Result := TMailboxReference.Create(nil, aMailbox);
+end;
+
+constructor TMailboxReference.Create(aOwner: TmaxMailbox; const aAdapter: ImaxBusMailbox);
+begin
+  inherited Create;
+  fOwner := aOwner;
+  fAdapter := aAdapter;
+end;
+
+function TMailboxReference.Identity: TObject;
+begin
+  if fAdapter <> nil then
+    Exit(fAdapter.GetObject);
+  // Only for pointer comparison. Pin before using the mailbox.
+  Result := fOwner;
+end;
+
+function TMailboxReference.Pin: ImaxBusMailbox;
+begin
+  TMonitor.Enter(Self);
+  try
+    if fOwner <> nil then
+      Result := fOwner.TryPin
+    else
+      Result := fAdapter;
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+procedure TMailboxReference.Detach;
+begin
+  TMonitor.Enter(Self);
+  try
+    fOwner := nil;
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
 
 constructor TmaxMailboxQueueEntry.Create(const aWorkItem: ImaxMailboxWorkItem; const aCoalesceIdentity: string;
   aHasCoalesceIdentity: Boolean);
@@ -154,13 +233,7 @@ end;
 
 constructor TmaxMailbox.Create;
 begin
-  inherited Create;
-  fClosed := False;
-  fCoalesceIndex := TDictionary<string, TmaxMailboxQueueEntry>.Create(TStringComparer.Ordinal);
-  fLock := TObject.Create;
-  fOwnerThreadId := TThread.CurrentThread.ThreadID;
-  fPolicy := NormalizePolicy(Default(TmaxMailboxPolicy));
-  fQueue := TQueue<TmaxMailboxQueueEntry>.Create;
+  Create(Default(TmaxMailboxPolicy));
 end;
 
 constructor TmaxMailbox.Create(const aPolicy: TmaxMailboxPolicy);
@@ -172,40 +245,77 @@ begin
   fOwnerThreadId := TThread.CurrentThread.ThreadID;
   fPolicy := NormalizePolicy(aPolicy);
   fQueue := TQueue<TmaxMailboxQueueEntry>.Create;
+  fReference := TMailboxReference.Create(Self, nil);
+end;
+
+// The reference monitor keeps the object in memory, even during the last _Release.
+// Only a positive count allows us to acquire a new reference.
+function TmaxMailbox.TryPin: ImaxBusMailbox;
+var
+  lCount: Integer;
+begin
+  repeat
+    lCount := TInterlocked.CompareExchange(fRefCount, 0, 0);
+    if lCount <= 0 then
+      Exit(nil);
+  until TInterlocked.CompareExchange(fRefCount, lCount + 1, lCount) = lCount;
+  Result := Self;
+  _Release;
+end;
+
+procedure TmaxMailbox.BeforeDestruction;
+begin
+  inherited;
+  if fReference <> nil then
+    fReference.Detach;
 end;
 
 destructor TmaxMailbox.Destroy;
 begin
-  ClearPendingEntries;
+  if fQueue <> nil then
+    Close(True);
   fQueue.Free;
   fCoalesceIndex.Free;
   fLock.Free;
-  inherited Destroy;
+  inherited;
 end;
 
 procedure TmaxMailbox.Close(aDiscardPending: Boolean = True);
+var
+  lRemoved: TObjectList<TmaxMailboxQueueEntry>;
 begin
+  lRemoved := nil;
   TMonitor.Enter(fLock);
   try
     fClosed := True;
-    if aDiscardPending then
-      ClearPendingEntries;
+    if aDiscardPending and (fQueue.Count > 0) then
+    begin
+      lRemoved := TObjectList<TmaxMailboxQueueEntry>.Create(True);
+      DiscardLocked(lRemoved, True, nil, 0);
+    end;
     TMonitor.PulseAll(fLock);
   finally
     TMonitor.Exit(fLock);
+    lRemoved.Free;
   end;
 end;
 
-procedure TmaxMailbox.ClearPendingEntries;
+// Rotate the retained entries once, preserving their order. Payload finalizers run
+// only after the caller has unlocked the complete queue and its matching index.
+procedure TmaxMailbox.DiscardLocked(aRemoved: TObjectList<TmaxMailboxQueueEntry>; aAll: Boolean;
+  aOwner: TObject; aGeneration: Int64);
 var
-  lEntry: TmaxMailboxQueueEntry;
+  lRemaining: Integer;
 begin
-  while fQueue.Count > 0 do
+  lRemaining := fQueue.Count;
+  while lRemaining > 0 do
   begin
-    lEntry := fQueue.Dequeue;
-    lEntry.Free;
+    if aAll or fQueue.Peek.ShouldPurge(aOwner, aGeneration) then
+      aRemoved.Add(DropOldestLocked)
+    else
+      fQueue.Enqueue(fQueue.Dequeue);
+    Dec(lRemaining);
   end;
-  fCoalesceIndex.Clear;
 end;
 
 class function TmaxMailbox.DeadlineMsFromPolicy(const aPolicy: TmaxMailboxPolicy): Int64;
@@ -215,13 +325,10 @@ begin
     Result := 1 + (aPolicy.DeadlineUs - 1) div 1000;
 end;
 
-procedure TmaxMailbox.DropOldestLocked;
-var
-  lOldest: TmaxMailboxQueueEntry;
+function TmaxMailbox.DropOldestLocked: TmaxMailboxQueueEntry;
 begin
-  lOldest := fQueue.Dequeue;
-  RemoveCoalesceIdentityForEntry(lOldest);
-  lOldest.Free;
+  Result := fQueue.Dequeue;
+  RemoveCoalesceIdentityForEntry(Result);
 end;
 
 procedure TmaxMailbox.EnqueueLocked(const aEntry: TmaxMailboxQueueEntry);
@@ -310,8 +417,7 @@ begin
     try
       if fQueue.Count = 0 then
         Exit;
-      lEntry := fQueue.Dequeue;
-      RemoveCoalesceIdentityForEntry(lEntry);
+      lEntry := DropOldestLocked;
       TMonitor.PulseAll(fLock);
     finally
       TMonitor.Exit(fLock);
@@ -325,90 +431,71 @@ begin
   end;
 end;
 
-function TmaxMailbox.PumpOne(aTimeoutMs: Cardinal): Boolean;
+function TmaxMailbox.TakeNext(aTimeoutMs: Cardinal; const aStarted: TStopwatch): TmaxMailboxQueueEntry;
 var
-  lEntry: TmaxMailboxQueueEntry;
   lRemainingMs: Int64;
-  lStarted: TStopwatch;
 begin
-  EnsureCurrentThread;
-  lStarted := TStopwatch.StartNew;
-
   TMonitor.Enter(fLock);
   try
-    while (fQueue.Count = 0) and (not fClosed) do
+    while fQueue.Count = 0 do
     begin
+      if fClosed or (aTimeoutMs = 0) then
+        Exit(nil);
       if aTimeoutMs = cMaxWaitInfinite then
         TMonitor.Wait(fLock, cMaxWaitInfinite)
       else
       begin
-        lRemainingMs := Int64(aTimeoutMs) - lStarted.ElapsedMilliseconds;
+        lRemainingMs := Int64(aTimeoutMs) - aStarted.ElapsedMilliseconds;
         if lRemainingMs <= 0 then
-          Exit(False);
-        if not TMonitor.Wait(fLock, lRemainingMs) then
-          Exit(False);
+          Exit(nil);
+        if lRemainingMs > High(Integer) then
+          lRemainingMs := High(Integer);
+        TMonitor.Wait(fLock, lRemainingMs);
       end;
     end;
-
-    if fQueue.Count = 0 then
-      Exit(False);
-
-    lEntry := fQueue.Dequeue;
-    RemoveCoalesceIdentityForEntry(lEntry);
+    Result := DropOldestLocked;
     TMonitor.PulseAll(fLock);
   finally
     TMonitor.Exit(fLock);
   end;
+end;
 
+function TmaxMailbox.PumpOne(aTimeoutMs: Cardinal): Boolean;
+var
+  lEntry: TmaxMailboxQueueEntry;
+  lStarted: TStopwatch;
+begin
+  EnsureCurrentThread;
+  lStarted := TStopwatch.StartNew;
+  repeat
+    lEntry := TakeNext(aTimeoutMs, lStarted);
+    if lEntry = nil then
+      Exit(False);
+    try
+      if lEntry.Invoke then
+        Exit(True);
+    finally
+      lEntry.Free;
+    end;
+  until (aTimeoutMs <> 0) and (aTimeoutMs <> cMaxWaitInfinite) and (lStarted.ElapsedMilliseconds >= aTimeoutMs);
   Result := False;
-  try
-    if lEntry <> nil then
-      Result := lEntry.Invoke;
-  finally
-    lEntry.Free;
-  end;
 end;
 
 procedure TmaxMailbox.PurgeOwner(const aOwner: TObject; aGeneration: Int64);
 var
-  lEntry: TmaxMailboxQueueEntry;
-  lRetained: TQueue<TmaxMailboxQueueEntry>;
-  lRetainedIndex: TDictionary<string, TmaxMailboxQueueEntry>;
+  lRemoved: TObjectList<TmaxMailboxQueueEntry>;
 begin
+  lRemoved := nil;
   TMonitor.Enter(fLock);
   try
     if fQueue.Count = 0 then
       Exit;
-
-    lRetained := TQueue<TmaxMailboxQueueEntry>.Create;
-    lRetainedIndex := TDictionary<string, TmaxMailboxQueueEntry>.Create(TStringComparer.Ordinal);
-    try
-      while fQueue.Count > 0 do
-      begin
-        lEntry := fQueue.Dequeue;
-        if (lEntry = nil) or lEntry.ShouldPurge(aOwner, aGeneration) then
-        begin
-          lEntry.Free;
-          Continue;
-        end;
-        lRetained.Enqueue(lEntry);
-        if lEntry.HasCoalesceIdentity then
-          lRetainedIndex.AddOrSetValue(lEntry.CoalesceIdentity, lEntry);
-      end;
-
-      FreeAndNil(fQueue);
-      FreeAndNil(fCoalesceIndex);
-      fQueue := lRetained;
-      fCoalesceIndex := lRetainedIndex;
-      lRetained := nil;
-      lRetainedIndex := nil;
-      TMonitor.PulseAll(fLock);
-    finally
-      lRetained.Free;
-      lRetainedIndex.Free;
-    end;
+    lRemoved := TObjectList<TmaxMailboxQueueEntry>.Create(True);
+    DiscardLocked(lRemoved, False, aOwner, aGeneration);
+    TMonitor.PulseAll(fLock);
   finally
     TMonitor.Exit(fLock);
+    lRemoved.Free;
   end;
 end;
 
@@ -437,8 +524,11 @@ function TmaxMailbox.TryPostWorkItem(const aItem: ImaxMailboxWorkItem; aHasCoale
   const aCoalesceIdentity: string): Boolean;
 var
   lDeadlineMs: Int64;
+  lDiscarded: TmaxMailboxQueueEntry;
+  lPrevious: ImaxMailboxWorkItem;
   lStarted: TStopwatch;
 begin
+  lDiscarded := nil;
   Result := False;
   if aItem = nil then
     Exit;
@@ -453,7 +543,7 @@ begin
       if fClosed then
         Exit(False);
 
-      if aHasCoalesceIdentity and TryReplacePendingLocked(aCoalesceIdentity, aItem) then
+      if aHasCoalesceIdentity and TryReplacePendingLocked(aCoalesceIdentity, aItem, lPrevious) then
         Exit(True);
 
       if HasPendingCapacityLocked then
@@ -467,7 +557,7 @@ begin
           Exit(False);
         MailboxDropOldest:
           begin
-            DropOldestLocked;
+            lDiscarded := DropOldestLocked;
             EnqueueLocked(TmaxMailboxQueueEntry.Create(aItem, aCoalesceIdentity, aHasCoalesceIdentity));
             Exit(True);
           end;
@@ -478,6 +568,8 @@ begin
     end;
   finally
     TMonitor.Exit(fLock);
+    lDiscarded.Free;
+    lPrevious := nil;
   end;
 end;
 
@@ -490,13 +582,17 @@ begin
     Result.DeadlineUs := 0;
 end;
 
-function TmaxMailbox.TryReplacePendingLocked(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem): Boolean;
+function TmaxMailbox.TryReplacePendingLocked(const aCoalesceIdentity: string; const aItem: ImaxMailboxWorkItem;
+  out aPrevious: ImaxMailboxWorkItem): Boolean;
 var
   lEntry: TmaxMailboxQueueEntry;
 begin
   Result := fCoalesceIndex.TryGetValue(aCoalesceIdentity, lEntry);
   if Result then
+  begin
+    aPrevious := lEntry.WorkItem;
     lEntry.WorkItem := aItem;
+  end;
 end;
 
 function TmaxMailbox.TryWaitForCapacityLocked(const aStarted: TStopwatch; aDeadlineMs: Int64): Boolean;

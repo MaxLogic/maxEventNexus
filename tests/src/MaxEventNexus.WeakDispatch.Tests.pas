@@ -12,6 +12,7 @@ type
   [TestFixture]
   TTestWeakDispatch = class(TmaxTestCase)
   published
+    procedure DeadTargetDoesNotReject;
     procedure DestroyedAfterScheduling;
     procedure ReusedAddressIsSkipped;
     procedure StrongDeliveryStillWorks;
@@ -226,6 +227,29 @@ begin
     lTarget.Free;
     TProbe.ReleaseStorage;
   end;
+end;
+
+procedure TTestWeakDispatch.DeadTargetDoesNotReject;
+var
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lTarget: TWeakTargetProbe;
+  lStatus: TmaxPostResult;
+begin
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  lTarget := TWeakTargetProbe.Create;
+  lSub := maxBusObj(lBus).Subscribe<Integer>(lTarget.OnInt);
+  lTarget.Free;
+  Check(maxBusObj(lBus).TryPost<Integer>(1), 'No receiver rejected the direct post');
+  Check(not lSub.IsActive);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  lTarget := TWeakTargetProbe.Create;
+  lSub := maxBusObj(lBus).Subscribe<Integer>(lTarget.OnInt);
+  lTarget.Free;
+  lStatus := maxBusObj(lBus).PostResult<Integer>(2);
+  CheckEquals(Ord(TmaxPostResult.DispatchedInline), Ord(lStatus));
+  Check(not lSub.IsActive);
+  CheckEquals(0, maxBusObj(lBus).GetTotals.DroppedTotal);
 end;
 
 initialization

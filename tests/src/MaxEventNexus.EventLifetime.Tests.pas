@@ -12,6 +12,7 @@ type
   [TestFixture]
   TTestEventLifetime = class(TmaxTestCase)
   published
+    procedure PendingEventsLeaveOutsideLocks;
     procedure MailboxOutlivesTheBus;
     procedure ClearedSubscriberGetsNoMailboxItem;
     procedure ClearedNamedSubscriberGetsNoMailboxItem;
@@ -247,6 +248,102 @@ begin
   finally
     lGate.Free;
   end;
+end;
+
+type
+  TRemoval = (QueueReset, QueueEviction, DeferredReset, MailboxReset, MailboxReplacement, MailboxClose);
+
+procedure RemoveMailboxEvent(aRemoval: TRemoval; const aBus: ImaxBus; const aMailbox: ImaxMailbox;
+  aGate: TTestGate; const aProbe: TProc);
+var
+  lSub: ImaxSubscription;
+begin
+  lSub := maxBusObj(aBus).SubscribeIn<IInterface>(aMailbox, IgnoreEvent, SameKey);
+  PostProbing(aBus, aGate, aProbe);
+  case aRemoval of
+    MailboxReset: aBus.Clear;
+    MailboxReplacement: maxBusObj(aBus).Post<IInterface>(nil);
+    MailboxClose: aMailbox.Close(True);
+  end;
+  lSub.Unsubscribe;
+end;
+
+procedure RemoveQueuedEvent(aRemoval: TRemoval; const aBus: ImaxBus; aGate: TTestGate; const aProbe: TProc);
+var
+  lPolicy: TmaxQueuePolicy;
+  lSub: ImaxSubscription;
+begin
+  lPolicy := SingleSlotBlockPolicy;
+  lPolicy.Overflow := DropOldest;
+  maxBusObj(aBus).SetPolicyFor<IInterface>(lPolicy);
+  lSub := maxBusObj(aBus).Subscribe<IInterface>(
+    procedure(const aValue: IInterface)
+    begin
+      if aValue <> nil then
+        Exit;
+      PostProbing(aBus, aGate, aProbe);
+      if aRemoval = QueueReset then
+        aBus.Clear
+      else
+        maxBusObj(aBus).Post<IInterface>(TInterfacedObject.Create);
+    end);
+  maxBusObj(aBus).Post<IInterface>(nil);
+  lSub.Unsubscribe;
+end;
+
+function ReleaseOutsideLock(aRemoval: TRemoval): Boolean;
+var
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lMailbox: ImaxMailbox;
+  lSub: ImaxSubscription;
+  lProbe: TProc;
+begin
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(THeldScheduler.Create);
+    lProbe :=
+      procedure
+      begin
+        if lMailbox <> nil then
+          lMailbox.PendingCount
+        else
+          maxBusObj(lBus).SetPolicyFor<IInterface>(Default(TmaxQueuePolicy));
+      end;
+    case aRemoval of
+      QueueReset, QueueEviction:
+        RemoveQueuedEvent(aRemoval, lBus, lGate, lProbe);
+      DeferredReset:
+        begin
+          lSub := maxBusObj(lBus).Subscribe<IInterface>(IgnoreEvent, TmaxDelivery.Background);
+          maxBusObj(lBus).Post<IInterface>(nil);
+          PostProbing(lBus, lGate, lProbe);
+          lBus.Clear;
+        end;
+    else
+      lMailbox := TmaxMailbox.Create;
+      RemoveMailboxEvent(aRemoval, lBus, lMailbox, lGate, lProbe);
+    end;
+    Result := lGate.Release.WaitFor(0) <> wrSignaled;
+    lGate.Release.SetEvent;
+    if lGate.Done.WaitFor(cWaitMs) <> wrSignaled then
+      raise Exception.Create('The payload probe did not finish');
+    if lSub <> nil then
+      lSub.Unsubscribe;
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestEventLifetime.PendingEventsLeaveOutsideLocks;
+var
+  lRemoval: TRemoval;
+  lBlocked: string;
+begin
+  for lRemoval := Low(TRemoval) to High(TRemoval) do
+    if not ReleaseOutsideLock(lRemoval) then
+      lBlocked := lBlocked + IntToStr(Ord(lRemoval));
+  CheckEquals('', lBlocked, 'The listed TRemoval cases blocked a payload finalizer');
 end;
 
 initialization

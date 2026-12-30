@@ -12,6 +12,8 @@ type
   [TestFixture]
   TTestMailboxIdentity = class(TmaxTestCase)
   published
+    procedure PumpSkipsInactiveWork;
+    procedure ClearSkipsDyingMailbox;
     procedure NamedTopicKeepsCaseSensitiveMailboxKeys;
     procedure SeparateBusesKeepBothSlots;
     procedure ClearOnlyPurgesOwner;
@@ -173,6 +175,84 @@ begin
     s1.Unsubscribe;
     s2.Unsubscribe;
   end;
+end;
+
+procedure TTestMailboxIdentity.PumpSkipsInactiveWork;
+var
+  lBus: ImaxBus;
+  lHits: Integer;
+  lMailbox: ImaxMailbox;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lMailbox := TmaxMailbox.Create;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lSub := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits, 10);
+    end);
+  maxBusObj(lBus).Post<Integer>(1);
+  Check(lMailbox.TryPost(
+    procedure
+    begin
+      Inc(lHits);
+    end));
+  lSub.Unsubscribe;
+  Check(lMailbox.PumpOne(1000), 'Live work remained behind a cancelled item');
+  CheckEquals(1, lHits);
+  CheckEquals(0, lMailbox.PendingCount);
+end;
+
+type
+  TClosingMailbox = class(TmaxMailbox)
+  public
+    Bus: ImaxBus;
+    Remaining: PInteger;
+    destructor Destroy; override;
+  end;
+
+destructor TClosingMailbox.Destroy;
+begin
+  // At this point no owner can grant another reference to us.
+  RunTestWorker(
+    procedure
+    begin
+      Bus.Clear;
+    end);
+  Remaining^ := PendingCount;
+  inherited;
+end;
+
+procedure QueueAndRelease(const aBus: ImaxBus; var aRemaining: Integer);
+var
+  lClosing: TClosingMailbox;
+  lMailbox: ImaxMailbox;
+  lSub: ImaxSubscription;
+begin
+  lClosing := TClosingMailbox.Create;
+  lClosing.Bus := aBus;
+  lClosing.Remaining := @aRemaining;
+  lMailbox := lClosing;
+  lSub := maxBusObj(aBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      raise Exception.Create('An inactive item was invoked');
+    end);
+  maxBusObj(aBus).Post<Integer>(1);
+  lSub.Unsubscribe;
+end;
+
+procedure TTestMailboxIdentity.ClearSkipsDyingMailbox;
+var
+  lBus: ImaxBus;
+  lRemaining: Integer;
+begin
+  lRemaining := -1;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  QueueAndRelease(lBus, lRemaining);
+  CheckEquals(1, lRemaining, 'Clear took a reference during destruction');
+  lBus.Clear;
 end;
 
 initialization
