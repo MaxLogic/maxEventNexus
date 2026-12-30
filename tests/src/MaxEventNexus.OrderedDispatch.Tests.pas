@@ -20,6 +20,7 @@ type
     procedure BusReleaseStops(aMode: TmaxDelivery; aPosts: Integer);
     procedure SchedulerSwapMoves(aMode: TmaxDelivery);
     procedure HandlerFailureKeepsRunning(aMode: TmaxDelivery);
+    procedure FailingReleaseKeepsRunning(aMode: TmaxDelivery);
   published
     procedure OneScheduledTaskDrainsTheBacklog;
     procedure ProducersStayOrderedOnTTask;
@@ -63,6 +64,11 @@ type
     procedure SubscribingDestructorGetsTheEventOnce;
     procedure ReleasedBusForgetsAFreedLane;
     procedure FirstStickyPostReachesAJoiningSubscriber;
+    procedure FailingReleaseKeepsTheLaneRunning;
+    procedure FailingReleaseKeepsAParallelLaneRunning;
+    procedure WaitingValuesMoveWithoutACopy;
+    procedure RefusalAfterABackgroundErrorSkipsTheLanes;
+    procedure RejectionNamesThePlaceInThePost;
   end;
 
   [TestFixture]
@@ -1607,7 +1613,8 @@ begin
       procedure(const aValue: Integer)
       begin
         lGate.Started.SetEvent;
-        lGate.Release.WaitFor(cWaitMs);
+        if lGate.Release.WaitFor(cWaitMs) = wrSignaled then
+          lGate.Done.SetEvent;
       end, TmaxDelivery.Async);
     lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
       procedure(const aValue: Integer)
@@ -1633,6 +1640,7 @@ begin
       lGate.Release.SetEvent;
       FinishWorkers(lWorkers);
     end;
+    Check(lGate.Done.WaitFor(0) = wrSignaled, 'The first worker left before the second lane was freed');
     CheckEquals(0, CountChangedBytes(lBlocks), 'A worker wrote into a freed lane');
   finally
     lGate.Free;
@@ -1708,6 +1716,174 @@ begin
     if (lHits[0][i] <> 1) or (lHits[1][i] <> 1) or (lHits[2][i] <> 1) or (lHits[3][i] <> 1) then
       Inc(lBad);
   CheckEquals(0, lBad, 'A joining subscriber got the first event twice or not at all');
+end;
+
+// The bus holds the only reference when this returns.
+procedure PostLeaving(const aBus: ImaxBus; const aAction: TProc);
+begin
+  maxBusObj(aBus).Post<IInterface>(TLeavingEvent.Create(aAction));
+end;
+
+procedure TTestAsyncLane.FailingReleaseKeepsTheLaneRunning;
+begin
+  FailingReleaseKeepsRunning(TmaxDelivery.Async);
+end;
+
+procedure TTestAsyncLane.FailingReleaseKeepsAParallelLaneRunning;
+begin
+  FailingReleaseKeepsRunning(TmaxDelivery.Parallel);
+end;
+
+procedure TTestAsyncLane.FailingReleaseKeepsRunning(aMode: TmaxDelivery);
+var
+  lBus: ImaxBus;
+  lErrors, lHits: Integer;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+begin
+  lErrors := 0;
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSub := maxBusObj(lBus).Subscribe<IInterface>(CountingHandler(lHits), aMode);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      if aError is EConvertError then
+        Inc(lErrors);
+    end);
+  try
+    PostLeaving(lBus,
+      procedure
+      begin
+        raise EConvertError.Create('expected');
+      end);
+    maxBusObj(lBus).Post<IInterface>(nil);
+    maxBusObj(lBus).Post<IInterface>(nil);
+    lHeld.Drain;
+    CheckEquals(3, lHits, 'The values behind a failing payload need a worker');
+    CheckEquals(1, lErrors);
+    maxBusObj(lBus).Post<IInterface>(nil);
+    lHeld.Drain;
+    CheckEquals(4, lHits);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+  Check(lSub.IsActive);
+end;
+
+type
+  // Counts the copies of a value that carries a number.
+  TCopiedEvent = record
+    Id: Integer;
+    class var Copies: Integer;
+    class operator Initialize(out aDest: TCopiedEvent);
+    class operator Assign(var aDest: TCopiedEvent; const [ref] aSource: TCopiedEvent);
+  end;
+
+class operator TCopiedEvent.Initialize(out aDest: TCopiedEvent);
+begin
+  aDest.Id := 0;
+end;
+
+class operator TCopiedEvent.Assign(var aDest: TCopiedEvent; const [ref] aSource: TCopiedEvent);
+begin
+  aDest.Id := aSource.Id;
+  if aSource.Id <> 0 then
+    Inc(Copies);
+end;
+
+procedure TTestAsyncLane.WaitingValuesMoveWithoutACopy;
+var
+  i, lCopies, lSum: Integer;
+  lBus: ImaxBus;
+  lEvent: TCopiedEvent;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+begin
+  lSum := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSub := maxBusObj(lBus).Subscribe<TCopiedEvent>(
+    procedure(const aValue: TCopiedEvent)
+    begin
+      lSum := lSum * 10 + aValue.Id;
+    end, TmaxDelivery.Parallel);
+  for i := 1 to 3 do
+  begin
+    lEvent.Id := i;
+    maxBusObj(lBus).Post<TCopiedEvent>(lEvent);
+  end;
+  lCopies := TCopiedEvent.Copies;
+  lHeld.Drain;
+  CheckEquals(123, lSum);
+  // A copy runs payload code under the topic monitor. If it fails there, the worker cannot recover.
+  CheckEquals(lCopies, TCopiedEvent.Copies, 'A worker must take a value without a copy');
+  Check(lSub.IsActive);
+end;
+
+procedure TTestAsyncLane.RefusalAfterABackgroundErrorSkipsTheLanes;
+var
+  lBus: ImaxBus;
+  lErrors: array[1..2] of Integer;
+  lHits: Integer;
+  lSubs: array[1..3] of ImaxSubscription;
+begin
+  lHits := 0;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EConvertError.Create('expected');
+    end, TmaxDelivery.Background);
+  lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(CountValue(@lHits), TmaxDelivery.Main);
+  lSubs[3] := maxBusObj(lBus).Subscribe<Integer>(CountValue(@lHits), TmaxDelivery.Async);
+  maxSetMainThreadPolicy(Strict);
+  try
+    RunTestWorker(
+      procedure
+      begin
+        lErrors[1] := CountPostErrors(lBus);
+        // The refused batch must not block the next one.
+        lErrors[2] := CountPostErrors(lBus);
+      end);
+  finally
+    maxSetMainThreadPolicy(DegradeToPosting);
+  end;
+  CheckEquals(2, lErrors[1], 'The poster needs the Background error and the refusal');
+  CheckEquals(2, lErrors[2]);
+  CheckEquals(0, lHits, 'A refused post must not reach the Async subscriber');
+end;
+
+procedure TTestAsyncLane.RejectionNamesThePlaceInThePost;
+var
+  lBus: ImaxBus;
+  lFirst, lSecond: ImaxSubscription;
+  lIndexes: string;
+  lScheduler: TInlineScheduler;
+begin
+  lScheduler := TInlineScheduler.Create;
+  lScheduler.Failing := True;
+  lBus := TmaxBus.Create(lScheduler);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      // The second subscriber moves up in the list, but not in the list of this post.
+      lFirst.Unsubscribe;
+      raise EConvertError.Create('expected');
+    end);
+  lSecond := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Async);
+  try
+    PostRange(lBus, 1, 1);
+  except
+    on e: EmaxDispatchError do
+      lIndexes := Format('%d/%d/%d', [Length(e.Details), e.Details[0].SubscriberIndex, e.Details[1].SubscriberIndex]);
+  end;
+  CheckEquals('2/0/1', lIndexes);
+  Check(lSecond.IsActive);
 end;
 
 { TTestTopicClaim }

@@ -394,6 +394,8 @@ type
     Value: t;
     // Tells the poster's rejections from those of other posts and of sticky replays.
     Post: Integer;
+    // The subscriber's place in the list of that post.
+    Index: Integer;
   end;
 
   TLaneChunk<t> = class
@@ -423,7 +425,6 @@ type
     fState: ImaxSubscriptionState;
     fStateObj: TmaxSubscriptionState;
     fEpoch: Integer;
-    [volatile] fIndex: Integer;
     // Waits in the crew's list or belongs to an Async worker. Either one holds a reference.
     fHeld: Boolean;
     fNextLane: TLaneQueue<t>;
@@ -437,7 +438,8 @@ type
   private
     fHead: TLaneChunk<t>;
     fItem: Integer;
-    procedure AppendLocked(const aValue: t; aPost: Integer);
+    procedure AppendLocked(const aValue: t; aPost, aIndex: Integer);
+    procedure MoveItemTo(var aItem: TLaneItem<t>);
     procedure CloseLocked(var aReleased: TArray<t>);
     procedure RewindLocked;
     function HasMore: Boolean; inline;
@@ -489,6 +491,12 @@ type
     Target: TmaxWeakTarget;
   end;
 
+  // A waiting coalesced event with the receivers of its own post.
+  TPendingEvent<t> = record
+    Value: t;
+    Subs: TArray<TTypedSubscriber<t>>;
+  end;
+
   // A dispatcher may still read a replaced array without holding a reference.
   TRetiredSubscribers<t> = class(TInterfacedObject)
   private
@@ -513,12 +521,12 @@ type
     [volatile] fSearching: Integer;
     [volatile] fClosed: Integer;
     procedure LinkLocked(aLane: TLaneQueue<t>);
-    procedure AppendLocked(aLane: TLaneQueue<t>; const aValue: t; aPost: Integer);
+    procedure AppendLocked(aLane: TLaneQueue<t>; const aValue: t; aPost, aIndex: Integer);
     procedure HoldLocked(aLane: TLaneQueue<t>);
     procedure UnholdLocked(aLane: TLaneQueue<t>);
     function NextPostLocked: Integer;
     function GrantLocked: Boolean;
-    function TakeLocked(aMonitor: TObject; out aItem: TLaneItem<t>): TLaneQueue<t>;
+    function TakeLocked(aMonitor: TObject; var aItem: TLaneItem<t>): TLaneQueue<t>;
     function ReturnLocked(aLane: TLaneQueue<t>): Boolean;
     procedure CloseLocked(var aReleased: TArray<t>);
     procedure ReleaseLanes;
@@ -548,7 +556,7 @@ type
     fCoalesceEpoch: Int64;
     fKeyFunc: TmaxKeyFunc<t>;
     fWindowUs: integer;
-    fPending: TDictionary<TmaxString, t>;
+    fPending: TDictionary<TmaxString, TPendingEvent<t>>;
     fPendingLock: TmaxMonitorObject;
     fFlushScheduled: boolean;
     fNextToken: TmaxSubscriptionToken;
@@ -579,13 +587,14 @@ type
     procedure RemoveByTarget(const aTarget: TObject); override;
     procedure SetSticky(aEnable: boolean); override;
     procedure ResetTopic; override;
-    procedure CacheLocked(const aEvent: t); inline;
+    procedure CacheLocked(const aEvent: t; var aPrevious: t);
     function TryGetCached(out aEvent: t): boolean;
     function HasDeferredSubscribers: boolean;
     procedure SetCoalesce(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: integer);
     function HasCoalesce: boolean;
-    function AddPending(const aEvent: t; out aEpoch: Int64; out aWindowUs: Integer): Boolean;
-    function PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<t>): boolean;
+    function AddPending(const aEvent: t; const aSubs: TArray<TTypedSubscriber<t>>; out aEpoch: Int64;
+      out aWindowUs: Integer): Boolean;
+    function PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): boolean;
     destructor Destroy; override;
   end;
 
@@ -628,6 +637,7 @@ type
       fBus: TmaxBus;
       fItems: TArray<TDeferredDispatchItem<T>>;
       fRaiseMainThreadRequired: boolean;
+      fRefused: Boolean;
       fTopic: TTypedTopic<T>;
       fTopicName: TmaxString;
       fErrors: TmaxExceptionList;
@@ -638,6 +648,7 @@ type
       procedure Advance;
       procedure Invoke(aIndex: Integer);
       procedure Finish;
+      function NextLive(aIndex: Integer): Integer;
       procedure RunNext(aIndex: integer);
     public
       constructor Create(const aBus: TmaxBus; const aTopicName: TmaxString; const aTopic: TTypedTopic<T>;
@@ -664,7 +675,7 @@ type
       fLifetime: ImaxBusLifetime;
       fTopic: TTypedTopic<T>;
       fTopicName: TmaxString;
-      procedure Deliver(aLane: TLaneQueue<T>; const aValue: T);
+      procedure Deliver(aLane: TLaneQueue<T>; const aItem: TLaneItem<T>);
       function Search(aLane: TLaneQueue<T>; var aSearching: Boolean): Boolean;
       function SwitchLane(var aLane: TLaneQueue<T>; var aItem: TLaneItem<T>; var aSearching: Boolean): Boolean;
       function Next(var aLane: TLaneQueue<T>; var aItem: TLaneItem<T>; var aSearching: Boolean): Boolean;
@@ -672,7 +683,8 @@ type
       procedure Pause(var aLane: TLaneQueue<T>);
       procedure Wake;
       function TryGrant: Boolean;
-      function DropLocked(out aLane: TLaneQueue<T>; out aItem: TLaneItem<T>): Boolean;
+      function DropLocked(out aLane: TLaneQueue<T>; var aItem: TLaneItem<T>): Boolean;
+      procedure ReleaseLost(aLane: TLaneQueue<T>; var aItem: TLaneItem<T>);
       function Reject(aError: Exception; aPost: Integer; var aFailure: EmaxDispatchError): Boolean;
       function SubmitOnce: Boolean;
     public
@@ -919,7 +931,7 @@ type
     function Scheduler: IEventNexusScheduler;
     procedure SetAsyncScheduler(const aAsync: IEventNexusScheduler);
     procedure ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
-      aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>; aEpoch: Int64; aWindowUs: Integer);
+      aTopic: TTypedTopic<t>; aEpoch: Int64; aWindowUs: Integer);
 		    procedure PublishMetricTypedTopic(const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricNamedTopic(const aNameKey: TmaxString; const aTopic: TmaxTopicBase);
 		    procedure PublishMetricNamedTypedTopic(const aNameKey: TmaxString; const aKey: PTypeInfo; const aTopic: TmaxTopicBase);
@@ -2914,7 +2926,7 @@ begin
   inherited;
 end;
 
-procedure TLaneQueue<t>.AppendLocked(const aValue: t; aPost: Integer);
+procedure TLaneQueue<t>.AppendLocked(const aValue: t; aPost, aIndex: Integer);
 var
   lCapacity: Integer;
   lChunk: TLaneChunk<t>;
@@ -2938,6 +2950,7 @@ begin
   end;
   fTail.fItems[fTail.fCount].Value := aValue;
   fTail.fItems[fTail.fCount].Post := aPost;
+  fTail.fItems[fTail.fCount].Index := aIndex;
   // The consumer reads the value only after it sees the new count.
   AtomicIncrement(fTail.fCount);
 end;
@@ -2995,6 +3008,19 @@ end;
 procedure TLaneQueue<t>.ReleaseItem;
 begin
   fHead.fItems[fItem].Value := Default(t);
+end;
+
+// Moves the taken value into an empty item. No code of the payload runs, so this is safe under the monitor.
+procedure TLaneQueue<t>.MoveItemTo(var aItem: TLaneItem<t>);
+begin
+  if System.HasWeakRef(t) then
+  begin
+    aItem := fHead.fItems[fItem];
+    ReleaseItem;
+  end else begin
+    Move(fHead.fItems[fItem], aItem, SizeOf(TLaneItem<t>));
+    FillChar(fHead.fItems[fItem], SizeOf(TLaneItem<t>), 0);
+  end;
 end;
 
 procedure TLaneQueue<t>.CloseLocked(var aReleased: TArray<t>);
@@ -3057,9 +3083,12 @@ begin
   fLast := aLane;
 end;
 
-procedure TLaneCrew<t>.AppendLocked(aLane: TLaneQueue<t>; const aValue: t; aPost: Integer);
+procedure TLaneCrew<t>.AppendLocked(aLane: TLaneQueue<t>; const aValue: t; aPost, aIndex: Integer);
 begin
-  aLane.AppendLocked(aValue, aPost);
+  // A replay belongs to no list.
+  if aPost = cReplay then
+    aIndex := -1;
+  aLane.AppendLocked(aValue, aPost, aIndex);
   if aLane.fHeld then
     Exit;
   aLane._AddRef;
@@ -3105,7 +3134,7 @@ begin
 end;
 
 // Hands over the next waiting lane with one reference. A Parallel lane comes with its value and stays available.
-function TLaneCrew<t>.TakeLocked(aMonitor: TObject; out aItem: TLaneItem<t>): TLaneQueue<t>;
+function TLaneCrew<t>.TakeLocked(aMonitor: TObject; var aItem: TLaneItem<t>): TLaneQueue<t>;
 begin
   Result := fFirst;
   if Result = nil then
@@ -3115,8 +3144,7 @@ begin
     Exit;
   // A waiting lane always holds a value.
   Result.TryTake(aMonitor);
-  aItem := Result.fHead.fItems[Result.fItem];
-  Result.ReleaseItem;
+  Result.MoveItemTo(aItem);
   Result._AddRef;
   if ReturnLocked(Result) then
     Result._Release;
@@ -3197,9 +3225,7 @@ begin
   for lIdx := 0 to High(aSubs) do
   begin
     Result := Result or (aSubs[lIdx].Mode <> Posting) or (aSubs[lIdx].MailboxInternal <> nil);
-    if aSubs[lIdx].Lane <> nil then
-      aSubs[lIdx].Lane.fIndex := lIdx
-    else
+    if aSubs[lIdx].Lane = nil then
       fAsyncOnly := False;
   end;
 end;
@@ -3334,12 +3360,13 @@ begin
 end;
 
 function TTypedTopic<t>.CacheAndSnapshot(const aEvent: t): TArray<TTypedSubscriber<t>>;
+var
+  lPrevious: t;
 begin
   TMonitor.Enter(Self);
   try
-    // Take the list first. Dropping the previous event may run a destructor that subscribes.
     Result := fSubs;
-    CacheLocked(aEvent);
+    CacheLocked(aEvent, lPrevious);
   finally
     TMonitor.Exit(Self);
   end;
@@ -3349,13 +3376,14 @@ function TTypedTopic<t>.SnapshotAndTryBeginDirectDispatch(const aEvent: t; out a
   out aOwner: Integer): boolean;
 var
   lEmitTrace: boolean;
+  lPrevious: t;
   lTrace: TmaxDispatchTrace;
 begin
   lEmitTrace := False;
   TMonitor.Enter(Self);
   try
     aSubs := fSubs;
-    CacheLocked(aEvent);
+    CacheLocked(aEvent, lPrevious);
     Result := (Length(aSubs) <> 0) and (fPolicy.MaxDepth = 0) and (fQueue.Count = 0) and TryClaim(aOwner);
     if Result and Assigned(gDispatchTrace) then
     begin
@@ -3566,25 +3594,20 @@ begin
 end;
 
 procedure TTypedTopic<t>.ResetPending;
+var
+  lPending: TDictionary<TmaxString, TPendingEvent<t>>;
 begin
   TMonitor.Enter(fPendingLock);
   try
     Inc(fCoalesceEpoch);
     fFlushScheduled := False;
     TInterlocked.Exchange(fCoalesceFast, Ord(fCoalesce));
-    if fPending <> nil then
-    begin
-      if fCoalesce then
-        fPending.Clear
-      else
-      begin
-        fPending.Free;
-        fPending := nil;
-      end;
-    end;
+    lPending := fPending;
+    fPending := nil;
   finally
     TMonitor.Exit(fPendingLock);
   end;
+  lPending.Free;
 end;
 
 procedure TTypedTopic<t>.ResetTopic;
@@ -3629,12 +3652,15 @@ begin
   lUndelivered := nil;
 end;
 
-procedure TTypedTopic<t>.CacheLocked(const aEvent: t);
+// The caller releases the previous event after it leaves the monitor. Its destructor may use the bus.
+procedure TTypedTopic<t>.CacheLocked(const aEvent: t; var aPrevious: t);
 begin
   if not fSticky then
     Exit;
   if fLast = nil then
-    SetLength(fLast, 1);
+    SetLength(fLast, 1)
+  else
+    aPrevious := fLast[0];
   fLast[0] := aEvent;
 end;
 
@@ -3659,7 +3685,7 @@ end;
 
 procedure TTypedTopic<t>.SetCoalesce(const aKeyOf: TmaxKeyFunc<t>; aWindowUs: Integer);
 var
-  lPending: TDictionary<TmaxString, t>;
+  lPending: TDictionary<TmaxString, TPendingEvent<t>>;
   lOldKey: TmaxKeyFunc<t>;
 begin
   TMonitor.Enter(fPendingLock);
@@ -3688,8 +3714,10 @@ begin
   Result := TInterlocked.CompareExchange(fCoalesceFast, 0, 0) <> 0;
 end;
 
-function TTypedTopic<t>.AddPending(const aEvent: t; out aEpoch: Int64; out aWindowUs: Integer): Boolean;
+function TTypedTopic<t>.AddPending(const aEvent: t; const aSubs: TArray<TTypedSubscriber<t>>; out aEpoch: Int64;
+  out aWindowUs: Integer): Boolean;
 var
+  lPending, lPrevious: TPendingEvent<t>;
   lKeyFunc: TmaxKeyFunc<t>;
   lKey: TmaxString;
 begin
@@ -3706,13 +3734,17 @@ begin
 
   // The selector may reconfigure this topic. Its key belongs only to its epoch.
   lKey := lKeyFunc(aEvent);
+  lPending.Value := aEvent;
+  lPending.Subs := aSubs;
   TMonitor.Enter(fPendingLock);
   try
     if aEpoch <> fCoalesceEpoch then
       Exit(False);
     if fPending = nil then
-      fPending := TDictionary<TmaxString, t>.Create;
-    fPending.AddOrSetValue(lKey, aEvent);
+      fPending := TDictionary<TmaxString, TPendingEvent<t>>.Create;
+    // Keep the replaced event until we leave the lock. Its destructor may use the bus.
+    fPending.TryGetValue(lKey, lPrevious);
+    fPending.AddOrSetValue(lKey, lPending);
     Result := not fFlushScheduled;
     fFlushScheduled := True;
   finally
@@ -3720,9 +3752,9 @@ begin
   end;
 end;
 
-function TTypedTopic<t>.PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<t>): boolean;
+function TTypedTopic<t>.PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): boolean;
 var
-  lPair: TPair<TmaxString, t>;
+  lPair: TPair<TmaxString, TPendingEvent<t>>;
 var
   lIdx: Integer;
 begin
@@ -4333,10 +4365,11 @@ var
   lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
-  lEpoch := fTopic.Epoch;
+  // A mailbox can outlive the bus and its topics.
   if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
     Exit;
   try
+    lEpoch := fTopic.Epoch;
     if not fState.TryEnter(lFrame) then
       Exit;
     try
@@ -4396,10 +4429,11 @@ var
   lTrace: TmaxBus.TInvokeTrace;
 begin
   Result := False;
-  lEpoch := fTopic.Epoch;
+  // A mailbox can outlive the bus and its topics.
   if (fLifetime <> nil) and not fLifetime.TryEnter(lPin) then
     Exit;
   try
+    lEpoch := fTopic.Epoch;
     if not fState.TryEnter(lFrame) then
       Exit;
     try
@@ -4529,22 +4563,29 @@ begin
   end;
 end;
 
+// Skips subscribers that left and removes those whose target is gone.
+function TDeferredBatchRunner<T>.NextLive(aIndex: Integer): Integer;
+begin
+  Result := aIndex;
+  while Result <= High(fItems) do
+  begin
+    if fItems[Result].Subscriber.State.IsActive then
+    begin
+      if fItems[Result].Subscriber.Target.IsAlive then
+        Break;
+      fTopic.RemoveByToken(fItems[Result].Subscriber.Token);
+    end;
+    Inc(Result);
+  end;
+end;
+
 procedure TDeferredBatchRunner<T>.RunNext(aIndex: Integer);
 var
   lRunner: IDeferredBatch;
   lDispatchState: Integer;
   lMode: TmaxDelivery;
 begin
-  while aIndex <= High(fItems) do
-  begin
-    if fItems[aIndex].Subscriber.State.IsActive then
-    begin
-      if fItems[aIndex].Subscriber.Target.IsAlive then
-        Break;
-      fTopic.RemoveByToken(fItems[aIndex].Subscriber.Token);
-    end;
-    Inc(aIndex);
-  end;
+  aIndex := NextLive(aIndex);
   if aIndex > High(fItems) then
   begin
     Finish;
@@ -4569,12 +4610,18 @@ begin
   except
     on e: Exception do
     begin
-      if (e is EmaxMainThreadRequired) and fRaiseMainThreadRequired then
+      fRefused := (e is EmaxMainThreadRequired) and fRaiseMainThreadRequired;
+      if fRefused and (fErrors = nil) then
       begin
         Advance;
         raise;
       end;
       AddError(lMode, fItems[aIndex].Subscriber.Token, fItems[aIndex].SubscriberIndex, e);
+      if fRefused then
+      begin
+        Finish;
+        Exit;
+      end;
       RunNext(aIndex + 1);
       Exit;
     end;
@@ -4933,10 +4980,13 @@ begin
     lRunner.Start;
   except
     on e: EmaxDispatchError do
+    begin
+      Result := lBatch.fRefused;
       MergeDispatchError(e, aDispatch.Errors, aDispatch.Details);
+    end;
     on e: Exception do
     begin
-      Result := aDispatch.RaiseMainThreadRequired and (e is EmaxMainThreadRequired);
+      Result := lBatch.fRefused;
       // Never hide a handler error that came first.
       if Result and (aDispatch.Errors = nil) then
         raise;
@@ -5046,7 +5096,7 @@ begin
     begin
       if aPost = 0 then
         aPost := aTopic.fCrew.NextPostLocked;
-      aTopic.fCrew.AppendLocked(aSubs[i].Lane, aValue, aPost);
+      aTopic.fCrew.AppendLocked(aSubs[i].Lane, aValue, aPost, i);
       lAppended := True;
     end;
   if lAppended and aTopic.fCrew.GrantLocked then
@@ -5132,10 +5182,11 @@ begin
   finally
     TMonitor.Exit(fTopic);
   end;
-  if lIdle <> nil then
-    lIdle._Release;
+  // Submit first. Releasing the lane may run code that fails.
   if lGranted then
     Submit(0);
+  if lIdle <> nil then
+    lIdle._Release;
 end;
 
 function TCrewRunner<T>.Next(var aLane: TLaneQueue<T>; var aItem: TLaneItem<T>; var aSearching: Boolean): Boolean;
@@ -5197,18 +5248,32 @@ begin
 end;
 
 // Takes the first waiting value that still has a subscriber.
-function TCrewRunner<T>.DropLocked(out aLane: TLaneQueue<T>; out aItem: TLaneItem<T>): Boolean;
+function TCrewRunner<T>.DropLocked(out aLane: TLaneQueue<T>; var aItem: TLaneItem<T>): Boolean;
 begin
   aLane := fCrew.TakeLocked(fTopic, aItem);
   Result := aLane <> nil;
   if Result and (aLane.fMode = Async) then
   begin
     aLane.TryTake(fTopic);
-    aItem := aLane.fHead.fItems[aLane.fItem];
-    aLane.ReleaseItem;
+    aLane.MoveItemTo(aItem);
     aLane._AddRef;
     if fCrew.ReturnLocked(aLane) then
       aLane._Release;
+  end;
+end;
+
+// A failing destructor must not stop the caller from submitting the next worker.
+procedure TCrewRunner<T>.ReleaseLost(aLane: TLaneQueue<T>; var aItem: TLaneItem<T>);
+begin
+  try
+    try
+      aItem.Value := Default(T);
+    finally
+      aLane._Release;
+    end;
+  except
+    on e: Exception do
+      TmaxTopicBase.ReportAsyncError(fTopicName, e);
   end;
 end;
 
@@ -5238,8 +5303,8 @@ begin
     TmaxTopicBase.ReportAsyncError(fTopicName, aError);
   end else if lLane.fStateObj.fActive <> 0 then
     TmaxBus.AddDispatchError(TmaxBus.DispatchErrorDetail(fTopicName, lLane.fMode, lLane.fToken,
-      TmaxDispatchSubscriberKind.Exact, lLane.fIndex, aError), lErrors);
-  lLane._Release;
+      TmaxDispatchSubscriberKind.Exact, lItem.Index, aError), lErrors);
+  ReleaseLost(lLane, lItem);
   if lErrors = nil then
     Exit;
   try
@@ -5268,7 +5333,15 @@ begin
       Work(lLane, aHandoff, aScheduler);
     except
       on e: Exception do
+      begin
+        // A payload or handler failed while we released it. Other values may still wait for a worker.
         TmaxTopicBase.ReportAsyncError(fTopicName, e);
+        if lLane <> nil then
+        begin
+          Pause(lLane);
+          Wake;
+        end;
+      end;
     end;
   finally
     // An early exit still owns the lane. The crew must not keep a pointer to a freed one.
@@ -5293,10 +5366,10 @@ begin
       Exit;
     if aLane.fMode = Async then
     begin
-      Deliver(aLane, aLane.fHead.fItems[aLane.fItem].Value);
+      Deliver(aLane, aLane.fHead.fItems[aLane.fItem]);
       aLane.ReleaseItem;
     end else begin
-      Deliver(aLane, lItem.Value);
+      Deliver(aLane, lItem);
       lItem.Value := Default(T);
     end;
     // Give other topics a turn, and never hold a replaced scheduler for a second handler.
@@ -5332,7 +5405,7 @@ begin
     lIdle._Release;
 end;
 
-procedure TCrewRunner<T>.Deliver(aLane: TLaneQueue<T>; const aValue: T);
+procedure TCrewRunner<T>.Deliver(aLane: TLaneQueue<T>; const aItem: TLaneItem<T>);
 var
   lFrame: TmaxInvocation;
   lRemove: Boolean;
@@ -5351,9 +5424,10 @@ begin
     if not lRemove then
     begin
       if Assigned(gDispatchTrace) then
-        TmaxBus.InvokeTraced<T>(fTopicName, aLane.fMode, aLane.fToken, aLane.fHandler, aValue, aLane.fIndex)
+        TmaxBus.InvokeTraced<T>(fTopicName, aLane.fMode, aLane.fToken, aLane.fHandler, aItem.Value,
+          aItem.Index)
       else
-        aLane.fHandler(aValue);
+        aLane.fHandler(aItem.Value);
       fTopic.AddDelivered(aLane.fEpoch, 1);
     end;
     lStack^ := lFrame.Previous;
@@ -5609,6 +5683,10 @@ begin
     Exit;
   end;
 
+  // Clear raises the generation first and deactivates later. An inactive subscription must not enter the new one.
+  if not aState.IsActive then
+    Exit;
+
   if Assigned(aMailboxCoalesceKeyOf) then
   begin
     lCoalesceKey := aMailboxCoalesceKeyOf(aValue);
@@ -5678,16 +5756,14 @@ begin
 end;
 
 procedure TmaxBus.ScheduleTypedCoalesce<t>(const aTopicName: TmaxString;
-		  aTopic: TTypedTopic<t>; const aSubs: TArray<TTypedSubscriber<t>>; aEpoch: Int64; aWindowUs: Integer);
+  aTopic: TTypedTopic<t>; aEpoch: Int64; aWindowUs: Integer);
 var
-  lSubsCopy: TArray<TTypedSubscriber<t>>;
   lScheduled: TmaxProc;
 begin
-  lSubsCopy := Copy(aSubs);
   lScheduled :=
     procedure
     var
-      lEvents: TArray<t>;
+      lEvents: TArray<TPendingEvent<t>>;
     begin
       if not aTopic.PopAllPendingForEpoch(aEpoch, lEvents) then
         exit;
@@ -5696,13 +5772,11 @@ begin
         procedure
         var
           lEvtIdx: Integer;
-          lEvt: t;
         begin
           for lEvtIdx := 0 to High(lEvents) do
           begin
-            lEvt := lEvents[lEvtIdx];
             try
-              DispatchTypedSubscribers<t>(aTopicName, aTopic, lSubsCopy, lEvt, False);
+              DispatchTypedSubscribers<t>(aTopicName, aTopic, lEvents[lEvtIdx].Subs, lEvents[lEvtIdx].Value, False);
             except
               on e: EmaxDispatchError do
                 TmaxTopicBase.ReportAsyncError(aTopicName, e);
@@ -6769,8 +6843,8 @@ begin
     begin
       lSubs := aTopic.CacheAndSnapshot(aEvent);
       aTopic.AddPost;
-      if (Length(lSubs) <> 0) and aTopic.AddPending(aEvent, lEpoch, lWindowUs) then
-        ScheduleTypedCoalesce<t>(aMetric, aTopic, lSubs, lEpoch, lWindowUs);
+      if (Length(lSubs) <> 0) and aTopic.AddPending(aEvent, lSubs, lEpoch, lWindowUs) then
+        ScheduleTypedCoalesce<t>(aMetric, aTopic, lEpoch, lWindowUs);
     end else begin
       aTopic.AddPost;
       if aTopic.SnapshotAndTryBeginDirectDispatch(aEvent, lSubs, lOwner) then
@@ -7237,7 +7311,7 @@ begin
   if lReplay then
   begin
     lMailboxGeneration := CurrentMailboxGeneration;
-    if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
+    if (TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0) and lState.IsActive then
     begin
       lItem := TMailboxNamedDispatchItem.Create(Self, lMailboxGeneration, lTopic, aHandler, lToken, lState);
       if not lInternalMailbox.TryPostItem(lItem) then
@@ -7313,6 +7387,8 @@ begin
     aDispatch.Topic.AddDropped;
     Exit;
   end;
+  if not aSub.State.IsActive then
+    Exit;
   if not aSub.Target.IsAlive then
   begin
     aDispatch.Topic.RemoveByToken(aSub.Token);
