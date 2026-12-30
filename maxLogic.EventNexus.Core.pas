@@ -7087,6 +7087,9 @@ begin
     AtomicIncrement(aTopic.fPostsTotal.Value);
     // The claim keeps this array alive. Copying the reference would cost two contended atomics per post.
     lSubs := Pointer(aTopic.fSubs);
+    // Clear may have ended our claim before we read the list. New subscribers then belong to the next owner.
+    if (lOwner and not TmaxTopicBase.cStateFlags) <> aTopic.Epoch then
+      lSubs := nil;
     aAccepted := lSubs = nil;
     // Another thread may have added a deferred subscriber since the first check. An empty list still accepts the post.
     if not aAccepted and (aTopic.fHasDeferredFast <> 0) then

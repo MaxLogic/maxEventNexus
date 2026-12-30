@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Changed
+- Never run new handlers on two threads when `Clear` and a new subscription race with a post. A post that lost its claim to `Clear` could still pick up the new subscribers. (NEXUS-1206)
 - Give every `Async` payload subscriber its own queue. It still gets events in post order and one at a time, but different subscribers of a topic now run in parallel. Handlers that share state across subscribers need their own lock. (NEXUS-1207)
 - Add `TmaxDelivery.Parallel` for slow handlers that don't need the order. One subscriber can then handle several events at once. (NEXUS-1207)
 - Treat payload methods from `AutoSubscribe` like explicit subscribers. `Async` methods keep their order, and one attributed method no longer slows down posts to every other topic. (NEXUS-1207)
