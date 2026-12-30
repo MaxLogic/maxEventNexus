@@ -29,6 +29,7 @@ type
   TReceiver = class
   private
     fSum: Int64;
+    fWork: Integer;
   public
     procedure Count(const aEvent: IBenchEvent);
     procedure CountAndTime(const aEvent: IBenchEvent);
@@ -39,7 +40,7 @@ type
   TOptions = record
     Asynchronous: Boolean;
     Framework: string;
-    Subscribers, Events, GapUs, Runs: Integer;
+    Subscribers, Events, GapUs, WorkUs, Runs: Integer;
     procedure Parse;
   end;
 
@@ -49,7 +50,7 @@ type
     fKeep: TArray<IInterface>;
     fLatency: TArray<Int64>;
     fOptions: TOptions;
-    fPending, fUnrecorded: Integer;
+    fPending, fUnrecorded, fWorkLoops: Integer;
     fPost: TPostEvent;
     fReceivers: TArray<TReceiver>;
     procedure CheckSum(aExpected: Int64);
@@ -70,6 +71,40 @@ type
 
 var
   gBench: TBench;
+
+function Burn(aLoops: Integer): Cardinal;
+var
+  i: Integer;
+begin
+  Result := 1;
+  for i := 1 to aLoops do
+    Result := Result * 1664525 + 1013904223;
+end;
+
+// The shortest of several runs is the one that nothing interrupted.
+function LoopsFor(aWorkUs: Integer): Integer;
+const
+  cSample = 1000000;
+var
+  i: Integer;
+  lBest: Int64;
+  lUsed: Cardinal;
+  lWatch: TStopwatch;
+begin
+  lBest := High(Int64);
+  lUsed := 0;
+  for i := 1 to 20 do
+  begin
+    lWatch := TStopwatch.StartNew;
+    lUsed := lUsed xor Burn(cSample);
+    if lWatch.ElapsedTicks < lBest then
+      lBest := lWatch.ElapsedTicks;
+  end;
+  Result := Round(Int64(aWorkUs) * TStopwatch.Frequency / 1e6 * cSample / lBest);
+  // Keeps the compiler from dropping the measured work.
+  if lUsed = 1 then
+    Inc(Result);
+end;
 
 constructor TBenchEvent.Create(aId: Integer);
 begin
@@ -104,6 +139,8 @@ begin
   lIndex := TInterlocked.Decrement(gBench.fPending);
   if lIndex >= 0 then
     gBench.fLatency[lIndex] := lNow - aEvent.GetPostedAt;
+  if gBench.fWorkLoops <> 0 then
+    TInterlocked.Exchange(fWork, Integer(Burn(gBench.fWorkLoops)));
   // Another callback may still be storing its sample, so count the finished ones separately.
   if TInterlocked.Decrement(gBench.fUnrecorded) = 0 then
     gBench.fDone.SetEvent;
@@ -120,6 +157,7 @@ begin
   Subscribers := 1;
   Events := 2000;
   GapUs := 0;
+  WorkUs := 0;
   Runs := 21;
   for i := 1 to ParamCount do
   begin
@@ -138,12 +176,14 @@ begin
       Events := StrToInt(lValue)
     else if lName = '--gap' then
       GapUs := StrToInt(lValue)
+    else if lName = '--work' then
+      WorkUs := StrToInt(lValue)
     else if lName = '--runs' then
       Runs := StrToInt(lValue)
     else
       raise EArgumentException.Create('Unknown option: ' + ParamStr(i));
   end;
-  if (Subscribers < 1) or (Events < 1) or (GapUs < 0) or (Runs < 1) then
+  if (Subscribers < 1) or (Events < 1) or (GapUs < 0) or (WorkUs < 0) or (Runs < 1) then
     raise EArgumentException.Create('Counts must be positive');
 end;
 
@@ -230,7 +270,7 @@ var
 begin
   if fOptions.Framework = 'maxasync' then
     lScheduler := CreateMaxAsyncScheduler
-  else if (fOptions.Framework = 'weak') or (fOptions.Framework = 'strong') then
+  else if (fOptions.Framework = 'weak') or (fOptions.Framework = 'strong') or (fOptions.Framework = 'parallel') then
     lScheduler := CreateTTaskScheduler
   else
     raise EArgumentException.Create('Unknown framework ' + fOptions.Framework);
@@ -244,6 +284,8 @@ begin
     if fOptions.Asynchronous then
     begin
       lDelivery := TmaxDelivery.Async;
+      if fOptions.Framework = 'parallel' then
+        lDelivery := TmaxDelivery.Parallel;
       lHandler := lReceiver.CountAndTime;
     end;
     if fOptions.Framework = 'strong' then
@@ -386,14 +428,16 @@ begin
   Delete(lP95, 0, 1);
   Delete(lP99, 0, 1);
   Delete(lPost, 0, 1);
-  Writeln('platform,framework,subscribers,events,gap_us,batch_us,post_us,p50_us,p95_us,p99_us');
-  Writeln(Format('Win%d,%s,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f', [SizeOf(Pointer) * 8, fOptions.Framework,
-    fOptions.Subscribers, fOptions.Events, fOptions.GapUs, Median(lBatch), Median(lPost), Median(lP50), Median(lP95),
+  Writeln('platform,framework,subscribers,events,gap_us,work_us,batch_us,post_us,p50_us,p95_us,p99_us');
+  Writeln(Format('Win%d,%s,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f', [SizeOf(Pointer) * 8, fOptions.Framework,
+    fOptions.Subscribers, fOptions.Events, fOptions.GapUs, fOptions.WorkUs, Median(lBatch), Median(lPost), Median(lP50), Median(lP95),
     Median(lP99)], TFormatSettings.Invariant));
 end;
 
 procedure TBench.Run;
 begin
+  if fOptions.WorkUs <> 0 then
+    fWorkLoops := LoopsFor(fOptions.WorkUs);
   Connect;
   if fOptions.Asynchronous then
     RunAsync

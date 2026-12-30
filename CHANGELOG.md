@@ -3,7 +3,12 @@
 ## [Unreleased]
 
 ### Changed
-- Deliver consecutive async posts of a typed topic from one scheduled worker, in post order. A burst no longer schedules every callback separately. A lane returns its worker after 15 ms so other topics get a turn. (NEXUS-1206)
+- Give every `Async` payload subscriber its own queue. It still gets events in post order and one at a time, but different subscribers of a topic now run in parallel. Handlers that share state across subscribers need their own lock. (NEXUS-1207)
+- Add `TmaxDelivery.Parallel` for slow handlers that don't need the order. One subscriber can then handle several events at once. (NEXUS-1207)
+- Treat payload methods from `AutoSubscribe` like explicit subscribers. `Async` methods keep their order, and one attributed method no longer slows down posts to every other topic. (NEXUS-1207)
+- Deliver a sticky value before later posts when an `Async` subscriber joins. The replay could overlap or follow a newer event. (NEXUS-1207)
+- Report a handler error together with a refused `Main` delivery. The refusal used to hide it. (NEXUS-1207)
+- Deliver a burst of async posts from a few scheduled workers instead of scheduling every callback separately. A worker returns to the pool after 15 ms so other topics get a turn. (NEXUS-1206)
 - Post to an idle typed or GUID topic with one atomic claim instead of the topic monitor and a copied subscriber list. Payload types that share a cache slot also use this path. (NEXUS-1206)
 - Keep the counters of a topic at zero when one of its handlers calls `Clear`. The delivery or exception of that handler was counted afterwards. (NEXUS-1206)
 - Add `bench/DispatchCost` to measure dispatch cost and async delivery at a fixed offered load. Synchronous posts measure 3 to 7 times faster than iPub and NX Horizon. (NEXUS-1206)

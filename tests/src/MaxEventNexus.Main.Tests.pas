@@ -3588,7 +3588,7 @@ begin
     AutoSubscribe(lFirst);
     AutoSubscribe(lSecond);
     maxBusObj(lBus).Post<Integer>(17);
-    CheckEquals(2, lScheduler.AsyncCount);
+    CheckEquals(1, lScheduler.AsyncCount, 'The first worker calls for the second one when it starts');
     CheckEquals(0, lFirst.IntHits);
     CheckEquals(0, lSecond.IntHits);
     lScheduler.DrainAsyncReverse;

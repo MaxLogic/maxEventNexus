@@ -105,7 +105,8 @@ Don't free the borrowed object. Avoid capturing the owning interface in the bus'
 | --- | --- |
 | `Posting` | Inline on the thread dispatching the event. If the topic is busy, the thread draining its queue may handle the post. |
 | `Main` | Inline on the main thread. In a GUI application, the scheduler queues calls from other threads to the main thread. |
-| `Async` | Through the bus's scheduler. |
+| `Async` | Through the bus's scheduler. One subscriber gets its events in post order, one at a time. |
+| `Parallel` | Through the bus's scheduler. One subscriber can handle several events at once, in any order. |
 | `Background` | Through the scheduler when called from the main thread, inline on other threads. |
 
 The bus treats its creating thread as the main thread and also checks the scheduler's `IsMainThread`. If you rely on `Main` or `Background`, create the bus on the UI thread. For the shared bus, that means calling `maxBus` before you start any workers.
@@ -118,7 +119,15 @@ The shared bus uses [maxAsync](maxLogic.EventNexus.Threading.MaxAsync.pas) by de
 
 Pass an `IEventNexusScheduler` to `maxSetAsyncScheduler` to change the shared scheduler. For example, with the TTask adapter in your `uses` clause, call `maxSetAsyncScheduler(CreateTTaskScheduler)`. Pass `nil` to restore the default. Work already in progress may finish on the previous scheduler.
 
-Async handlers of one payload topic run in post order, one at a time. This covers handlers from the `Subscribe*` methods. Methods registered with `AutoSubscribe` are scheduled one by one, so they can overlap or change places. The bus drains a burst on a single worker, so many small handlers finish quickly. Slow or CPU-heavy handlers on the same topic wait for each other. Use separate topics or hand the work to your own pool if they should run in parallel.
+### Order and parallel handlers
+
+With `Async`, each payload subscriber has its own queue. It gets events in post order and never runs twice at once, so its handler can use its own fields without a lock. Different subscribers of a topic run in parallel and don't wait for each other. Protect any state they share.
+
+Choose `Parallel` for slow or CPU-heavy handlers that don't need the order. The bus then calls the same handler from several threads at once, so the handler must be thread-safe.
+
+Both modes also work with `AutoSubscribe`. One topic uses at most one worker per logical CPU, or eight on smaller machines. If handlers block for a long time and fill all of them, later events of that topic wait.
+
+A named signal without a payload has no such queue. Each `Async` or `Parallel` callback is scheduled on its own and can overlap another one.
 
 If maxAsync rejects a submission, the adapter tries a dedicated thread and can fall back to inline execution if that fails too. For code that must run on one specific worker, use a mailbox.
 

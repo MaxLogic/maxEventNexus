@@ -14,6 +14,9 @@ type
   TTestAsyncLane = class(TmaxTestCase)
   private
     procedure ProducersStayOrdered(const aScheduler: IEventNexusScheduler);
+    procedure ParallelLosesNothing(const aScheduler: IEventNexusScheduler);
+    procedure PartialRejection(aMode: TmaxDelivery);
+    procedure ReplayComesFirst(const aScheduler: IEventNexusScheduler);
   published
     procedure OneScheduledTaskDrainsTheBacklog;
     procedure ProducersStayOrderedOnTTask;
@@ -21,6 +24,7 @@ type
     procedure ProducersStayOrderedOnRawThread;
     procedure SubmissionFailureReachesThePoster;
     procedure PartialRejectionReachesThePoster;
+    procedure PartialParallelRejectionReachesThePoster;
     procedure RejectionAfterAYieldReachesTheHook;
     procedure LongHandlerGivesUpItsWorker;
     procedure InlineSchedulerKeepsOrder;
@@ -33,6 +37,17 @@ type
     procedure UnsubscribeSkipsTheBacklog;
     procedure HandlerFailureKeepsTheLaneRunning;
     procedure ClearedStatsStartFromZero;
+    procedure SlowSubscriberDelaysNobodyElse;
+    procedure ManySubscribersShareAFewWorkers;
+    procedure ParallelHandlersOverlap;
+    procedure ParallelLosesNothingOnTTask;
+    procedure ParallelLosesNothingOnMaxAsync;
+    procedure ParallelLosesNothingOnRawThread;
+    procedure ParallelUnsubscribeWaitsForEveryHandler;
+    procedure ClearReleasesWaitingParallelPayloads;
+    procedure ReplayComesFirstOnTTask;
+    procedure ReplayComesFirstOnMaxAsync;
+    procedure SlowMainNeverDelaysAsync;
   end;
 
   [TestFixture]
@@ -48,6 +63,19 @@ type
     procedure EmptyTopicAcceptsDuringSubscribe;
     procedure ClearNeverReentersAHandler;
     procedure ClearChurnReleasesEverything;
+  end;
+
+  [TestFixture]
+  TTestAttributedLane = class(TmaxTestCase)
+  private
+    procedure RunWithScheduler(const aScheduler: IEventNexusScheduler; const aTest: TProc<ImaxBus>);
+  published
+    procedure AsyncMethodKeepsPostOrder;
+    procedure ParallelMethodOverlaps;
+    procedure ExplicitHandlersRunFirst;
+    procedure RegistryChangesReachTheNextPost;
+    procedure ClearCancelsWaitingMethods;
+    procedure FreedReceiverIsSkipped;
   end;
 
 implementation
@@ -258,9 +286,10 @@ procedure TTestAsyncLane.OneScheduledTaskDrainsTheBacklog;
 const
   cPosts = 100;
 var
-  i, lEvent, lSteps: Integer;
+  i, lSteps: Integer;
   lBus: ImaxBus;
   lHeld: THeldScheduler;
+  lNext: array[0..3] of Integer;
   lSeen: TList<Integer>;
   lSubs: TArray<ImaxSubscription>;
 begin
@@ -286,9 +315,12 @@ begin
     // A busy machine can use up a few time slices.
     Check(lSteps < cPosts div 4, Format('%d tasks served the backlog', [lSteps]));
     CheckEquals(cPosts * Length(lSubs), lSeen.Count);
-    for lEvent := 0 to cPosts - 1 do
-      for i := 0 to High(lSubs) do
-        CheckEquals(lEvent * 10 + i, lSeen[lEvent * Length(lSubs) + i]);
+    FillChar(lNext, SizeOf(lNext), 0);
+    for i := 0 to lSeen.Count - 1 do
+    begin
+      CheckEquals(lNext[lSeen[i] mod 10], lSeen[i] div 10, 'Every subscriber needs its events in post order');
+      Inc(lNext[lSeen[i] mod 10]);
+    end;
     PostRange(lBus, cPosts, cPosts);
     CheckEquals(1, lHeld.Queue.Count, 'An idle topic must schedule again');
     lHeld.Drain;
@@ -308,15 +340,16 @@ const
 type
   TLast = array[0..cProducers - 1] of Integer;
 var
-  i, j, lBad, lHits, lInside: Integer;
+  i, j, lBad, lHits: Integer;
   lBus: ImaxBus;
+  lInside: TArray<Integer>;
   lLast: TArray<TLast>;
   lSubs: TArray<ImaxSubscription>;
 begin
   lBad := 0;
   lHits := 0;
-  lInside := 0;
   lBus := TmaxBus.Create(aScheduler);
+  SetLength(lInside, cSubscribers);
   SetLength(lLast, cSubscribers);
   SetLength(lSubs, cSubscribers);
   for i := 0 to cSubscribers - 1 do
@@ -326,12 +359,12 @@ begin
     lSubs[i] := maxBusObj(lBus).Subscribe<Integer>(IndexedHandler(i,
       procedure(aIndex, aValue: Integer)
       begin
-        if TInterlocked.Increment(lInside) <> 1 then
+        if TInterlocked.Increment(lInside[aIndex]) <> 1 then
           TInterlocked.Increment(lBad);
         if aValue mod cStride <> lLast[aIndex][aValue div cStride] + 1 then
           TInterlocked.Increment(lBad);
         lLast[aIndex][aValue div cStride] := aValue mod cStride;
-        TInterlocked.Decrement(lInside);
+        TInterlocked.Decrement(lInside[aIndex]);
         TInterlocked.Increment(lHits);
       end), TmaxDelivery.Async);
   end;
@@ -390,6 +423,16 @@ begin
 end;
 
 procedure TTestAsyncLane.PartialRejectionReachesThePoster;
+begin
+  PartialRejection(TmaxDelivery.Async);
+end;
+
+procedure TTestAsyncLane.PartialParallelRejectionReachesThePoster;
+begin
+  PartialRejection(TmaxDelivery.Parallel);
+end;
+
+procedure TTestAsyncLane.PartialRejection(aMode: TmaxDelivery);
 var
   i, lAsyncErrors, lHits, lRejected: Integer;
   lBus: ImaxBus;
@@ -404,7 +447,7 @@ begin
       procedure(const aValue: Integer)
       begin
         Inc(lHits);
-      end, TmaxDelivery.Async);
+      end, aMode);
   maxSetAsyncErrorHandler(
     procedure(const aTopic: string; const aError: Exception)
     begin
@@ -773,7 +816,7 @@ begin
     end, TmaxDelivery.Async);
   PostRange(lBus, 1, 3);
   lHeld.Drain;
-  CheckEquals('a1b1a2a3', lOrder);
+  CheckEquals('a1a2a3', lOrder);
   lFirst.Unsubscribe;
   lFirst := nil;
   lSecond := nil;
@@ -840,6 +883,326 @@ begin
   finally
     lSub := nil;
   end;
+end;
+
+procedure TTestAsyncLane.SlowSubscriberDelaysNobodyElse;
+const
+  cPosts = 1000;
+var
+  i, lBad: Integer;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lHits: array[0..2] of Integer;
+  lSubs: array[0..2] of ImaxSubscription;
+begin
+  FillChar(lHits, SizeOf(lHits), 0);
+  lBad := 0;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(CreateTTaskScheduler);
+    for i := 0 to High(lSubs) do
+      lSubs[i] := maxBusObj(lBus).Subscribe<Integer>(IndexedHandler(i,
+        procedure(aIndex, aValue: Integer)
+        begin
+          if aIndex = 1 then
+            lGate.Release.WaitFor(cWaitMs);
+          if aValue <> lHits[aIndex] then
+            TInterlocked.Increment(lBad);
+          TInterlocked.Increment(lHits[aIndex]);
+        end), TmaxDelivery.Async);
+    try
+      PostRange(lBus, 0, cPosts - 1);
+      Check(CountReached(lHits[0], cPosts), 'The first subscriber had to wait');
+      Check(CountReached(lHits[2], cPosts), 'The last subscriber had to wait');
+      CheckEquals(0, lHits[1]);
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(CountReached(lHits[1], cPosts));
+    CheckEquals(0, lBad, 'A subscriber got its events out of order');
+    for i := 0 to High(lSubs) do
+      Check(lSubs[i].WaitAndUnsubscribe(cWaitMs));
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.ManySubscribersShareAFewWorkers;
+const
+  cSubscribers = 300;
+var
+  i, lHits, lInside, lLimit: Integer;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lSubs: TArray<ImaxSubscription>;
+begin
+  lHits := 0;
+  lInside := 0;
+  lLimit := TThread.ProcessorCount;
+  if lLimit < 8 then
+    lLimit := 8;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+    SetLength(lSubs, cSubscribers);
+    for i := 0 to High(lSubs) do
+      lSubs[i] := maxBusObj(lBus).Subscribe<Integer>(
+        procedure(const aValue: Integer)
+        begin
+          TInterlocked.Increment(lInside);
+          lGate.Release.WaitFor(cWaitMs);
+          TInterlocked.Increment(lHits);
+        end, TmaxDelivery.Async);
+    try
+      PostRange(lBus, 1, 1);
+      Check(CountReached(lInside, lLimit), 'The topic must use all of its workers');
+      TThread.Sleep(20);
+      CheckEquals(lLimit, lInside, 'One topic must not start a worker for every subscriber');
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(CountReached(lHits, cSubscribers));
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.ParallelHandlersOverlap;
+const
+  cPosts = 6;
+var
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lInside: Integer;
+  lSub: ImaxSubscription;
+begin
+  lInside := 0;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(CreateTTaskScheduler);
+    lSub := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        TInterlocked.Increment(lInside);
+        lGate.Release.WaitFor(cWaitMs);
+      end, TmaxDelivery.Parallel);
+    try
+      PostRange(lBus, 1, cPosts);
+      Check(CountReached(lInside, cPosts), 'Parallel callbacks of one subscriber must overlap');
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(lSub.WaitAndUnsubscribe(cWaitMs));
+    CheckEquals(UInt64(cPosts), maxBusObj(lBus).GetStatsFor<Integer>.DeliveredTotal);
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.ParallelLosesNothing(const aScheduler: IEventNexusScheduler);
+const
+  cPosts = 4000;
+  cProducers = 4;
+  cSubscribers = 3;
+var
+  i, lBad, lHits: Integer;
+  lBus: ImaxBus;
+  lSeen: TArray<TArray<Integer>>;
+  lSubs: TArray<ImaxSubscription>;
+begin
+  lBad := 0;
+  lHits := 0;
+  lBus := TmaxBus.Create(aScheduler);
+  SetLength(lSeen, cSubscribers, cPosts * cProducers);
+  SetLength(lSubs, cSubscribers);
+  for i := 0 to High(lSubs) do
+    lSubs[i] := maxBusObj(lBus).Subscribe<Integer>(IndexedHandler(i,
+      procedure(aIndex, aValue: Integer)
+      begin
+        if TInterlocked.Increment(lSeen[aIndex][aValue]) <> 1 then
+          TInterlocked.Increment(lBad);
+        TInterlocked.Increment(lHits);
+      end), TmaxDelivery.Parallel);
+  FinishWorkers(StartWorkers(cProducers,
+    procedure(aProducer: Integer)
+    begin
+      PostRange(lBus, aProducer * cPosts, (aProducer + 1) * cPosts - 1);
+    end));
+  Check(CountReached(lHits, cPosts * cProducers * cSubscribers), 'Deliveries were lost or duplicated');
+  for i := 0 to High(lSubs) do
+    Check(lSubs[i].WaitAndUnsubscribe(cWaitMs));
+  CheckEquals(0, lBad, 'A value arrived twice');
+end;
+
+procedure TTestAsyncLane.ParallelLosesNothingOnTTask;
+begin
+  ParallelLosesNothing(CreateTTaskScheduler);
+end;
+
+procedure TTestAsyncLane.ParallelLosesNothingOnMaxAsync;
+begin
+  ParallelLosesNothing(CreateMaxAsyncScheduler);
+end;
+
+procedure TTestAsyncLane.ParallelLosesNothingOnRawThread;
+begin
+  ParallelLosesNothing(TmaxRawThreadScheduler.Create);
+end;
+
+procedure TTestAsyncLane.ParallelUnsubscribeWaitsForEveryHandler;
+const
+  cPosts = 50;
+  cRunning = 4;
+var
+  lBus: ImaxBus;
+  lEntered, lLeft: Integer;
+  lGate: TTestGate;
+  lSub: ImaxSubscription;
+begin
+  lEntered := 0;
+  lLeft := 0;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+    lSub := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        TInterlocked.Increment(lEntered);
+        lGate.Release.WaitFor(cWaitMs);
+        TInterlocked.Increment(lLeft);
+      end, TmaxDelivery.Parallel);
+    try
+      PostRange(lBus, 1, cPosts);
+      SpinUntil(lEntered, cRunning);
+      Check(not lSub.WaitAndUnsubscribe(20), 'Running handlers must keep the wait open');
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(lSub.WaitAndUnsubscribe(cWaitMs));
+    CheckEquals(lEntered, lLeft, 'A handler was still running after the wait');
+    Check(lEntered < cPosts, 'Waiting values must not reach a removed subscriber');
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.ClearReleasesWaitingParallelPayloads;
+const
+  cPosts = 200;
+var
+  i, lEntered, lReleased: Integer;
+  lBus: ImaxBus;
+  lFresh, lSub: ImaxSubscription;
+  lGate: TTestGate;
+begin
+  lEntered := 0;
+  lReleased := 0;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+    lSub := maxBusObj(lBus).Subscribe<IInterface>(
+      procedure(const aValue: IInterface)
+      begin
+        TInterlocked.Increment(lEntered);
+        lGate.Release.WaitFor(cWaitMs);
+      end, TmaxDelivery.Parallel);
+    try
+      for i := 1 to cPosts do
+        PostPayload(lBus, lReleased);
+      SpinUntil(lEntered, 4);
+      lBus.Clear;
+      Check(lReleased > 0, 'Clear must release the waiting payloads');
+      lFresh := maxBusObj(lBus).Subscribe<IInterface>(
+        procedure(const aValue: IInterface)
+        begin
+          lGate.Done.SetEvent;
+        end, TmaxDelivery.Parallel);
+      PostPayload(lBus, lReleased);
+      Check(lGate.Done.WaitFor(cWaitMs) = wrSignaled, 'A cleared handler must not delay new subscribers');
+      Check(lFresh.WaitAndUnsubscribe(cWaitMs));
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(CountReached(lReleased, cPosts + 1));
+    Check(lSub.WaitAndUnsubscribe(cWaitMs));
+    Check(lEntered < cPosts, 'Clear must cancel the waiting callbacks');
+    CheckEquals(UInt64(1), maxBusObj(lBus).GetStatsFor<IInterface>.DeliveredTotal);
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.ReplayComesFirst(const aScheduler: IEventNexusScheduler);
+const
+  cPosts = 5;
+  cRounds = 200;
+var
+  i, lBad, lHits, lInside: Integer;
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+begin
+  lBad := 0;
+  lBus := TmaxBus.Create(aScheduler);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  for i := 1 to cRounds do
+  begin
+    lHits := 0;
+    lInside := 0;
+    PostRange(lBus, 0, 0);
+    lSub := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        if TInterlocked.Increment(lInside) <> 1 then
+          TInterlocked.Increment(lBad);
+        if aValue <> lHits then
+          TInterlocked.Increment(lBad);
+        TThread.SpinWait(50);
+        TInterlocked.Decrement(lInside);
+        TInterlocked.Increment(lHits);
+      end, TmaxDelivery.Async);
+    PostRange(lBus, 1, cPosts);
+    Check(CountReached(lHits, cPosts + 1));
+    Check(lSub.WaitAndUnsubscribe(cWaitMs));
+  end;
+  CheckEquals(0, lBad, 'The retained value must come before later posts');
+end;
+
+procedure TTestAsyncLane.ReplayComesFirstOnTTask;
+begin
+  ReplayComesFirst(CreateTTaskScheduler);
+end;
+
+procedure TTestAsyncLane.ReplayComesFirstOnMaxAsync;
+begin
+  ReplayComesFirst(CreateMaxAsyncScheduler);
+end;
+
+procedure TTestAsyncLane.SlowMainNeverDelaysAsync;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lOrder: string;
+  lSubs: array[0..1] of ImaxSubscription;
+begin
+  lOrder := '';
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSubs[0] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lOrder := lOrder + 'b' + IntToStr(aValue);
+    end, TmaxDelivery.Background);
+  lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lOrder := lOrder + 'a' + IntToStr(aValue);
+    end, TmaxDelivery.Async);
+  PostRange(lBus, 1, 2);
+  // The Async worker comes first and finds both events.
+  lHeld.Step;
+  CheckEquals('a1a2', lOrder);
+  lHeld.Drain;
+  CheckEquals('a1a2b1b2', lOrder);
 end;
 
 { TTestTopicClaim }
@@ -1371,7 +1734,266 @@ begin
   Check(CountReached(lReleased, lCreated + 1));
 end;
 
+{ TTestAttributedLane }
+
+type
+  TOrderedReceiver = class
+  public
+    Bad, Hits, Inside: Integer;
+    [maxSubscribe(TmaxDelivery.Async)]
+    procedure Receive(const aValue: Integer);
+  end;
+
+  TOverlapReceiver = class
+  public
+    Gate: TTestGate;
+    Inside: Integer;
+    [maxSubscribe(TmaxDelivery.Parallel)]
+    procedure Receive(const aValue: Integer);
+  end;
+
+  TPlainReceiver = class
+  public
+    Seen: TList<Integer>;
+    [maxSubscribe]
+    procedure Receive(const aValue: Integer);
+  end;
+
+procedure TOrderedReceiver.Receive(const aValue: Integer);
+begin
+  if TInterlocked.Increment(Inside) <> 1 then
+    TInterlocked.Increment(Bad);
+  if aValue <> Hits then
+    TInterlocked.Increment(Bad);
+  TInterlocked.Decrement(Inside);
+  TInterlocked.Increment(Hits);
+end;
+
+procedure TOverlapReceiver.Receive(const aValue: Integer);
+begin
+  TInterlocked.Increment(Inside);
+  Gate.Release.WaitFor(cWaitMs);
+end;
+
+procedure TPlainReceiver.Receive(const aValue: Integer);
+begin
+  Seen.Add(aValue);
+end;
+
+procedure TTestAttributedLane.RunWithScheduler(const aScheduler: IEventNexusScheduler; const aTest: TProc<ImaxBus>);
+var
+  lBus: ImaxBus;
+  lPrevious: IEventNexusScheduler;
+begin
+  lBus := maxBus;
+  lBus.Clear;
+  lPrevious := maxGetAsyncScheduler;
+  maxSetAsyncScheduler(aScheduler);
+  try
+    aTest(lBus);
+  finally
+    lBus.Clear;
+    maxSetAsyncScheduler(lPrevious);
+  end;
+end;
+
+procedure TTestAttributedLane.AsyncMethodKeepsPostOrder;
+const
+  cPosts = 20000;
+begin
+  RunWithScheduler(CreateTTaskScheduler,
+    procedure(aBus: ImaxBus)
+    var
+      i: Integer;
+      lGroup, lOtherGroup: ImaxSubscription;
+      lOther, lReceiver: TOrderedReceiver;
+    begin
+      lReceiver := TOrderedReceiver.Create;
+      lOther := TOrderedReceiver.Create;
+      try
+        lGroup := AutoSubscribeWaitable(lReceiver);
+        for i := 0 to cPosts - 1 do
+        begin
+          // Other registrations rebuild the list, but this receiver must keep its waiting values.
+          if i mod 100 = 0 then
+            lOtherGroup := AutoSubscribeWaitable(lOther);
+          PostRange(aBus, i, i);
+          if i mod 100 = 50 then
+            Check(lOtherGroup.WaitAndUnsubscribe(cWaitMs));
+        end;
+        Check(CountReached(lReceiver.Hits, cPosts));
+        CheckEquals(0, lReceiver.Bad, 'An attributed method overlapped or changed order');
+        Check(lGroup.WaitAndUnsubscribe(cWaitMs));
+      finally
+        lOther.Free;
+        lReceiver.Free;
+      end;
+    end);
+end;
+
+procedure TTestAttributedLane.ParallelMethodOverlaps;
+const
+  cPosts = 5;
+begin
+  RunWithScheduler(CreateTTaskScheduler,
+    procedure(aBus: ImaxBus)
+    var
+      lGroup: ImaxSubscription;
+      lReceiver: TOverlapReceiver;
+    begin
+      lReceiver := TOverlapReceiver.Create;
+      lReceiver.Gate := TTestGate.Create;
+      try
+        lGroup := AutoSubscribeWaitable(lReceiver);
+        try
+          PostRange(aBus, 1, cPosts);
+          Check(CountReached(lReceiver.Inside, cPosts), 'Parallel methods must overlap');
+        finally
+          lReceiver.Gate.Release.SetEvent;
+        end;
+        Check(lGroup.WaitAndUnsubscribe(cWaitMs));
+      finally
+        lReceiver.Gate.Free;
+        lReceiver.Free;
+      end;
+    end);
+end;
+
+procedure TTestAttributedLane.ExplicitHandlersRunFirst;
+begin
+  RunWithScheduler(TInlineScheduler.Create,
+    procedure(aBus: ImaxBus)
+    var
+      lReceiver: TPlainReceiver;
+      lSub: ImaxSubscription;
+    begin
+      lReceiver := TPlainReceiver.Create;
+      lReceiver.Seen := TList<Integer>.Create;
+      try
+        AutoSubscribe(lReceiver);
+        PostRange(aBus, 1, 1);
+        lSub := maxBusObj(aBus).Subscribe<Integer>(
+          procedure(const aValue: Integer)
+          begin
+            lReceiver.Seen.Add(-aValue);
+          end);
+        PostRange(aBus, 2, 2);
+        CheckEquals(3, lReceiver.Seen.Count);
+        CheckEquals(1, lReceiver.Seen[0]);
+        CheckEquals(-2, lReceiver.Seen[1], 'An explicit handler comes before attributed methods');
+        CheckEquals(2, lReceiver.Seen[2]);
+        aBus.Clear;
+        PostRange(aBus, 3, 3);
+        CheckEquals(3, lReceiver.Seen.Count, 'Clear must remove attributed methods');
+      finally
+        AutoUnsubscribe(lReceiver);
+        lReceiver.Seen.Free;
+        lReceiver.Free;
+      end;
+    end);
+end;
+
+procedure TTestAttributedLane.RegistryChangesReachTheNextPost;
+begin
+  RunWithScheduler(TInlineScheduler.Create,
+    procedure(aBus: ImaxBus)
+    var
+      i: Integer;
+      lReceiver: TPlainReceiver;
+      lSub: ImaxSubscription;
+    begin
+      lReceiver := TPlainReceiver.Create;
+      lReceiver.Seen := TList<Integer>.Create;
+      try
+        lSub := maxBusObj(aBus).Subscribe<Integer>(IndexedHandler(0,
+          procedure(aIndex, aValue: Integer)
+          begin
+          end));
+        for i := 1 to 50 do
+        begin
+          PostRange(aBus, 0, 0);
+          AutoSubscribe(lReceiver);
+          PostRange(aBus, i, i);
+          AutoUnsubscribe(lReceiver);
+        end;
+        CheckEquals(50, lReceiver.Seen.Count);
+        for i := 1 to 50 do
+          CheckEquals(i, lReceiver.Seen[i - 1]);
+        CheckEquals(UInt64(150), maxBusObj(aBus).GetStatsFor<Integer>.DeliveredTotal);
+      finally
+        AutoUnsubscribe(lReceiver);
+        lReceiver.Seen.Free;
+        lReceiver.Free;
+      end;
+    end);
+end;
+
+procedure TTestAttributedLane.ClearCancelsWaitingMethods;
+var
+  lHeld: THeldScheduler;
+begin
+  lHeld := THeldScheduler.Create;
+  RunWithScheduler(lHeld,
+    procedure(aBus: ImaxBus)
+    var
+      lReceiver: TOrderedReceiver;
+    begin
+      lReceiver := TOrderedReceiver.Create;
+      try
+        AutoSubscribe(lReceiver);
+        PostRange(aBus, 0, 9);
+        CheckEquals(1, lHeld.Queue.Count, 'One worker serves the method');
+        aBus.Clear;
+        lHeld.Drain;
+        CheckEquals(0, lReceiver.Hits);
+        AutoSubscribe(lReceiver);
+        PostRange(aBus, 0, 2);
+        lHeld.Drain;
+        CheckEquals(3, lReceiver.Hits);
+        CheckEquals(0, lReceiver.Bad);
+      finally
+        AutoUnsubscribe(lReceiver);
+        lReceiver.Free;
+      end;
+    end);
+end;
+
+procedure TTestAttributedLane.FreedReceiverIsSkipped;
+var
+  lHeld: THeldScheduler;
+begin
+  lHeld := THeldScheduler.Create;
+  RunWithScheduler(lHeld,
+    procedure(aBus: ImaxBus)
+    var
+      lDead: TOrderedReceiver;
+      lGroup: ImaxSubscription;
+      lLive: TOrderedReceiver;
+    begin
+      lDead := TOrderedReceiver.Create;
+      try
+        lGroup := AutoSubscribeWaitable(lDead);
+        PostRange(aBus, 0, 0);
+      finally
+        lDead.Free;
+      end;
+      lLive := TOrderedReceiver.Create;
+      try
+        AutoSubscribe(lLive);
+        PostRange(aBus, 0, 1);
+        lHeld.Drain;
+        CheckEquals(2, lLive.Hits);
+        CheckEquals(UInt64(2), maxBusObj(aBus).GetStatsFor<Integer>.DeliveredTotal, 'A freed receiver must get nothing');
+        Check(not lGroup.IsActive, 'The registration of a freed receiver must end');
+      finally
+        AutoUnsubscribe(lLive);
+        lLive.Free;
+      end;
+    end);
+end;
+
 initialization
+  TDUnitX.RegisterTestFixture(TTestAttributedLane);
   TDUnitX.RegisterTestFixture(TTestAsyncLane);
   TDUnitX.RegisterTestFixture(TTestTopicClaim);
 

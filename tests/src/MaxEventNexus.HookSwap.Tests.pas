@@ -194,7 +194,7 @@ begin
         if (aValue = 1) and ((lEvents as TSwapEvents).Submitted.WaitFor(10000) <> wrSignaled) then
           TInterlocked.Increment(lTimedOut);
         TInterlocked.Increment(lHits);
-      end, Async);
+      end, Background);
     lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
       procedure(const aValue: Integer)
       begin

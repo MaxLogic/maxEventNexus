@@ -97,9 +97,9 @@ bench\DispatchCost.exe --framework=weak --delivery=posting --subscribers=4 --eve
 bench\DispatchCost.exe --framework=ipub --delivery=async --subscribers=4 --events=2000 --gap=30 --runs=5
 ```
 
-- `--framework` accepts `weak`, `strong` and `maxasync` for EventNexus, `ipub` or `horizon`. The first two use the TTask scheduler.
+- `--framework` accepts `weak`, `strong`, `maxasync` and `parallel` for EventNexus, `ipub` or `horizon`. All but `maxasync` use the TTask scheduler. `parallel` subscribes with `TmaxDelivery.Parallel` and needs `--delivery=async`.
 - `--delivery=posting` prints nanoseconds per post, once with a reused event and once with a new event per post.
-- `--delivery=async` prints the batch time, the publisher's share and delivery percentiles in microseconds. `--gap` sets the microseconds between posts. A publisher that falls behind catches up, so each framework receives the same load.
+- `--delivery=async` prints the batch time, the publisher's share and delivery percentiles in microseconds. `--gap` sets the microseconds between posts. A publisher that falls behind catches up, so each framework receives the same load. `--work` keeps every handler busy for that many microseconds.
 - One warmup batch runs first. Each output value is the median of the `--runs` batches that follow.
 
 To repeat the published run, put the Release builds in `Win32` and `Win64` subfolders of one folder and call `python docs/benchmarks/sample_dispatch.py <folder> <output.csv> 5 0x3c3c00`. The last argument is a CPU affinity mask. Choose eight logical CPUs that exist on your machine.
