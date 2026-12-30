@@ -39,6 +39,12 @@ type
     function Invoke: Boolean;
   end;
 
+  // Optional for bus work. The queue checks this under its lock, including after a wait.
+  ImaxMailboxAdmission = interface
+    ['{127DF4F6-B502-4E0E-8538-9813ACAFFA61}']
+    function CanEnqueue: Boolean;
+  end;
+
   TmaxMailboxQueueEntry = class
   private
     fCoalesceIdentity: string;
@@ -523,6 +529,7 @@ end;
 function TmaxMailbox.TryPostWorkItem(const aItem: ImaxMailboxWorkItem; aHasCoalesceIdentity: Boolean;
   const aCoalesceIdentity: string): Boolean;
 var
+  lAdmission: ImaxMailboxAdmission;
   lDeadlineMs: Int64;
   lDiscarded: TmaxMailboxQueueEntry;
   lPrevious: ImaxMailboxWorkItem;
@@ -533,6 +540,7 @@ begin
   if aItem = nil then
     Exit;
 
+  Supports(aItem, ImaxMailboxAdmission, lAdmission);
   lStarted := TStopwatch.StartNew;
   lDeadlineMs := DeadlineMsFromPolicy(fPolicy);
 
@@ -540,7 +548,7 @@ begin
   try
     while True do
     begin
-      if fClosed then
+      if fClosed or ((lAdmission <> nil) and not lAdmission.CanEnqueue) then
         Exit(False);
 
       if aHasCoalesceIdentity and TryReplacePendingLocked(aCoalesceIdentity, aItem, lPrevious) then

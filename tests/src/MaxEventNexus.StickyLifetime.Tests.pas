@@ -13,6 +13,7 @@ type
   [TestFixture]
   TTestStickyLifetime = class(TmaxTestCase)
   published
+    procedure WildcardUnsubscribeReleasesCapture;
     procedure NamedUnsubscribeReleasesCapture;
     procedure SelectorFailurePreservesOtherReceivers;
     procedure NamedReplayDrainPreservesHandle;
@@ -942,6 +943,30 @@ begin
   DropNamedReceiver(lBus, lReleased);
   try
     CheckEquals(1, lReleased, 'The topic still owns a detached handler');
+  finally
+    lBus.Clear;
+  end;
+end;
+
+procedure DropWildcardReceiver(const aBus: ImaxBus; var aReleased: Integer);
+var
+  lSub: ImaxSubscription;
+begin
+  lSub := maxBusObj(aBus).SubscribeNamedWildcard('other.*', TrackedCallback(aReleased));
+  aBus.PostNamed('unrelated');
+  lSub.Unsubscribe;
+end;
+
+procedure TTestStickyLifetime.WildcardUnsubscribeReleasesCapture;
+var
+  lBus: ImaxBus;
+  lReleased: Integer;
+begin
+  lReleased := 0;
+  lBus := TmaxBus.Create(THeldScheduler.Create);
+  DropWildcardReceiver(lBus, lReleased);
+  try
+    CheckEquals(1, lReleased, 'The wildcard list kept a detached handler until the next post');
   finally
     lBus.Clear;
   end;

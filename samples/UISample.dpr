@@ -48,8 +48,6 @@ destructor TMainForm.Destroy;
 begin
   if Assigned(fSub) then
     fSub.Unsubscribe;
-  if Assigned(fWorker) then
-    fWorker.WaitFor;
   fWorker.Free;
   inherited Destroy;
 end;
@@ -83,6 +81,8 @@ var
 begin
   for i := 1 to 1000 do
   begin
+    if Terminated then
+      Exit;
     maxBusObj(maxBus).Post<Integer>(i);
     Sleep(1);
   end;

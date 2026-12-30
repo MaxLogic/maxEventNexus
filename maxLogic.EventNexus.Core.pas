@@ -259,11 +259,11 @@ type
     procedure RetireLocked(const aStorage: IInterface);
     procedure ResetLocked(out aDiscarded: TmaxProcQueue);
     function OwnsDispatchLocked: Boolean;
-    function AdmitQueuedItemLocked(out aDiscarded: TArray<TmaxProc>): Boolean;
+    function AdmitQueuedItemLocked(out aDiscarded: TArray<TmaxProc>; aGeneration: PInt64 = nil): Boolean;
     procedure EnqueueAdmittedLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep);
     procedure EnqueueLocked(const aProc: TmaxProc; var aStep: TmaxQueuedStep);
     procedure FinishEnqueue(const aStep: TmaxQueuedStep);
-    procedure FinishReplayStep(const aStep: TmaxQueuedStep);
+    procedure FinishDetachedStep(const aStep: TmaxQueuedStep);
     function WithQueueDeadline(const aProc: TmaxProc): TmaxProc;
     function TakeQueued(aOwner: Integer; out aProc: TmaxProc; out aRetired: TArray<IInterface>): Boolean;
     procedure DrainQueue(aOwner: Integer; aPrior: Exception = nil);
@@ -600,6 +600,7 @@ type
     fPendingOrder: Int64;
     fFlushScheduled: boolean;
     fNextToken: TmaxSubscriptionToken;
+    function AllowsDirect(aVersion: Integer): Boolean; inline;
     function DetachSubscribersLocked: TArray<TTypedSubscriber<t>>;
     procedure ReplaceSubsLocked(const aSubs: TArray<TTypedSubscriber<t>>);
     function HasDeferredLocked(const aSubs: TArray<TTypedSubscriber<t>>): Boolean;
@@ -614,6 +615,9 @@ type
       const aMailboxInternal: ImaxBusMailbox; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): TTypedSubscriber<t>;
     procedure PruneDeadLocked;
     function DetachPendingLocked: TDictionary<TmaxString, TPendingEvent<t>>;
+    function TakePendingLocked(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): Boolean;
+    class procedure SortPending(var aEvents: TArray<TPendingEvent<t>>); static;
+    function QueueFlush(aEpoch: Int64; const aProc: TmaxProc; out aEvents: TArray<TPendingEvent<t>>): Boolean;
     procedure CompleteSelection(aEpoch: Int64; const aPending: TPendingEvent<t>; const aKey: TmaxString;
       aReady: Boolean; out aSchedule: Boolean);
     function SelectPending(const aEvent: t; const aSubs: TArray<TTypedSubscriber<t>>; aSnapshot: Boolean;
@@ -654,7 +658,7 @@ type
       Value: T;
     end;
 
-    TMailboxTypedDispatchItem<T> = class(TInterfacedObject, ImaxMailboxWorkItem)
+    TMailboxTypedDispatchItem<T> = class(TInterfacedObject, ImaxMailboxWorkItem, ImaxMailboxAdmission)
     private
       fGeneration: Int64;
       fHandler: TmaxProcOf<T>;
@@ -668,6 +672,7 @@ type
       constructor Create(const aOwner: TObject; aGeneration: Int64; const aTopic: TTypedTopic<T>;
       const aHandler: TmaxProcOf<T>; const aValue: T; aToken: TmaxSubscriptionToken;
         const aState: ImaxSubscriptionState);
+      function CanEnqueue: Boolean;
       function ShouldPurge(const aOwner: TObject; aGeneration: Int64): Boolean;
       function Invoke: Boolean;
     end;
@@ -818,9 +823,6 @@ type
 	    fPresetNames: TmaxPresetDictOfString;
 	    fPresetGuids: TmaxPresetDictOfGuid;
 	    fNamedWildcardSubs: TArray<TNamedWildcardSubscriber>;
-	    fNamedWildcardSnapshot: TArray<TNamedWildcardSubscriber>;
-	    fNamedWildcardVersion: UInt64;
-	    fNamedWildcardSnapshotVersion: UInt64;
 	    fNamedWildcardNextToken: TmaxSubscriptionToken;
 		    fAutoSubsLock: TmaxMonitorObject;
 		    fAutoSubs: TmaxAutoSubDict;
@@ -873,7 +875,6 @@ type
 			      aMode: TmaxDelivery; out aState: ImaxSubscriptionState): TmaxSubscriptionToken;
 			    procedure RemoveNamedWildcardByToken(aToken: TmaxSubscriptionToken);
 			    function SnapshotNamedWildcardMatches(const aName: TmaxString): TArray<TNamedWildcardSubscriber>;
-          procedure RefreshNamedWildcardSnapshotLocked;
     function AddAutoBridgeSubscription(aParam: TRttiParameter; aAttribute: maxSubscribeAttribute;
       const aMethodPtr: TMethod; aPending: TObjectList<TmaxAutoBridgeEntry>): ImaxSubscription;
           procedure PublishAttributed(aPending: TObjectList<TmaxAutoBridgeEntry>);
@@ -1103,7 +1104,7 @@ type
     function HasCached: boolean;
   end;
 
-  TMailboxNamedDispatchItem = class(TInterfacedObject, ImaxMailboxWorkItem)
+  TMailboxNamedDispatchItem = class(TInterfacedObject, ImaxMailboxWorkItem, ImaxMailboxAdmission)
   private
     fGeneration: Int64;
     fHandler: TmaxProc;
@@ -1115,6 +1116,7 @@ type
   public
     constructor Create(const aOwner: TObject; aGeneration: Int64; const aTopic: TNamedTopic;
       const aHandler: TmaxProc; aToken: TmaxSubscriptionToken; const aState: ImaxSubscriptionState);
+    function CanEnqueue: Boolean;
     function ShouldPurge(const aOwner: TObject; aGeneration: Int64): Boolean;
     function Invoke: Boolean;
   end;
@@ -1819,6 +1821,7 @@ end;
 function TmaxBus.AddNamedWildcard(const aPattern: TmaxString; const aPrefix: TmaxString; const aHandler: TmaxProc;
   aMode: TmaxDelivery; out aState: ImaxSubscriptionState): TmaxSubscriptionToken;
 var
+  i: Integer;
   lNew: TArray<TNamedWildcardSubscriber>;
   lSub: TNamedWildcardSubscriber;
   lStateObj: TmaxSubscriptionState;
@@ -1839,11 +1842,13 @@ begin
     aState := lStateObj;
     Inc(fNamedWildcardNextToken);
 
+    // Publish one ordered list. Equal-length prefixes keep their registration order.
     lNew := Copy(fNamedWildcardSubs);
-    SetLength(lNew, Length(lNew) + 1);
-    lNew[High(lNew)] := lSub;
+    i := Length(lNew);
+    while (i > 0) and (lNew[i - 1].PrefixLen < lSub.PrefixLen) do
+      Dec(i);
+    Insert(lSub, lNew, i);
     fNamedWildcardSubs := lNew;
-    Inc(fNamedWildcardVersion);
     Result := lSub.Token;
   finally
     TMonitor.Exit(fNamedWildcardLock);
@@ -1852,89 +1857,25 @@ end;
 
 procedure TmaxBus.RemoveNamedWildcardByToken(aToken: TmaxSubscriptionToken);
 var
-  lNew: TArray<TNamedWildcardSubscriber>;
-  lCount: integer;
-  lIdx: integer;
-  lOut: integer;
+  i: Integer;
+  lNew, lPrevious: TArray<TNamedWildcardSubscriber>;
 begin
   TMonitor.Enter(fNamedWildcardLock);
   try
-    lCount := Length(fNamedWildcardSubs);
-    if lCount = 0 then
-      Exit;
-    SetLength(lNew, lCount);
-    lOut := 0;
-    for lIdx := 0 to lCount - 1 do
-      if fNamedWildcardSubs[lIdx].Token <> aToken then
+    for i := 0 to High(fNamedWildcardSubs) do
+      if fNamedWildcardSubs[i].Token = aToken then
       begin
-        lNew[lOut] := fNamedWildcardSubs[lIdx];
-        Inc(lOut);
-      end
-      else if Assigned(fNamedWildcardSubs[lIdx].State) then
-        fNamedWildcardSubs[lIdx].State.Deactivate;
-    if lOut = lCount then
-      Exit;
-    SetLength(lNew, lOut);
-    fNamedWildcardSubs := lNew;
-    Inc(fNamedWildcardVersion);
+        lPrevious := fNamedWildcardSubs;
+        lPrevious[i].State.Deactivate;
+        lNew := Copy(lPrevious);
+        Delete(lNew, i, 1);
+        fNamedWildcardSubs := lNew;
+        Break;
+      end;
   finally
     TMonitor.Exit(fNamedWildcardLock);
+    lPrevious := nil;
   end;
-end;
-
-procedure TmaxBus.RefreshNamedWildcardSnapshotLocked;
-var
-  lCount: integer;
-  lIdx: integer;
-  lOut: integer;
-  lFiltered: TArray<TNamedWildcardSubscriber>;
-  lI: integer;
-  lJ: integer;
-  lTmp: TNamedWildcardSubscriber;
-begin
-  if fNamedWildcardSnapshotVersion = fNamedWildcardVersion then
-    Exit;
-
-  lCount := Length(fNamedWildcardSubs);
-  if lCount = 0 then
-  begin
-    SetLength(fNamedWildcardSnapshot, 0);
-    fNamedWildcardSnapshotVersion := fNamedWildcardVersion;
-    Exit;
-  end;
-
-  SetLength(lFiltered, lCount);
-  lOut := 0;
-  for lIdx := 0 to lCount - 1 do
-    if (fNamedWildcardSubs[lIdx].State = nil) or fNamedWildcardSubs[lIdx].State.IsActive then
-    begin
-      lFiltered[lOut] := fNamedWildcardSubs[lIdx];
-      Inc(lOut);
-    end
-    else if Assigned(fNamedWildcardSubs[lIdx].State) then
-      fNamedWildcardSubs[lIdx].State.Deactivate;
-
-  if lOut <> lCount then
-  begin
-    SetLength(lFiltered, lOut);
-    fNamedWildcardSubs := lFiltered;
-    Inc(fNamedWildcardVersion);
-  end
-  else
-    SetLength(lFiltered, lOut);
-
-  fNamedWildcardSnapshot := Copy(lFiltered);
-  for lI := 0 to High(fNamedWildcardSnapshot) - 1 do
-    for lJ := lI + 1 to High(fNamedWildcardSnapshot) do
-      if (fNamedWildcardSnapshot[lJ].PrefixLen > fNamedWildcardSnapshot[lI].PrefixLen) or
-        ((fNamedWildcardSnapshot[lJ].PrefixLen = fNamedWildcardSnapshot[lI].PrefixLen) and
-        (fNamedWildcardSnapshot[lJ].Token < fNamedWildcardSnapshot[lI].Token)) then
-      begin
-        lTmp := fNamedWildcardSnapshot[lI];
-        fNamedWildcardSnapshot[lI] := fNamedWildcardSnapshot[lJ];
-        fNamedWildcardSnapshot[lJ] := lTmp;
-      end;
-  fNamedWildcardSnapshotVersion := fNamedWildcardVersion;
 end;
 
 function TmaxBus.SnapshotNamedWildcardMatches(const aName: TmaxString): TArray<TNamedWildcardSubscriber>;
@@ -1945,14 +1886,13 @@ begin
   Result := nil;
   TMonitor.Enter(fNamedWildcardLock);
   try
-    RefreshNamedWildcardSnapshotLocked;
-    lSnapshot := fNamedWildcardSnapshot;
+    lSnapshot := fNamedWildcardSubs;
   finally
     TMonitor.Exit(fNamedWildcardLock);
   end;
   lMatches := 0;
   for i := 0 to High(lSnapshot) do
-    if WildcardPrefixMatches(lSnapshot[i].Prefix, aName) then
+    if WildcardPrefixMatches(lSnapshot[i].Prefix, aName) and lSnapshot[i].State.IsActive then
     begin
       if lMatches = 0 then
         SetLength(Result, Length(lSnapshot) - i);
@@ -2691,12 +2631,24 @@ begin
   Result := False;
 end;
 
-function TmaxTopicBase.AdmitQueuedItemLocked(out aDiscarded: TArray<TmaxProc>): Boolean;
+function TmaxTopicBase.AdmitQueuedItemLocked(out aDiscarded: TArray<TmaxProc>; aGeneration: PInt64): Boolean;
 var
   i: Integer;
   lRemainingMs: Int64;
   lTimer: TMaxStopwatch;
   lTiming: Boolean;
+
+  function WaitForCapacity(aTimeout: Cardinal): Boolean;
+  var
+    lBefore: Int64;
+  begin
+    lBefore := 0;
+    if aGeneration <> nil then
+      lBefore := aGeneration^;
+    TMonitor.Wait(Self, aTimeout);
+    Result := (aGeneration = nil) or (aGeneration^ = lBefore);
+  end;
+
 begin
   // A policy change wakes waiting producers. Recheck both the limit and mode every time.
   lTiming := False;
@@ -2718,7 +2670,8 @@ begin
           // Only the owner can make room. Reject its recursive post instead of waiting forever.
           if OwnsDispatchLocked then
             Break;
-          TMonitor.Wait(Self, Cardinal(-1));
+          if not WaitForCapacity(Cardinal(-1)) then
+            Exit(False);
         end;
       Deadline:
         begin
@@ -2734,7 +2687,8 @@ begin
             Break;
           if lRemainingMs > High(Integer) then
             lRemainingMs := High(Integer);
-          TMonitor.Wait(Self, lRemainingMs);
+          if not WaitForCapacity(lRemainingMs) then
+            Exit(False);
         end;
     end;
   Result := (fPolicy.MaxDepth <= 0) or (fQueue.Count < fPolicy.MaxDepth);
@@ -2794,9 +2748,9 @@ begin
     DrainQueue(aStep.Owner);
 end;
 
-procedure TmaxTopicBase.FinishReplayStep(const aStep: TmaxQueuedStep);
+procedure TmaxTopicBase.FinishDetachedStep(const aStep: TmaxQueuedStep);
 begin
-  // The replay can also drain posts that have already returned to their callers.
+  // A replay or a flush may also drain posts that have already returned to their callers.
   try
     FinishEnqueue(aStep);
   except
@@ -3391,6 +3345,11 @@ begin
     RetireLocked(lStorage);
 end;
 
+function TTypedTopic<t>.AllowsDirect(aVersion: Integer): Boolean;
+begin
+  Result := (fAttributedVersion = aVersion) and (fStickyFast = 0) and (fCoalesceFast = 0) and (fPolicy.MaxDepth = 0);
+end;
+
 function TTypedTopic<t>.HasDeferredLocked(const aSubs: TArray<TTypedSubscriber<t>>): Boolean;
 var
   lIdx: integer;
@@ -3815,6 +3774,8 @@ end;
 function TTypedTopic<t>.DetachPendingLocked: TDictionary<TmaxString, TPendingEvent<t>>;
 begin
   Inc(fCoalesceEpoch);
+  if fFlushScheduled then
+    TMonitor.PulseAll(Self);
   fFlushScheduled := False;
   if fSelecting <> nil then
     fSelecting.Clear;
@@ -3961,12 +3922,12 @@ begin
   aSchedule := False;
   TMonitor.Enter(Self);
   try
+    aEpoch := fCoalesceEpoch;
+    aWindowUs := fWindowUs;
     lKeyFunc := fKeyFunc;
     Result := Assigned(lKeyFunc);
     if not Result then
       Exit;
-    aEpoch := fCoalesceEpoch;
-    aWindowUs := fWindowUs;
     if aSnapshot then
     begin
       CacheLocked(aEvent, lOldValue);
@@ -4023,46 +3984,84 @@ begin
   end;
 end;
 
-function TTypedTopic<t>.PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): Boolean;
+function TTypedTopic<t>.TakePendingLocked(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): Boolean;
 var
   lKey: TmaxString;
   lCount: Integer;
 begin
   aEvents := nil;
-  TMonitor.Enter(Self);
-  try
-    if fCoalesceEpoch <> aEpoch then
-      Exit(False);
-    fFlushScheduled := False;
-    if (fPending = nil) or (fPending.Count = 0) then
-      Exit(False);
-    if fSelecting.Count = 0 then
-    begin
-      aEvents := fPending.Values.ToArray;
-      fPending.Clear;
-    end else begin
-      // Only a prefix can be delivered before the oldest unfinished selector.
-      SetLength(aEvents, fPending.Count);
-      lCount := 0;
-      for lKey in fPending.Keys.ToArray do
-        if fPending[lKey].Order < fSelecting.First then
-        begin
-          aEvents[lCount] := fPending[lKey];
-          Inc(lCount);
-          fPending.Remove(lKey);
-        end;
-      SetLength(aEvents, lCount);
-    end;
-    Result := Length(aEvents) > 0;
-  finally
-    TMonitor.Exit(Self);
+  if fCoalesceEpoch <> aEpoch then
+    Exit(False);
+  fFlushScheduled := False;
+  if (fPending = nil) or (fPending.Count = 0) then
+    Exit(False);
+  if fSelecting.Count = 0 then
+  begin
+    aEvents := fPending.Values.ToArray;
+    fPending.Clear;
+  end else begin
+    // Only a prefix can be delivered before the oldest unfinished selector.
+    SetLength(aEvents, fPending.Count);
+    lCount := 0;
+    for lKey in fPending.Keys.ToArray do
+      if fPending[lKey].Order < fSelecting.First then
+      begin
+        aEvents[lCount] := fPending[lKey];
+        Inc(lCount);
+        fPending.Remove(lKey);
+      end;
+    SetLength(aEvents, lCount);
   end;
+  Result := Length(aEvents) > 0;
+end;
+
+class procedure TTypedTopic<t>.SortPending(var aEvents: TArray<TPendingEvent<t>>);
+begin
   // The dictionary has no useful order. The receivers expect the order of the posts.
   TArray.Sort<TPendingEvent<t>>(aEvents, TComparer<TPendingEvent<t>>.Construct(
     function(const aLeft, aRight: TPendingEvent<t>): Integer
     begin
       Result := Ord(aLeft.Order > aRight.Order) - Ord(aLeft.Order < aRight.Order);
     end));
+end;
+
+function TTypedTopic<t>.PopAllPendingForEpoch(aEpoch: Int64; out aEvents: TArray<TPendingEvent<t>>): Boolean;
+begin
+  TMonitor.Enter(Self);
+  try
+    Result := TakePendingLocked(aEpoch, aEvents);
+  finally
+    TMonitor.Exit(Self);
+  end;
+  if Result then
+    SortPending(aEvents);
+end;
+
+// Reserve the batch's place in the queue before sorting. While we wait for capacity,
+// keep the timer claimed so a second window cannot pass us.
+function TTypedTopic<t>.QueueFlush(aEpoch: Int64; const aProc: TmaxProc;
+  out aEvents: TArray<TPendingEvent<t>>): Boolean;
+var
+  lDiscarded: TArray<TmaxProc>;
+  lStep: TmaxQueuedStep;
+begin
+  lStep := Default(TmaxQueuedStep);
+  TMonitor.Enter(Self);
+  try
+    if not TakePendingLocked(aEpoch, aEvents) then
+      Exit(False);
+    fFlushScheduled := True;
+    if AdmitQueuedItemLocked(lDiscarded, @fCoalesceEpoch) then
+      EnqueueAdmittedLocked(aProc, lStep);
+    if aEpoch <> fCoalesceEpoch then
+      Exit(False);
+    // Posts may have arrived while admission was waiting.
+    Result := fPending.Count > 0;
+    fFlushScheduled := Result;
+  finally
+    TMonitor.Exit(Self);
+  end;
+  FinishDetachedStep(lStep);
 end;
 
 destructor TTypedTopic<t>.Destroy;
@@ -4627,6 +4626,11 @@ begin
   fValue := aValue;
 end;
 
+function TMailboxTypedDispatchItem<T>.CanEnqueue: Boolean;
+begin
+  Result := fState.IsActive;
+end;
+
 function TMailboxTypedDispatchItem<T>.ShouldPurge(const aOwner: TObject; aGeneration: Int64): Boolean;
 begin
   Result := (fOwner = aOwner) and (fGeneration < aGeneration);
@@ -4689,6 +4693,11 @@ begin
   fState := aState;
   fToken := aToken;
   fTopic := aTopic;
+end;
+
+function TMailboxNamedDispatchItem.CanEnqueue: Boolean;
+begin
+  Result := fState.IsActive;
 end;
 
 function TMailboxNamedDispatchItem.ShouldPurge(const aOwner: TObject; aGeneration: Int64): Boolean;
@@ -5384,10 +5393,11 @@ begin
       on e: Exception do
       begin
         RecordPostingFault<t>(aTopicName, aTopic, aSubs[i], i, e, aRaiseMainThreadRequired, lFrame.fPostingEpoch, aFailure);
-        lStack^ := lFrame.Previous;
-        aSubs[i].StateObj.Retire;
+        aSubs[i].StateObj.Leave;
         if aRaiseMainThreadRequired and (e is EmaxMainThreadRequired) then
         begin
+          if Result > 0 then
+            aTopic.AddDelivered(lFrame.fPostingEpoch, Result);
           if aFailure <> nil then
             raise aFailure;
           raise;
@@ -6135,6 +6145,8 @@ begin
 
   if not Result then
   begin
+    if not aSub.State.IsActive then
+      Exit;
     aRejected := True;
     aTopic.AddDropped;
     Exit;
@@ -6178,10 +6190,13 @@ begin
     finally
       lFailure.Free;
     end;
-  if lHasDeferred then
-    CollectDeferred<t>(aTopicName, aTopic, aSubs, aValue, lDispatch);
-  if lDispatch.Delivered > 0 then
-    aTopic.AddDelivered(lEpoch, lDispatch.Delivered);
+  try
+    if lHasDeferred then
+      CollectDeferred<t>(aTopicName, aTopic, aSubs, aValue, lDispatch);
+  finally
+    if lDispatch.Delivered > 0 then
+      aTopic.AddDelivered(lEpoch, lDispatch.Delivered);
+  end;
   aMailboxAccepted := lDispatch.MailboxAccepted;
   aAnyAccepted := not lDispatch.MailboxRejected or (lDispatch.Delivered > 0) or
     lDispatch.DeferredAccepted or aMailboxAccepted;
@@ -6199,14 +6214,12 @@ begin
     var
       lEvents: TArray<TPendingEvent<t>>;
     begin
-      if not aTopic.PopAllPendingForEpoch(aEpoch, lEvents) then
-        exit;
-
-      aTopic.Enqueue(
+      if aTopic.QueueFlush(aEpoch,
         procedure
         var
           lEvtIdx: Integer;
         begin
+          TTypedTopic<t>.SortPending(lEvents);
           for lEvtIdx := 0 to High(lEvents) do
           begin
             try
@@ -6216,7 +6229,8 @@ begin
                 TmaxTopicBase.ReportAsyncError(aTopicName, e);
             end;
           end;
-        end);
+        end, lEvents) then
+        ScheduleTypedCoalesce<t>(aTopicName, aTopic, aEpoch, aWindowUs);
     end;
   RunCoalesceFlush(Guarded(lScheduled), aWindowUs);
 end;
@@ -6489,10 +6503,6 @@ begin
 	fPresetTypes := TmaxPresetDictOfTypeInfo.Create;
   fPresetNames := TmaxPresetDictOfString.Create(gTopicNames);
   fPresetGuids := TmaxPresetDictOfGuid.Create;
-  SetLength(fNamedWildcardSubs, 0);
-  SetLength(fNamedWildcardSnapshot, 0);
-  fNamedWildcardVersion := 1;
-  fNamedWildcardSnapshotVersion := 0;
   fNamedWildcardNextToken := 1;
   fAutoSubsLock := TmaxMonitorObject.Create;
   fAutoSubs := TmaxAutoSubDict.Create([doOwnsValues], ReceiverIdentity);
@@ -6987,7 +6997,7 @@ begin
   try
     // End the claim first. An inline scheduler may run handlers that wait for space in this queue.
     if aReplay.Queued then
-      aTopic.FinishReplayStep(aReplay.Step);
+      aTopic.FinishDetachedStep(aReplay.Step);
   finally
     if aReplay.Runner <> nil then
       aReplay.Runner.Wake;
@@ -7591,19 +7601,23 @@ var
   lSubs: Pointer;
 begin
   aMailboxAccepted := False;
-  if (aTopic = nil) or (aTopic.fTypeKey <> TypeInfo(t)) or (aTopic.fAttributedVersion <> fAutoBridgeVersion) or
-    (aTopic.fStickyFast <> 0) or (aTopic.fCoalesceFast <> 0) or (aTopic.fPolicy.MaxDepth <> 0) or Assigned(gDispatchTrace) or
-    TmaxTopicBase.fSamplingEnabled then
+  if (aTopic = nil) or (aTopic.fTypeKey <> TypeInfo(t)) or not aTopic.AllowsDirect(fAutoBridgeVersion) or
+    Assigned(gDispatchTrace) or TmaxTopicBase.fSamplingEnabled then
     Exit(False);
   if aTopic.fHasDeferredFast <> 0 then
     Exit(TryPostAsyncOnly<t>(aTopic, aEvent, aAccepted));
   if not aTopic.TryClaim(lOwner) then
     Exit(False);
+  // The claim keeps this array alive. Settings may have changed before we saw these subscribers.
+  lSubs := Pointer(aTopic.fSubs);
+  if not aTopic.AllowsDirect(fAutoBridgeVersion) then
+  begin
+    aTopic.ReleaseClaim(lOwner);
+    Exit(False);
+  end;
   lFailure := nil;
   try
     AtomicIncrement(aTopic.fPostsTotal.Value);
-    // The claim keeps this array alive. Copying the reference would cost two contended atomics per post.
-    lSubs := Pointer(aTopic.fSubs);
     // Clear may have ended our claim before we read the list. New subscribers then belong to the next owner.
     if (lOwner and not TmaxTopicBase.cStateFlags) <> aTopic.Epoch then
       lSubs := nil;
@@ -7645,8 +7659,9 @@ begin
   Result := False;
   TmaxTopicBase.EnterBusy(aTopic);
   try
-    // An earlier post may still be queued behind an inline handler.
-    if not aTopic.fAsyncOnly or ((aTopic.fState and TmaxTopicBase.cStateFlags) <> 0) then
+    // The subscribers and their settings must come from the same snapshot.
+    if not aTopic.fAsyncOnly or not aTopic.AllowsDirect(fAutoBridgeVersion) or
+      ((aTopic.fState and TmaxTopicBase.cStateFlags) <> 0) then
       Exit;
     for i := 0 to High(aTopic.fSubs) do
       if (aTopic.fSubs[i].StateObj.fActive <> 0) and aTopic.fSubs[i].Target.IsAlive then
@@ -7811,7 +7826,7 @@ begin
   if not lReplay then
     Exit;
   if lSub.MailboxInternal = nil then
-    lTopic.FinishReplayStep(lStep)
+    lTopic.FinishDetachedStep(lStep)
   else
   begin
     lDispatch := Default(TNamedDispatch);
@@ -7912,6 +7927,8 @@ begin
   lItem := TMailboxNamedDispatchItem.Create(Self, lGeneration, aDispatch.Topic, aSub.Handler, aSub.Token, aSub.State);
   if not aSub.MailboxInternal.TryPostItem(lItem) then
   begin
+    if not aSub.State.IsActive then
+      Exit;
     aDispatch.MailboxRejected := True;
     aDispatch.Topic.AddDropped;
     Exit;
@@ -8662,21 +8679,19 @@ end;
 
 procedure TmaxBus.ResetNamedWildcardTopics;
 var
-  lIdx: integer;
+  i: Integer;
+  lRemoved: TArray<TNamedWildcardSubscriber>;
 begin
   TMonitor.Enter(fNamedWildcardLock);
   try
-    for lIdx := 0 to High(fNamedWildcardSubs) do
-      if Assigned(fNamedWildcardSubs[lIdx].State) then
-        fNamedWildcardSubs[lIdx].State.Deactivate;
-    if Length(fNamedWildcardSubs) <> 0 then
-      Inc(fNamedWildcardVersion);
-    SetLength(fNamedWildcardSubs, 0);
-    SetLength(fNamedWildcardSnapshot, 0);
-    fNamedWildcardSnapshotVersion := 0;
+    lRemoved := fNamedWildcardSubs;
+    for i := 0 to High(lRemoved) do
+      lRemoved[i].State.Deactivate;
+    fNamedWildcardSubs := nil;
   finally
     TMonitor.Exit(fNamedWildcardLock);
   end;
+  lRemoved := nil;
 end;
 
 procedure TmaxBus.UnsubscribeAllFor(const aTarget: TObject);
@@ -8733,8 +8748,6 @@ begin
     // Mailbox generation lets Clear purge queued mailbox work that belongs to an older bus state.
     lMailboxGeneration := TInterlocked.Increment(fMailboxGeneration);
     lMailboxes := SnapshotMailboxes;
-    for lMailbox in lMailboxes do
-      lMailbox.PurgeOwner(Self, lMailboxGeneration);
     TMonitor.Enter(fAutoSubsLock);
     try
       lAutoKeys := fAutoSubs.Keys.ToArray;
@@ -8746,6 +8759,9 @@ begin
 
     ResetTopics;
     ResetNamedWildcardTopics;
+    // Deactivate before waking posters. A cleared item cannot take a slot after the purge.
+    for lMailbox in lMailboxes do
+      lMailbox.PurgeOwner(Self, lMailboxGeneration);
   finally
     TInterlocked.Decrement(fMailboxClearActive);
   end;

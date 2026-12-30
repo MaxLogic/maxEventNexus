@@ -3,15 +3,18 @@
 ## [Unreleased]
 
 ### Changed
-- Keep the latest coalesced post per key and preserve delivery order when key functions overlap. A full `Block` topic rejects a recursive post that would wait for its own handler to finish. (NEXUS-1212)
+- Preserve post order across overlapping coalescing windows and key functions. Cancel waiting timers when the selector or window changes. (NEXUS-1212)
+- Release cleared mailbox producers without evicting unrelated work. Apply sticky and coalescing settings to the same subscriber snapshot. (NEXUS-1212)
+- Count successful deliveries even when a later callback is refused under strict main-thread policy. (NEXUS-1212)
+- Keep the latest coalesced post per key. A full `Block` topic rejects a recursive post that would wait for its own handler to finish. (NEXUS-1212)
 - Honor automatic receivers' parameter passing modes, including `const [ref]`. Reject open arrays and nondefault calling conventions at registration. (NEXUS-1212)
 - Keep the subscriber identity and earlier errors when a strict `Main` refusal interrupts a nested or bulk post. (NEXUS-1212)
-- Start the VCL sample without a form resource, report the correct default scheduler and let both mailbox worker samples exit if the caller stops early. (NEXUS-1212)
+- Start the VCL sample without a form resource and stop its producer promptly on close. Report the correct default scheduler and let both mailbox worker samples exit if the caller stops early. (NEXUS-1212)
 - Wake waiting producers when queue limits change. A rejected post no longer replaces the retained sticky value. Skipping a dead receiver no longer reports a dropped post. (NEXUS-1212)
 - Keep the subscription handle when a sticky replay drains a failing post. Validate automatic subscriptions together and let a replay unsubscribe the whole group. (NEXUS-1212)
 - Report each background failure once to the error hook. Keep earlier inline failures when a later delivery moves to another thread or strict main-thread policy refuses it. (NEXUS-1212)
 - Skip cancelled mailbox entries when pumping. Release discarded events outside queue locks and keep `Clear` from using a mailbox during destruction. (NEXUS-1212)
-- Stop queued callbacks when an isolated bus loses its last owner, release detached signal handlers and restore weak receiver cleanup at shutdown. (NEXUS-1212)
+- Stop queued callbacks when an isolated bus loses its last owner, release detached exact and wildcard signal handlers and restore weak receiver cleanup at shutdown. (NEXUS-1212)
 - Let any number of events wait for a slow `Main` or `Background` handler. A few thousand waiting events could overflow the stack, which crashed the process or stopped `Main` and `Background` delivery of that topic for good. (NEXUS-1211)
 - Keep the default scheduler running when its queue is full. Busy `Async` topics could make every worker wait for free space that only a worker can make, and all async delivery stopped. This happened within seconds under overload with 4 or 8 workers. (NEXUS-1210)
 - Deliver a sticky value before later posts to subscribers of every delivery mode, not only `Async`. A subscriber that joined a busy topic could see the old value after a newer one. (NEXUS-1210)

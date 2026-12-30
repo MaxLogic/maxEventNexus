@@ -3,7 +3,7 @@ unit MaxEventNexus.CoalesceReconfigure.Tests;
 interface
 
 uses
-  System.Classes, System.Generics.Collections, System.SyncObjs, System.SysUtils,
+  System.Classes, System.Generics.Collections, System.Rtti, System.SyncObjs, System.SysUtils, System.TypInfo,
   DUnitX.TestFramework,
   maxLogic.EventNexus.Core, maxLogic.EventNexus.Mailbox, maxLogic.EventNexus.Threading.Adapter,
   maxLogic.EventNexus.Threading.RawThread, MaxEventNexus.DeferredReset.Tests, MaxEventNexus.Main.Tests, MaxEventNexus.Testing;
@@ -12,8 +12,14 @@ type
   [TestFixture]
   TTestCoalesceReconfigure = class(TmaxTestCase)
   private
+    function JoinWaitingPost(const aBus: ImaxBus; const aHandler: TmaxProcOf<Integer>): ImaxSubscription;
+    procedure CheckBlockedFlush(aChange: Boolean);
     procedure CheckChange(aNewSelector, aReverse: Boolean);
   published
+    procedure ChangeCancelsBlockedTimer;
+    procedure BlockedTimerRearmsForLaterPosts;
+    procedure LaterWindowCannotPassEarlierBatch;
+    procedure WaitingAsyncPostUsesCurrentSettings;
     procedure FlushWaitsForEarlierKey;
     procedure SelectorFailureReleasesLaterKey;
     procedure ReentrantSelectorKeepsTheLaterPost;
@@ -245,6 +251,230 @@ begin
   finally
     maxBusObj(lBus).EnableCoalesceOf<Integer>(nil);
   end;
+end;
+
+function IntegerTopic(const aBus: ImaxBus): TmaxTopicBase;
+var
+  lContext: TRttiContext;
+  lTopics: TmaxTypeTopicDict;
+begin
+  lContext := TRttiContext.Create;
+  try
+    lTopics := lContext.GetType(TmaxBus).GetField('fTyped').GetValue(maxBusObj(aBus)).AsObject as TmaxTypeTopicDict;
+    Result := lTopics[TypeInfo(Integer)];
+  finally
+    lContext.Free;
+  end;
+end;
+
+function TTestCoalesceReconfigure.JoinWaitingPost(const aBus: ImaxBus;
+  const aHandler: TmaxProcOf<Integer>): ImaxSubscription;
+var
+  lGate: TTestGate;
+  lThread: TThread;
+  lTopic: TmaxTopicBase;
+begin
+  lTopic := IntegerTopic(aBus);
+  lGate := TTestGate.Create;
+  lThread := BlockedPoster(aBus, lGate);
+  try
+    // Hold the exact monitor that a producer needs to snapshot the async subscribers.
+    TMonitor.Enter(lTopic);
+    try
+      lThread.Start;
+      Check(lGate.Started.WaitFor(15000) = wrSignaled);
+      Check(lGate.Done.WaitFor(50) = wrTimeout, 'Post did not wait for the topic');
+      maxBusObj(aBus).EnableSticky<Integer>(True);
+      Result := maxBusObj(aBus).Subscribe<Integer>(aHandler, TmaxDelivery.Async);
+    finally
+      TMonitor.Exit(lTopic);
+    end;
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+  finally
+    lThread.Free;
+    lGate.Free;
+  end;
+end;
+
+procedure TTestCoalesceReconfigure.WaitingAsyncPostUsesCurrentSettings;
+var
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lLate, lReceived: Integer;
+  lOld, lNew, lReplay: ImaxSubscription;
+begin
+  lReceived := 0;
+  lLate := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lOld := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Async);
+  try
+    lNew := JoinWaitingPost(lBus,
+      procedure(const aValue: Integer)
+      begin
+        lReceived := aValue;
+      end);
+    lHeld.Drain;
+    lReplay := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lLate := aValue;
+      end);
+    CheckEquals(3, lReceived);
+    CheckEquals(lReceived, lLate, 'Post saw the later subscriber but missed the earlier sticky setting');
+    Check(lOld.IsActive and lNew.IsActive and lReplay.IsActive);
+  finally
+    lBus.Clear;
+  end;
+end;
+
+function NewTimerWorker(aHeld: THeldScheduler; aGate: TTestGate = nil): TThread;
+var
+  lFlush: TmaxProc;
+begin
+  lFlush := aHeld.Queue.Dequeue();
+  Result := NewTestWorker(
+    procedure
+    begin
+      if aGate <> nil then
+        aGate.Started.SetEvent;
+      lFlush();
+      if aGate <> nil then
+        aGate.Done.SetEvent;
+    end);
+end;
+
+procedure WaitForSnapshot(const aBus: ImaxBus; aThread: TThread);
+var
+  lTopic: TmaxTopicBase;
+begin
+  // Post as the timer takes its snapshot. The second window has just one key to sort.
+  lTopic := IntegerTopic(aBus);
+  while not aThread.Finished do
+  begin
+    if not TMonitor.TryEnter(lTopic) then
+      Break;
+    TMonitor.Exit(lTopic);
+    TThread.Yield;
+  end;
+end;
+
+function KeyByValue(const aValue: Integer): string;
+begin
+  Result := IntToStr(aValue);
+end;
+
+procedure TTestCoalesceReconfigure.LaterWindowCannotPassEarlierBatch;
+const
+  cKeys = 20000;
+var
+  i, lCount, lFirst: Integer;
+  lBus: ImaxBus;
+  lHeld: THeldScheduler;
+  lSub: ImaxSubscription;
+  lThread: TThread;
+begin
+  lCount := 0;
+  lFirst := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  maxBusObj(lBus).EnableCoalesceOf<Integer>(KeyByValue);
+  lSub := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lCount);
+      if lCount = 1 then
+        lFirst := aValue;
+    end);
+  for i := 1 to cKeys do
+    maxBusObj(lBus).Post<Integer>(i);
+  lThread := NewTimerWorker(lHeld);
+  try
+    lThread.Start;
+    WaitForSnapshot(lBus, lThread);
+    maxBusObj(lBus).Post<Integer>(cKeys + 1);
+    lHeld.Drain;
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    CheckEquals(cKeys + 1, lCount);
+    CheckEquals(1, lFirst, 'The next window overtook the earlier batch');
+    Check(lSub.IsActive);
+  finally
+    lThread.Free;
+    lBus.Clear;
+  end;
+end;
+
+procedure TTestCoalesceReconfigure.CheckBlockedFlush(aChange: Boolean);
+var
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lHeld: THeldScheduler;
+  lOrder: string;
+  lSub: ImaxSubscription;
+  lThread: TThread;
+  lWoke: Boolean;
+begin
+  lWoke := False;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  maxBusObj(lBus).SetPolicyFor<Integer>(SingleSlotBlockPolicy);
+  maxBusObj(lBus).EnableCoalesceOf<Integer>(KeyByValue);
+  lGate := TTestGate.Create;
+  lThread := nil;
+  try
+    lSub := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lOrder := lOrder + IntToStr(aValue);
+        if aValue <> 1 then
+          Exit;
+        maxBusObj(lBus).Post<Integer>(2);
+        lHeld.Step;
+        maxBusObj(lBus).Post<Integer>(3);
+        lThread := NewTimerWorker(lHeld, lGate);
+        lThread.Start;
+        if (lGate.Started.WaitFor(15000) <> wrSignaled) or (lGate.Done.WaitFor(50) <> wrTimeout) then
+          Exit;
+        if aChange then
+        begin
+          maxBusObj(lBus).EnableCoalesceOf<Integer>(nil);
+          lWoke := lGate.Done.WaitFor(5000) = wrSignaled;
+        end else
+          maxBusObj(lBus).Post<Integer>(4);
+      end);
+    maxBusObj(lBus).Post<Integer>(1);
+    lHeld.Step;
+    Check(lGate.Done.WaitFor(15000) = wrSignaled, 'Blocked timer did not finish');
+    lThread.WaitFor;
+    Check(lThread.FatalException = nil);
+    lHeld.Drain;
+    if aChange then
+    begin
+      Check(lWoke, 'Reconfiguration did not release a blocked timer');
+      CheckEquals('12', lOrder);
+    end else
+      CheckEquals('1234', lOrder);
+    Check(lSub.IsActive);
+  finally
+    lBus.Clear;
+    lThread.Free;
+    lGate.Free;
+  end;
+end;
+
+procedure TTestCoalesceReconfigure.ChangeCancelsBlockedTimer;
+begin
+  CheckBlockedFlush(True);
+end;
+
+procedure TTestCoalesceReconfigure.BlockedTimerRearmsForLaterPosts;
+begin
+  CheckBlockedFlush(False);
 end;
 
 initialization

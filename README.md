@@ -236,10 +236,10 @@ Use sticky replay when a new subscriber needs the last value accepted by the top
 
 Use coalescing when intermediate values can be discarded. For example, a progress display can keep one update per job. Choose where to discard older updates.
 
-- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted. If a key function posts again or finishes out of order, the later post still wins. A zero window still defers the flush. Changing the key function or window discards pending values.
+- **For every subscriber**, set a key function and a window in microseconds with `EnableCoalesceOf<T>`, `EnableCoalesceNamedOf<T>` or `EnableCoalesceGuidOf<T>`. The topic keeps the latest value per key until the flush, then delivers the values in the order they were posted, even across overlapping windows. If a key function posts again or finishes out of order, the later post still wins. A zero window still defers the flush. Changing the key function or window discards pending values.
 - **For one mailbox subscription**, pass a key function when subscribing to a payload. A newer value replaces the pending item in its original queue position. Other subscriptions and keys keep their places. An empty key gives that subscription a single slot. The [progress sample](samples/MailboxLatestWinsSample.dpr) shows the order.
 
-`Clear` removes subscriptions, pending bus work, sticky values, delayed posts and counters. It purges this bus's items from shared mailboxes and returns without waiting for running handlers. It preserves sticky settings, queue policies, presets, coalescing rules, scheduler and main-thread identity.
+`Clear` removes subscriptions, pending bus work, sticky values, delayed posts and counters. It purges this bus's items from shared mailboxes and wakes producers waiting to deliver them. A cleared post cannot evict other work when its key function returns. Running handlers can still finish. It preserves sticky settings, queue policies, presets, coalescing rules, scheduler and main-thread identity.
 
 ## Delayed posting
 

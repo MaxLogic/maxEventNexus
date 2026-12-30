@@ -12,6 +12,8 @@ type
   [TestFixture]
   TTestMailboxIdentity = class(TmaxTestCase)
   published
+    procedure ClearReleasesMailboxProducer;
+    procedure ClearDuringSelectionKeepsDirectWork;
     procedure PumpSkipsInactiveWork;
     procedure ClearSkipsDyingMailbox;
     procedure NamedTopicKeepsCaseSensitiveMailboxKeys;
@@ -253,6 +255,91 @@ begin
   QueueAndRelease(lBus, lRemaining);
   CheckEquals(1, lRemaining, 'Clear took a reference during destruction');
   lBus.Clear;
+end;
+
+procedure TTestMailboxIdentity.ClearDuringSelectionKeepsDirectWork;
+var
+  lBus: ImaxBus;
+  lHits: Integer;
+  lMailbox: ImaxMailbox;
+  lPolicy: TmaxMailboxPolicy;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lPolicy := Default(TmaxMailboxPolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := MailboxDropOldest;
+  lMailbox := TmaxMailbox.Create(lPolicy);
+  lSub := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits, 10);
+    end,
+    function(const aValue: Integer): string
+    begin
+      lBus.Clear;
+      Check(lMailbox.TryPost(
+        procedure
+        begin
+          Inc(lHits);
+        end));
+      Result := '';
+    end);
+  try
+    maxBusObj(lBus).Post<Integer>(1);
+    CheckEquals(1, lMailbox.PumpAll, 'A stale admission evicted a later direct post');
+    CheckEquals(1, lHits);
+  finally
+    lSub.Unsubscribe;
+  end;
+end;
+
+procedure TTestMailboxIdentity.ClearReleasesMailboxProducer;
+var
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lMailbox: ImaxMailbox;
+  lPolicy: TmaxMailboxPolicy;
+  lSub: ImaxSubscription;
+  lThread: TThread;
+begin
+  lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+  lPolicy := Default(TmaxMailboxPolicy);
+  lPolicy.MaxDepth := 1;
+  lPolicy.Overflow := MailboxBlock;
+  lMailbox := TmaxMailbox.Create(lPolicy);
+  Check(lMailbox.TryPost(
+    procedure
+    begin
+    end));
+  lGate := TTestGate.Create;
+  lThread := BlockedPoster(lBus, lGate);
+  lSub := maxBusObj(lBus).SubscribeIn<Integer>(lMailbox,
+    procedure(const aValue: Integer)
+    begin
+      raise Exception.Create('Cleared handler ran');
+    end,
+    function(const aValue: Integer): string
+    begin
+      lGate.Release.SetEvent;
+      Result := '';
+    end);
+  try
+    lThread.Start;
+    Check(lGate.Release.WaitFor(15000) = wrSignaled, 'Poster did not reach the mailbox');
+    Check(lGate.Done.WaitFor(50) = wrTimeout, 'Producer did not wait for capacity');
+    lBus.Clear;
+    Check(lGate.Done.WaitFor(5000) = wrSignaled, 'Cleared post still waiting for a direct slot');
+    Check(lThread.FatalException = nil);
+    CheckEquals(1, lMailbox.PumpAll);
+    CheckEquals(0, maxBusObj(lBus).GetStatsFor<Integer>.DroppedTotal);
+  finally
+    lMailbox.Close;
+    lThread.Free;
+    lSub.Unsubscribe;
+    lGate.Free;
+  end;
 end;
 
 initialization

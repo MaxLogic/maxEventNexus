@@ -15,6 +15,7 @@ type
     procedure CheckOwnerAdmission(aChangeLimit: Boolean);
     procedure CheckMixedFailure(const aPost: TProc; aIndex: Integer);
   published
+    procedure RefusalCountsCompletedSubscribers;
     procedure OwnerCannotWaitForItsOwnQueue;
     procedure DirectOwnerCannotBlockAfterPolicyChange;
     procedure NestedRefusalKeepsPostingErrors;
@@ -459,6 +460,64 @@ begin
     lThread.Free;
     lBus.Clear;
     lGate.Free;
+  end;
+end;
+
+function WorkerPostRefused(const aBus: ImaxBus; aValue: Integer): Boolean;
+var
+  lRefused: Boolean;
+begin
+  lRefused := False;
+  RunTestWorker(
+    procedure
+    begin
+      try
+        maxBusObj(aBus).Post<Integer>(aValue);
+      except
+        on EmaxMainThreadRequired do
+          lRefused := True;
+      end;
+    end);
+  Result := lRefused;
+end;
+
+procedure TTestDrainRecovery.RefusalCountsCompletedSubscribers;
+var
+  lBus: ImaxBus;
+  lHits: Integer;
+  lMain, lFirst, lSecond: ImaxSubscription;
+  lPrevious: TmaxMainThreadPolicy;
+begin
+  lBus := StrictBus(lMain);
+  lHits := 0;
+  lPrevious := gMainThreadPolicy;
+  maxSetMainThreadPolicy(TmaxMainThreadPolicy.Strict);
+  try
+    lFirst := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        Inc(lHits);
+      end);
+    lSecond := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lBus.PostNamed('ui');
+      end);
+    Check(WorkerPostRefused(lBus, 1));
+    CheckEquals(1, maxBusObj(lBus).GetStatsFor<Integer>.DeliveredTotal);
+    lSecond.Unsubscribe;
+    lSecond := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        raise Exception.Create('Refused handler ran');
+      end, TmaxDelivery.Main);
+    Check(WorkerPostRefused(lBus, 2));
+    CheckEquals(2, maxBusObj(lBus).GetStatsFor<Integer>.DeliveredTotal);
+    CheckEquals(2, lHits);
+    Check(lFirst.IsActive and lMain.IsActive and lSecond.IsActive);
+  finally
+    maxSetMainThreadPolicy(lPrevious);
+    lBus.Clear;
   end;
 end;
 

@@ -8,7 +8,7 @@ git submodule update --init --recursive
 samples\ManualSubscribeSample.exe
 ```
 
-Each link below opens the program source. To build a different sample, substitute the matching `.dproj` filename. The [group project](../maxEventNexusGroup.groupproj) includes the tests and comparison benchmarks, so it also needs the [benchmark dependencies](../bench/readme.md#benchmark-prerequisites). Build the optional cron sample separately.
+Use the linked `.dpr` programs. The four older `.pas` programs with matching names are historical copies and are outside the sample projects. To build a different sample, substitute the matching `.dproj` filename. The [group project](../maxEventNexusGroup.groupproj) includes the tests and comparison benchmarks, so it also needs the [benchmark dependencies](../bench/readme.md#benchmark-prerequisites). Build the optional cron sample separately.
 
 ## Subscriptions and scheduling
 
