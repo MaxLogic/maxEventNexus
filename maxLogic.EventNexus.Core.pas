@@ -285,6 +285,7 @@ type
     function Enqueue(const aProc: TmaxProc): boolean;
     function EnqueueWithDispatchFlag(const aProc: TmaxProc; out aDispatchedInline: boolean): boolean;
     procedure RemoveByTarget(const aTarget: TObject); virtual; abstract;
+    class procedure EnterBusy(aMonitor: TObject); static;
     procedure SetSticky(aEnable: boolean); virtual;
     procedure SetPolicy(const aPolicy: TmaxQueuePolicy);
     procedure SetPolicyImplicit(const aPolicy: TmaxQueuePolicy);
@@ -2182,6 +2183,26 @@ end;
 
 { TmaxTopicBase }
 
+// For monitors that many threads hold for a moment. TMonitor.Enter soon calls Sleep(1), which can take 16 ms on Windows.
+class procedure TmaxTopicBase.EnterBusy(aMonitor: TObject);
+const
+  cAttempts = 2000;
+  cAttemptsPerYield = 16;
+var
+  i: Integer;
+begin
+  for i := 1 to cAttempts do
+  begin
+    if TMonitor.TryEnter(aMonitor) then
+      Exit;
+    if i mod cAttemptsPerYield = 0 then
+      TThread.Yield
+    else
+      TThread.SpinWait(10);
+  end;
+  TMonitor.Enter(aMonitor);
+end;
+
 constructor TmaxTopicBase.Create;
 begin
   inherited Create;
@@ -2959,7 +2980,7 @@ begin
     // A linked chunk is complete, but its last values may have arrived after our first look.
     if lTaken < lChunk.fCount then
       Continue;
-    TMonitor.Enter(aMonitor);
+    TmaxTopicBase.EnterBusy(aMonitor);
     try
       if fClosed <> 0 then
         Exit(False);
@@ -5005,7 +5026,7 @@ var
   lRunner: IAsyncRunner;
 begin
   lPost := 0;
-  TMonitor.Enter(aTopic);
+  TmaxTopicBase.EnterBusy(aTopic);
   try
     lRunner := AppendAsyncLocked<t>(aTopicName, aTopic, aSubs, aValue, lPost);
   finally
@@ -5057,7 +5078,7 @@ end;
 
 function TCrewRunner<T>.TryGrant: Boolean;
 begin
-  TMonitor.Enter(fTopic);
+  TmaxTopicBase.EnterBusy(fTopic);
   try
     Result := fCrew.GrantLocked;
   finally
@@ -5104,7 +5125,7 @@ var
   lIdle: TLaneQueue<T>;
 begin
   lIdle := nil;
-  TMonitor.Enter(fTopic);
+  TmaxTopicBase.EnterBusy(fTopic);
   try
     if fCrew.fClosed <> 0 then
       Exit(False);
@@ -5209,7 +5230,7 @@ var
   lLane: TLaneQueue<T>;
 begin
   lLane := nil;
-  TMonitor.Enter(fTopic);
+  TmaxTopicBase.EnterBusy(fTopic);
   try
     AtomicExchange(fCrew.fSearching, 0);
     Dec(fCrew.fWorkers);
@@ -5299,7 +5320,7 @@ end;
 
 procedure TCrewRunner<T>.Pause(var aLane: TLaneQueue<T>);
 begin
-  TMonitor.Enter(fTopic);
+  TmaxTopicBase.EnterBusy(fTopic);
   try
     if fCrew.fClosed <> 0 then
       Exit;
@@ -7033,7 +7054,7 @@ begin
     Exit(False);
   lPost := 0;
   Result := False;
-  TMonitor.Enter(aTopic);
+  TmaxTopicBase.EnterBusy(aTopic);
   try
     // An earlier post may still be queued behind an inline handler.
     if not aTopic.fAsyncOnly or ((aTopic.fState and TmaxTopicBase.cStateFlags) <> 0) then
