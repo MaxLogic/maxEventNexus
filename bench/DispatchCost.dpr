@@ -185,6 +185,8 @@ begin
   end;
   if (Subscribers < 1) or (Events < 1) or (GapUs < 0) or (WorkUs < 0) or (Runs < 1) then
     raise EArgumentException.Create('Counts must be positive');
+  if (Framework = 'parallel') and not Asynchronous then
+    raise EArgumentException.Create('The parallel framework needs --delivery=async');
 end;
 
 constructor TBench.Create(const aOptions: TOptions);

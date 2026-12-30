@@ -17,6 +17,9 @@ type
     procedure ParallelLosesNothing(const aScheduler: IEventNexusScheduler);
     procedure PartialRejection(aMode: TmaxDelivery);
     procedure ReplayComesFirst(const aScheduler: IEventNexusScheduler);
+    procedure BusReleaseStops(aMode: TmaxDelivery; aPosts: Integer);
+    procedure SchedulerSwapMoves(aMode: TmaxDelivery);
+    procedure HandlerFailureKeepsRunning(aMode: TmaxDelivery);
   published
     procedure OneScheduledTaskDrainsTheBacklog;
     procedure ProducersStayOrderedOnTTask;
@@ -48,6 +51,16 @@ type
     procedure ReplayComesFirstOnTTask;
     procedure ReplayComesFirstOnMaxAsync;
     procedure SlowMainNeverDelaysAsync;
+    procedure BusReleaseStopsAParallelBacklog;
+    procedure SchedulerSwapMovesAParallelBacklog;
+    procedure HandlerFailureKeepsAParallelLaneRunning;
+    procedure ClearReleasesTheLaneOfARemovedSubscriber;
+    procedure RefusalAfterAHandlerErrorSkipsTheLanes;
+    procedure QueuedRefusalLeavesTheLanesAlone;
+    procedure PosterSeesOnlyItsOwnRejections;
+    procedure RejectedReplayIsNeverThePostersError;
+    procedure ReplayNeverRepeatsAnEvent;
+    procedure SubscribingDestructorGetsTheEventOnce;
   end;
 
   [TestFixture]
@@ -88,6 +101,8 @@ type
   public
     Failing: Boolean;
     RejectNext: Integer;
+    // Runs once, inside the next rejected call.
+    OnReject: TProc;
     procedure RunAsync(const aProc: TmaxProc); virtual;
     procedure RunDelayed(const aProc: TmaxProc; aDelayUs: Integer);
     procedure RunOnMain(const aProc: TmaxProc);
@@ -106,6 +121,28 @@ type
     procedure RunAsync(const aProc: TmaxProc); override;
     procedure Drain;
   end;
+
+// Runs one action when its last reference goes away.
+  TLeavingEvent = class(TInterfacedObject)
+  private
+    fAction: TProc;
+  public
+    constructor Create(const aAction: TProc);
+    destructor Destroy; override;
+  end;
+
+constructor TLeavingEvent.Create(const aAction: TProc);
+begin
+  inherited Create;
+  fAction := aAction;
+end;
+
+destructor TLeavingEvent.Destroy;
+begin
+  if Assigned(fAction) then
+    fAction();
+  inherited;
+end;
 
 procedure TStoringScheduler.RunAsync(const aProc: TmaxProc);
 begin
@@ -134,10 +171,18 @@ begin
 end;
 
 procedure TInlineScheduler.RunAsync(const aProc: TmaxProc);
+var
+  lAction: TProc;
 begin
   Dec(RejectNext);
   if Failing or (RejectNext >= 0) then
+  begin
+    lAction := OnReject;
+    OnReject := nil;
+    if Assigned(lAction) then
+      lAction();
     raise EInvalidOpException.Create('scheduler rejected the work');
+  end;
   aProc();
 end;
 
@@ -626,6 +671,16 @@ begin
 end;
 
 procedure TTestAsyncLane.BusReleaseStopsTheBacklog;
+begin
+  BusReleaseStops(TmaxDelivery.Async, 50);
+end;
+
+procedure TTestAsyncLane.BusReleaseStopsAParallelBacklog;
+begin
+  BusReleaseStops(TmaxDelivery.Parallel, 4 * TThread.ProcessorCount + 50);
+end;
+
+procedure TTestAsyncLane.BusReleaseStops(aMode: TmaxDelivery; aPosts: Integer);
 var
   i, lHits, lReleased: Integer;
   lBus: ImaxBus;
@@ -643,18 +698,21 @@ begin
         TInterlocked.Increment(lHits);
         lGate.Started.SetEvent;
         lGate.Release.WaitFor(cWaitMs);
-      end, TmaxDelivery.Async);
+      end, aMode);
     try
-      for i := 1 to 50 do
+      for i := 1 to aPosts do
         PostPayload(lBus, lReleased);
       Check(lGate.Started.WaitFor(cWaitMs) = wrSignaled);
       lBus := nil;
     finally
       lGate.Release.SetEvent;
     end;
-    Check(CountReached(lReleased, 50), 'An abandoned bus must release its backlog');
-    CheckEquals(1, lHits);
+    Check(CountReached(lReleased, aPosts), 'An abandoned bus must release its backlog');
     Check(lSub.WaitAndUnsubscribe(cWaitMs));
+    if aMode = TmaxDelivery.Async then
+      CheckEquals(1, lHits)
+    else
+      Check(lHits < aPosts, 'The backlog of a released bus must not run');
   finally
     lGate.Free;
   end;
@@ -755,6 +813,16 @@ begin
 end;
 
 procedure TTestAsyncLane.SchedulerSwapMovesTheBacklog;
+begin
+  SchedulerSwapMoves(TmaxDelivery.Async);
+end;
+
+procedure TTestAsyncLane.SchedulerSwapMovesAParallelBacklog;
+begin
+  SchedulerSwapMoves(TmaxDelivery.Parallel);
+end;
+
+procedure TTestAsyncLane.SchedulerSwapMoves(aMode: TmaxDelivery);
 var
   lBus: ImaxBus;
   lNew, lOld: THeldScheduler;
@@ -776,7 +844,7 @@ begin
       procedure(const aValue: Integer)
       begin
         lOrder := lOrder * 10 + aValue;
-      end, TmaxDelivery.Async);
+      end, aMode);
     PostRange(lBus, 1, 3);
     maxSetAsyncScheduler(lNew);
     lOld.Step;
@@ -806,7 +874,7 @@ begin
     procedure(const aValue: Integer)
     begin
       lOrder := lOrder + 'a' + IntToStr(aValue);
-      if aValue = 2 then
+      if aValue = 1 then
         lSecond.Unsubscribe;
     end, TmaxDelivery.Async);
   lSecond := maxBusObj(lBus).Subscribe<Integer>(
@@ -823,6 +891,16 @@ begin
 end;
 
 procedure TTestAsyncLane.HandlerFailureKeepsTheLaneRunning;
+begin
+  HandlerFailureKeepsRunning(TmaxDelivery.Async);
+end;
+
+procedure TTestAsyncLane.HandlerFailureKeepsAParallelLaneRunning;
+begin
+  HandlerFailureKeepsRunning(TmaxDelivery.Parallel);
+end;
+
+procedure TTestAsyncLane.HandlerFailureKeepsRunning(aMode: TmaxDelivery);
 var
   lBus: ImaxBus;
   lErrors, lHits: Integer;
@@ -839,7 +917,7 @@ begin
       if aValue = 2 then
         raise EConvertError.Create('expected');
       Inc(lHits);
-    end, TmaxDelivery.Async);
+    end, aMode);
   maxSetAsyncErrorHandler(
     procedure(const aTopic: string; const aError: Exception)
     begin
@@ -1203,6 +1281,278 @@ begin
   CheckEquals('a1a2', lOrder);
   lHeld.Drain;
   CheckEquals('a1a2b1b2', lOrder);
+end;
+
+procedure TTestAsyncLane.ClearReleasesTheLaneOfARemovedSubscriber;
+var
+  i, lReleased: Integer;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lSub: ImaxSubscription;
+begin
+  lReleased := 0;
+  lGate := TTestGate.Create;
+  try
+    lBus := TmaxBus.Create(TmaxRawThreadScheduler.Create);
+    lSub := maxBusObj(lBus).Subscribe<IInterface>(
+      procedure(const aValue: IInterface)
+      begin
+        lGate.Started.SetEvent;
+        lGate.Release.WaitFor(cWaitMs);
+      end, TmaxDelivery.Async);
+    try
+      for i := 1 to 100 do
+        PostPayload(lBus, lReleased);
+      Check(lGate.Started.WaitFor(cWaitMs) = wrSignaled);
+      lSub.Unsubscribe;
+      lBus.Clear;
+      CheckEquals(99, lReleased, 'Clear must find the running lane of a removed subscriber');
+    finally
+      lGate.Release.SetEvent;
+    end;
+    Check(CountReached(lReleased, 100));
+    Check(lSub.WaitAndUnsubscribe(cWaitMs));
+  finally
+    lGate.Free;
+  end;
+end;
+
+procedure TTestAsyncLane.RefusalAfterAHandlerErrorSkipsTheLanes;
+var
+  lBus: ImaxBus;
+  lErrors, lHits: Integer;
+  lHeld: THeldScheduler;
+  lSubs: array[1..3] of ImaxSubscription;
+begin
+  lErrors := 0;
+  lHits := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      raise EConvertError.Create('expected');
+    end);
+  lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Main);
+  lSubs[3] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      Inc(lHits);
+    end, TmaxDelivery.Async);
+  maxSetMainThreadPolicy(Strict);
+  try
+    RunTestWorker(
+      procedure
+      begin
+        lErrors := CountPostErrors(lBus);
+      end);
+    lHeld.Drain;
+  finally
+    maxSetMainThreadPolicy(DegradeToPosting);
+  end;
+  CheckEquals(2, lErrors, 'The poster needs the handler error and the refusal');
+  CheckEquals(0, lHits, 'A refused post must not reach the Async subscriber');
+end;
+
+procedure TTestAsyncLane.QueuedRefusalLeavesTheLanesAlone;
+var
+  lBus: ImaxBus;
+  lErrors, lSum: Integer;
+  lHeld: THeldScheduler;
+  lSubs: array[1..3] of ImaxSubscription;
+begin
+  lErrors := 0;
+  lSum := 0;
+  lHeld := THeldScheduler.Create;
+  lBus := TmaxBus.Create(lHeld);
+  lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Background);
+  lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Main);
+  lSubs[3] := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+      lSum := lSum * 10 + aValue;
+    end, TmaxDelivery.Async);
+  maxSetMainThreadPolicy(Strict);
+  try
+    // The first batch waits for its Background handler, so nobody can refuse the second post yet.
+    PostRange(lBus, 2, 2);
+    RunTestWorker(
+      procedure
+      begin
+        lErrors := CountPostErrors(lBus);
+      end);
+    lHeld.Drain;
+  finally
+    maxSetMainThreadPolicy(DegradeToPosting);
+  end;
+  CheckEquals(0, lErrors);
+  CheckEquals(21, lSum, 'An accepted post must reach the Async subscriber');
+end;
+
+procedure TTestAsyncLane.PosterSeesOnlyItsOwnRejections;
+var
+  lAsyncErrors: Integer;
+  lBus: ImaxBus;
+  lFirst, lSecond: ImaxSubscription;
+  lScheduler: TInlineScheduler;
+begin
+  lAsyncErrors := 0;
+  lScheduler := TInlineScheduler.Create;
+  lBus := TmaxBus.Create(lScheduler);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Async);
+  lSecond := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Async);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      Inc(lAsyncErrors);
+    end);
+  try
+    lScheduler.Failing := True;
+    // Another post arrives while the scheduler refuses the first one.
+    lScheduler.OnReject :=
+      procedure
+      begin
+        lSecond.Unsubscribe;
+        PostRange(lBus, 2, 2);
+      end;
+    CheckEquals(1, CountPostErrors(lBus), 'The poster must not get the errors of another post');
+    CheckEquals(1, lAsyncErrors, 'The other post must report its lost callback');
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+  lFirst.Unsubscribe;
+  lSecond := nil;
+end;
+
+procedure TTestAsyncLane.RejectedReplayIsNeverThePostersError;
+var
+  lBus: ImaxBus;
+  lErrors: string;
+  lFirst, lLate: ImaxSubscription;
+  lScheduler: TInlineScheduler;
+begin
+  lErrors := '';
+  lScheduler := TInlineScheduler.Create;
+  lBus := TmaxBus.Create(lScheduler);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  lFirst := maxBusObj(lBus).Subscribe<Integer>(
+    procedure(const aValue: Integer)
+    begin
+    end, TmaxDelivery.Async);
+  maxSetAsyncErrorHandler(
+    procedure(const aTopic: string; const aError: Exception)
+    begin
+      lErrors := lErrors + aError.ClassName + '/';
+    end);
+  try
+    lScheduler.Failing := True;
+    lScheduler.OnReject :=
+      procedure
+      begin
+        lLate := maxBusObj(lBus).Subscribe<Integer>(
+          procedure(const aValue: Integer)
+          begin
+          end, TmaxDelivery.Async);
+      end;
+    CheckEquals(1, CountPostErrors(lBus));
+    CheckEquals('EInvalidOpException/', lErrors, 'The hook must see the lost replay');
+    CheckEquals(UInt64(1), maxBusObj(lBus).GetStatsFor<Integer>.ExceptionsTotal);
+    Check(lLate.IsActive);
+  finally
+    maxSetAsyncErrorHandler(nil);
+  end;
+  lFirst.Unsubscribe;
+  lLate := nil;
+end;
+
+procedure TTestAsyncLane.ReplayNeverRepeatsAnEvent;
+const
+  cRounds = 20000;
+var
+  i, lBad, lHits, lLast, lStop: Integer;
+  lBus: ImaxBus;
+  lSub: ImaxSubscription;
+  lWorkers: TObjectList<TThread>;
+begin
+  lBad := 0;
+  lStop := 0;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  PostRange(lBus, 1, 1);
+  lWorkers := StartWorkers(1,
+    procedure(aWorker: Integer)
+    var
+      lValue: Integer;
+    begin
+      lValue := 1;
+      while TInterlocked.CompareExchange(lStop, 0, 0) = 0 do
+      begin
+        Inc(lValue);
+        PostRange(lBus, lValue, lValue);
+      end;
+    end);
+  for i := 1 to cRounds do
+  begin
+    lHits := 0;
+    lLast := 0;
+    lSub := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        if (lLast <> 0) and (aValue <> lLast + 1) then
+          Inc(lBad);
+        lLast := aValue;
+        TInterlocked.Increment(lHits);
+      end, TmaxDelivery.Async);
+    // A repeated event would follow the replay at once.
+    SpinUntil(lHits, 3);
+    if not lSub.WaitAndUnsubscribe(cWaitMs) then
+      Inc(lBad);
+  end;
+  TInterlocked.Exchange(lStop, 1);
+  FinishWorkers(lWorkers);
+  CheckEquals(0, lBad, 'A new subscriber got one event twice or missed one');
+end;
+
+procedure TTestAsyncLane.SubscribingDestructorGetsTheEventOnce;
+var
+  lBus: ImaxBus;
+  lHits: Integer;
+  lSub: ImaxSubscription;
+begin
+  lHits := 0;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  maxBusObj(lBus).EnableSticky<IInterface>(True);
+  // The bus drops this event while it retains the next one. That is the middle of a post.
+  maxBusObj(lBus).Post<IInterface>(TLeavingEvent.Create(
+    procedure
+    begin
+      lSub := maxBusObj(lBus).Subscribe<IInterface>(
+        procedure(const aValue: IInterface)
+        begin
+          Inc(lHits);
+        end, TmaxDelivery.Async);
+    end));
+  maxBusObj(lBus).Post<IInterface>(nil);
+  Check(lSub <> nil);
+  CheckEquals(1, lHits, 'The subscriber got the event as a replay and as a post');
+  lSub.Unsubscribe;
+  lSub := nil;
 end;
 
 { TTestTopicClaim }
