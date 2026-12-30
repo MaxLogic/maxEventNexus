@@ -579,7 +579,6 @@ type
     procedure RemoveByTarget(const aTarget: TObject); override;
     procedure SetSticky(aEnable: boolean); override;
     procedure ResetTopic; override;
-    procedure Cache(const aEvent: t);
     procedure CacheLocked(const aEvent: t); inline;
     function TryGetCached(out aEvent: t): boolean;
     function HasDeferredSubscribers: boolean;
@@ -838,21 +837,20 @@ type
       const aSubs: TArray<TTypedSubscriber<t>>;
       const aEvent: t; out aQueued: Boolean): Boolean;
     function DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
-      aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
     function DescribePost<t>(aTopic: TTypedTopic<t>; const aAutoSubs: TArray<TmaxAutoBridgeSnapshot>): TPostStatus;
     function ClassifyPost(const aStatus: TPostStatus; aAccepted, aMailboxAccepted: Boolean): TmaxPostResult;
     function FindTypedTopic<t>(aKey: PTypeInfo; aUseCache: Boolean): TTypedTopic<t>;
-    function PublishTypedPayload<t>(const aEvent: t; aTryPost: Boolean;
+    function PublishTypedPayload<t>(const aEvent: t;
       out aMailboxAccepted: Boolean): Boolean;
     function FindGuidTopic<t>(const aGuid: TGuid; aUseCache: Boolean): TTypedTopic<t>;
-    function PublishGuidPayload<t>(const aEvent: t; aTryPost: Boolean;
+    function PublishGuidPayload<t>(const aEvent: t;
       out aMailboxAccepted: Boolean): Boolean;
     function FindNamedTypedTopic<t>(const aName: TmaxString): TTypedTopic<t>;
-    function PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t; aTryPost: Boolean;
+    function PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t;
       out aMailboxAccepted: Boolean): Boolean;
     function FindNamedTopic(const aName: TmaxString): TNamedTopic;
-    function ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean;
-      out aCacheOnly: Boolean): TNamedTopic;
+    function ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean): TNamedTopic;
     procedure PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
     function InvokeNamedSubscriber(aTopic: TNamedTopic; const aSub: TNamedSubscriber;
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer): Boolean;
@@ -862,7 +860,7 @@ type
       aKind: TmaxDispatchSubscriberKind; aIndex: Integer);
     procedure DispatchNamedSnapshot(var aDispatch: TNamedDispatch; const aSubs: TArray<TNamedSubscriber>;
       const aWildcards: TArray<TNamedWildcardSubscriber>);
-    function PublishNamed(const aName: TmaxString; aTryPost: Boolean): TmaxPostResult;
+    function PublishNamed(const aName: TmaxString): TmaxPostResult;
     function EnterTypedSubscriber<t>(const aTopic: TTypedTopic<t>; const aSub: TTypedSubscriber<t>; out aFrame: TmaxInvocation): Boolean;
     class procedure InvokeTraced<t>(const aTopicName: TmaxString; aMode: TmaxDelivery; aToken: TmaxSubscriptionToken;
       const aHandler: TmaxProcOf<t>; const aValue: t; aIndex: Integer); static;
@@ -896,6 +894,8 @@ type
     function RequireMailbox(const aMailbox: ImaxMailbox): ImaxBusMailbox;
     procedure ReplayQueued<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; aSub: TTypedSubscriber<t>;
       aValue: t; aRemoveOnFault: Boolean);
+    function AttachMailbox<t>(aTopic: TTypedTopic<t>; const aMailbox: ImaxMailbox; const aInternal: ImaxBusMailbox;
+      const aHandler: TmaxProcOf<t>; const aKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
     function SubscribeHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxProcOf<t>;
       aMode: TmaxDelivery; aTarget: TObject; aTrackWeakTarget, aRemoveOnFault: Boolean): ImaxSubscription;
     function SubscribeObjectHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxObjProcOf<t>;
@@ -1023,7 +1023,7 @@ type
     procedure RemoveByTarget(const aTarget: TObject); override;
     procedure SetSticky(aEnable: boolean); override;
     procedure ResetTopic; override;
-    procedure Cache;
+    function CacheAndSnapshot: TArray<TNamedSubscriber>;
     function HasCached: boolean;
   end;
 
@@ -3629,18 +3629,6 @@ begin
   lUndelivered := nil;
 end;
 
-procedure TTypedTopic<t>.Cache(const aEvent: t);
-begin
-  if TInterlocked.CompareExchange(fStickyFast, 0, 0) = 0 then
-    Exit;
-  TMonitor.Enter(Self);
-  try
-    CacheLocked(aEvent);
-  finally
-    TMonitor.Exit(Self);
-  end;
-end;
-
 procedure TTypedTopic<t>.CacheLocked(const aEvent: t);
 begin
   if not fSticky then
@@ -3980,12 +3968,14 @@ begin
   end;
 end;
 
-procedure TNamedTopic.Cache;
+// One step, so a new subscriber gets the signal either from the list or as a replay.
+function TNamedTopic.CacheAndSnapshot: TArray<TNamedSubscriber>;
 begin
   TMonitor.Enter(Self);
   try
     if fSticky then
       fHasLast := True;
+    Result := Snapshot;
   finally
     TMonitor.Exit(Self);
   end;
@@ -5281,8 +5271,9 @@ begin
         TmaxTopicBase.ReportAsyncError(fTopicName, e);
     end;
   finally
+    // An early exit still owns the lane. The crew must not keep a pointer to a freed one.
     if lLane <> nil then
-      lLane._Release;
+      Pause(lLane);
     fLifetime.Leave(lPin);
   end;
 end;
@@ -5318,19 +5309,27 @@ begin
     Wake;
 end;
 
+// Ends this worker's hold on its lane and always clears aLane.
 procedure TCrewRunner<T>.Pause(var aLane: TLaneQueue<T>);
+var
+  lIdle: TLaneQueue<T>;
 begin
+  lIdle := aLane;
+  aLane := nil;
   TmaxTopicBase.EnterBusy(fTopic);
   try
-    if fCrew.fClosed <> 0 then
-      Exit;
-    Dec(fCrew.fWorkers);
-    // The list keeps the reference of a lane that still holds values.
-    if (aLane.fMode = Async) and not fCrew.ReturnLocked(aLane) then
-      aLane := nil;
+    if fCrew.fClosed = 0 then
+    begin
+      Dec(fCrew.fWorkers);
+      // The list keeps the reference of a lane that still holds values.
+      if (lIdle.fMode = Async) and not fCrew.ReturnLocked(lIdle) then
+        lIdle := nil;
+    end;
   finally
     TMonitor.Exit(fTopic);
   end;
+  if lIdle <> nil then
+    lIdle._Release;
 end;
 
 procedure TCrewRunner<T>.Deliver(aLane: TLaneQueue<T>; const aValue: T);
@@ -6528,6 +6527,27 @@ begin
   Result := TmaxTypedSubscription<t>.Create(aTopic, lSub.Token, lSub.State);
 end;
 
+function TmaxBus.AttachMailbox<t>(aTopic: TTypedTopic<t>; const aMailbox: ImaxMailbox;
+  const aInternal: ImaxBusMailbox; const aHandler: TmaxProcOf<t>; const aKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
+var
+  lLast: t;
+  lReplay: Boolean;
+  lState: ImaxSubscriptionState;
+  lToken: TmaxSubscriptionToken;
+begin
+  // One step, so a concurrent post arrives either through the list or as the replay.
+  TMonitor.Enter(aTopic);
+  try
+    lToken := aTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, aInternal, aKeyOf);
+    lReplay := aTopic.TryGetCached(lLast);
+  finally
+    TMonitor.Exit(aTopic);
+  end;
+  if lReplay and (TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0) then
+    TryPostMailboxTypedDispatchItem<t>(aInternal, aTopic, aHandler, lLast, lToken, lState, aKeyOf);
+  Result := TmaxTypedSubscription<t>.Create(aTopic, lToken, lState);
+end;
+
 function TmaxBus.SubscribeObjectHandler<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aHandler: TmaxObjProcOf<t>;
       aMode: TmaxDelivery; aTrackWeakTarget: Boolean): ImaxSubscription;
 var
@@ -6668,9 +6688,6 @@ function TmaxBus.SubscribeIn<t>(const aMailbox: ImaxMailbox; const aHandler: Tma
   const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
 var
   lInternalMailbox: ImaxBusMailbox;
-  lState: ImaxSubscriptionState;
-  lToken: TmaxSubscriptionToken;
-  lLast: t;
   lCreated: Boolean;
   lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
@@ -6680,21 +6697,12 @@ begin
   TMonitor.Enter(fTypedLock);
   try
     lTopic := EnsureTypedLocked<t>(lSettings, lCreated);
-    lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, lInternalMailbox,
-      aMailboxCoalesceKeyOf);
   finally
     TMonitor.Exit(fTypedLock);
   end;
   if lCreated then
     PublishMetricTypedTopic(lSettings.Key, lTopic);
-  if lTopic.TryGetCached(lLast) then
-  begin
-    if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
-      TryPostMailboxTypedDispatchItem<t>(lInternalMailbox, lTopic, aHandler, lLast, lToken, lState,
-        aMailboxCoalesceKeyOf);
-  end;
-
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+  Result := AttachMailbox<t>(lTopic, aMailbox, lInternalMailbox, aHandler, aMailboxCoalesceKeyOf);
 end;
 
 function TmaxBus.SubscribeTypedObjInternal<t>(const aHandler: TmaxObjProcOf<t>; aMode: TmaxDelivery;
@@ -6747,7 +6755,7 @@ begin
 end;
 
 function TmaxBus.DeliverPayload<t>(aTopic: TTypedTopic<t>; const aMetric: TmaxString; const aEvent: t;
-      aCacheOnly: Boolean; out aMailboxAccepted: Boolean): Boolean;
+      out aMailboxAccepted: Boolean): Boolean;
 var
   lSubs: TArray<TTypedSubscriber<t>>;
   lEpoch: Int64;
@@ -6757,11 +6765,7 @@ begin
   aMailboxAccepted := False;
   if aTopic <> nil then
   begin
-    if aCacheOnly then
-    begin
-      aTopic.Cache(aEvent);
-      aTopic.AddPost;
-    end else if aTopic.HasCoalesce then
+    if aTopic.HasCoalesce then
     begin
       lSubs := aTopic.CacheAndSnapshot(aEvent);
       aTopic.AddPost;
@@ -6828,20 +6832,19 @@ begin
   end;
 end;
 
-function TmaxBus.PublishTypedPayload<t>(const aEvent: t; aTryPost: Boolean;
+function TmaxBus.PublishTypedPayload<t>(const aEvent: t;
       out aMailboxAccepted: Boolean): Boolean;
 var
   lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
   lMetric: TmaxString;
-  lAttributed, lCreated, lCacheOnly: Boolean;
+  lAttributed, lCreated: Boolean;
 begin
   lTopic := FindTypedTopic<t>(TypeInfo(t), True);
   // The caller may have missed the topic because another type uses the same cache slot.
   SyncAttributed<t>(lTopic);
   if TryPostDirect<t>(lTopic, aEvent, Result, aMailboxAccepted) then
     Exit;
-  lCacheOnly := False;
   if lTopic = nil then
   begin
     lAttributed := HasAttributed(tfTyped, TypeInfo(t), '', TGUID.Empty);
@@ -6857,7 +6860,6 @@ begin
       end;
       if lCreated then
         PublishMetricTypedTopic(TypeInfo(t), lTopic);
-      lCacheOnly := aTryPost and not lAttributed;
     end;
   end else begin
     lMetric := lTopic.MetricName;
@@ -6868,7 +6870,7 @@ begin
     end;
   end;
   SyncAttributed<t>(lTopic);
-  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lCacheOnly, aMailboxAccepted);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, aMailboxAccepted);
 end;
 
 function TmaxBus.FindGuidTopic<t>(const aGuid: TGuid; aUseCache: Boolean): TTypedTopic<t>;
@@ -6889,21 +6891,20 @@ begin
   end;
 end;
 
-function TmaxBus.PublishGuidPayload<t>(const aEvent: t; aTryPost: Boolean;
+function TmaxBus.PublishGuidPayload<t>(const aEvent: t;
       out aMailboxAccepted: Boolean): Boolean;
 var
   lGuid: TGuid;
   lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
   lMetric: TmaxString;
-  lAttributed, lCreated, lCacheOnly: Boolean;
+  lAttributed, lCreated: Boolean;
 begin
   lGuid := GuidForType(TypeInfo(t));
   lTopic := FindGuidTopic<t>(lGuid, True);
   SyncAttributed<t>(lTopic);
   if TryPostDirect<t>(lTopic, aEvent, Result, aMailboxAccepted) then
     Exit;
-  lCacheOnly := False;
   if lTopic = nil then
   begin
     lAttributed := HasAttributed(tfGuid, TypeInfo(t), '', lGuid);
@@ -6919,7 +6920,6 @@ begin
       end;
       if lCreated then
         PublishMetricGuidTopic(lGuid, lTopic);
-      lCacheOnly := aTryPost and not lAttributed;
     end;
   end else begin
     lMetric := lTopic.MetricName;
@@ -6930,7 +6930,7 @@ begin
     end;
   end;
   SyncAttributed<t>(lTopic);
-  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lCacheOnly, aMailboxAccepted);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, aMailboxAccepted);
 end;
 
 function TmaxBus.FindNamedTypedTopic<t>(const aName: TmaxString): TTypedTopic<t>;
@@ -6950,20 +6950,19 @@ begin
   end;
 end;
 
-function TmaxBus.PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t; aTryPost: Boolean;
+function TmaxBus.PublishNamedTypedPayload<t>(const aName: TmaxString; const aEvent: t;
       out aMailboxAccepted: Boolean): Boolean;
 var
   lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
   lMetric: TmaxString;
-  lAttributed, lCreated, lCacheOnly: Boolean;
+  lAttributed, lCreated: Boolean;
 begin
   aMailboxAccepted := False;
   lTopic := FindNamedTypedTopic<t>(aName);
   SyncAttributed<t>(lTopic);
   if TryPostDirect<t>(lTopic, aEvent, Result, aMailboxAccepted) then
     Exit;
-  lCacheOnly := False;
   if lTopic <> nil then
   begin
     lMetric := lTopic.MetricName;
@@ -6986,11 +6985,10 @@ begin
       end;
       if lCreated then
         PublishMetricNamedTypedTopic(aName, TypeInfo(t), lTopic);
-      lCacheOnly := aTryPost and lCreated and not lAttributed;
     end;
   end;
   SyncAttributed<t>(lTopic);
-  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, lCacheOnly, aMailboxAccepted);
+  Result := DeliverPayload<t>(lTopic, lMetric, aEvent, aMailboxAccepted);
 end;
 
 // Handles plain Posting or Async topics. False leaves the post untouched for the general path.
@@ -7082,14 +7080,14 @@ var
   lAccepted, lMailboxAccepted: Boolean;
 begin
   if not TryPostDirect<t>(TTypedTopic<t>(fTypedHot[HotTopicSlot(TypeInfo(t))]), aEvent, lAccepted, lMailboxAccepted) then
-    PublishTypedPayload<t>(aEvent, False, lMailboxAccepted);
+    PublishTypedPayload<t>(aEvent, lMailboxAccepted);
 end;
 
 function TmaxBus.TryPostTypedWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
 begin
   aMailboxAccepted := False;
   if not TryPostDirect<t>(TTypedTopic<t>(fTypedHot[HotTopicSlot(TypeInfo(t))]), aEvent, Result, aMailboxAccepted) then
-    Result := PublishTypedPayload<t>(aEvent, True, aMailboxAccepted);
+    Result := PublishTypedPayload<t>(aEvent, aMailboxAccepted);
 end;
 
 function TmaxBus.TryPost<t>(const aEvent: t): boolean;
@@ -7186,10 +7184,17 @@ end;
 function TmaxBus.AttachNamed(aTopic: TNamedTopic; const aMetric: TmaxString; const aHandler: TmaxProc;
   aMode: TmaxDelivery; aTarget: TObject): ImaxSubscription;
 var
+  lReplay: Boolean;
   lSub: TNamedSubscriber;
 begin
-  lSub := aTopic.RegisterSubscriber(aHandler, aMode, nil, nil, aTarget);
-  if aTopic.HasCached then
+  TMonitor.Enter(aTopic);
+  try
+    lSub := aTopic.RegisterSubscriber(aHandler, aMode, nil, nil, aTarget);
+    lReplay := aTopic.HasCached;
+  finally
+    TMonitor.Exit(aTopic);
+  end;
+  if lReplay then
     aTopic.Enqueue(
       procedure
       begin
@@ -7208,7 +7213,7 @@ var
   lToken: TmaxSubscriptionToken;
   lMailboxGeneration: Int64;
   lItem: ImaxMailboxWorkItem;
-  lCreated: Boolean;
+  lCreated, lReplay: Boolean;
   lSettings: TTopicSettings;
   lTopic: TNamedTopic;
 begin
@@ -7217,13 +7222,19 @@ begin
   TMonitor.Enter(fNamedLock);
   try
     lTopic := EnsureNamedLocked(lSettings, lCreated);
-    lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, aMailbox, lInternalMailbox);
   finally
     TMonitor.Exit(fNamedLock);
   end;
   if lCreated then
     PublishMetricNamedTopic(lSettings.Name, lTopic);
-  if lTopic.HasCached then
+  TMonitor.Enter(lTopic);
+  try
+    lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, aMailbox, lInternalMailbox);
+    lReplay := lTopic.HasCached;
+  finally
+    TMonitor.Exit(lTopic);
+  end;
+  if lReplay then
   begin
     lMailboxGeneration := CurrentMailboxGeneration;
     if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
@@ -7270,13 +7281,11 @@ begin
   end;
 end;
 
-function TmaxBus.ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean;
-      out aCacheOnly: Boolean): TNamedTopic;
+function TmaxBus.ResolveNamedPost(const aName: TmaxString; aHasWildcard: Boolean): TNamedTopic;
 var
   lSettings: TTopicSettings;
   lCreated: Boolean;
 begin
-  aCacheOnly := False;
   Result := FindNamedTopic(aName);
   if Result <> nil then
     Exit;
@@ -7291,7 +7300,6 @@ begin
   end;
   if lCreated then
     PublishMetricNamedTopic(aName, Result);
-  aCacheOnly := not aHasWildcard;
 end;
 
 procedure TmaxBus.PostNamedMailbox(var aDispatch: TNamedDispatch; const aSub: TNamedSubscriber);
@@ -7417,32 +7425,25 @@ begin
     raise EmaxDispatchError.Create(aDispatch.Errors, aDispatch.Details);
 end;
 
-function TmaxBus.PublishNamed(const aName: TmaxString; aTryPost: Boolean): TmaxPostResult;
+function TmaxBus.PublishNamed(const aName: TmaxString): TmaxPostResult;
 var
   lDispatch: TNamedDispatch;
   lSubs: TArray<TNamedSubscriber>;
   lWildcards: TArray<TNamedWildcardSubscriber>;
-  lCacheOnly, lInline: Boolean;
+  lInline: Boolean;
 begin
   lWildcards := SnapshotNamedWildcardMatches(aName);
   lDispatch := Default(TNamedDispatch);
-  lDispatch.Topic := ResolveNamedPost(aName, Length(lWildcards) <> 0, lCacheOnly);
+  lDispatch.Topic := ResolveNamedPost(aName, Length(lWildcards) <> 0);
   if lDispatch.Topic = nil then
     Exit(TmaxPostResult.NoTopic);
-  if lCacheOnly and aTryPost then
-  begin
-    lDispatch.Topic.Cache;
-    lDispatch.Topic.AddPost;
-    Exit(TmaxPostResult.DispatchedInline);
-  end;
   lDispatch.Metric := lDispatch.Topic.MetricName;
   if lDispatch.Metric = '' then
   begin
     lDispatch.Metric := NamedMetricName(aName);
     lDispatch.Topic.SetMetricName(lDispatch.Metric);
   end;
-  lSubs := lDispatch.Topic.Snapshot;
-  lDispatch.Topic.Cache;
+  lSubs := lDispatch.Topic.CacheAndSnapshot;
   lDispatch.Topic.AddPost;
   if (Length(lSubs) = 0) and (Length(lWildcards) = 0) then
     Exit(TmaxPostResult.DispatchedInline);
@@ -7463,17 +7464,17 @@ end;
 
 procedure TmaxBus.PostNamed(const aName: TmaxString);
 begin
-  PublishNamed(aName, False);
+  PublishNamed(aName);
 end;
 
 function TmaxBus.TryPostNamed(const aName: TmaxString): boolean;
 begin
-  Result := PublishNamed(aName, True) <> TmaxPostResult.Dropped;
+  Result := PublishNamed(aName) <> TmaxPostResult.Dropped;
 end;
 
 function TmaxBus.PostResultNamed(const aName: TmaxString): TmaxPostResult;
 begin
-  Result := PublishNamed(aName, True);
+  Result := PublishNamed(aName);
 end;
 
 function TmaxBus.PostDelayedNamed(const aName: TmaxString; aDelayMs: Cardinal): ImaxDelayedPost;
@@ -7518,9 +7519,6 @@ function TmaxBus.SubscribeNamedOfIn<t>(const aName: TmaxString; const aMailbox: 
   const aHandler: TmaxProcOf<t>; const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
 var
   lInternalMailbox: ImaxBusMailbox;
-  lState: ImaxSubscriptionState;
-  lToken: TmaxSubscriptionToken;
-  lLast: t;
   lCreated: Boolean;
   lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
@@ -7530,21 +7528,12 @@ begin
   TMonitor.Enter(fNamedTypedLock);
   try
     lTopic := EnsureNamedTypedLocked<t>(lSettings, lCreated);
-    lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, lInternalMailbox,
-      aMailboxCoalesceKeyOf);
   finally
     TMonitor.Exit(fNamedTypedLock);
   end;
   if lCreated then
     PublishMetricNamedTypedTopic(lSettings.Name, lSettings.Key, lTopic);
-  if lTopic.TryGetCached(lLast) then
-  begin
-    if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
-      TryPostMailboxTypedDispatchItem<t>(lInternalMailbox, lTopic, aHandler, lLast, lToken, lState,
-        aMailboxCoalesceKeyOf);
-  end;
-
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+  Result := AttachMailbox<t>(lTopic, aMailbox, lInternalMailbox, aHandler, aMailboxCoalesceKeyOf);
 end;
 
 function TmaxBus.SubscribeNamedOfObjInternal<t>(const aName: TmaxString; const aHandler: TmaxObjProcOf<t>;
@@ -7582,13 +7571,13 @@ procedure TmaxBus.PostNamedOf<t>(const aName: TmaxString; const aEvent: t);
 var
   lMailboxAccepted: Boolean;
 begin
-  PublishNamedTypedPayload<t>(aName, aEvent, False, lMailboxAccepted);
+  PublishNamedTypedPayload<t>(aName, aEvent, lMailboxAccepted);
 end;
 
 function TmaxBus.TryPostNamedOfWithMailboxOutcome<t>(const aName: TmaxString; const aEvent: t;
   out aMailboxAccepted: Boolean): Boolean;
 begin
-  Result := PublishNamedTypedPayload<t>(aName, aEvent, True, aMailboxAccepted);
+  Result := PublishNamedTypedPayload<t>(aName, aEvent, aMailboxAccepted);
 end;
 
 function TmaxBus.TryPostNamedOf<t>(const aName: TmaxString; const aEvent: t): boolean;
@@ -7669,9 +7658,6 @@ function TmaxBus.SubscribeGuidOfIn<t>(const aMailbox: ImaxMailbox; const aHandle
   const aMailboxCoalesceKeyOf: TmaxKeyFunc<t>): ImaxSubscription;
 var
   lInternalMailbox: ImaxBusMailbox;
-  lState: ImaxSubscriptionState;
-  lToken: TmaxSubscriptionToken;
-  lLast: t;
   lCreated: Boolean;
   lSettings: TTopicSettings;
   lTopic: TTypedTopic<t>;
@@ -7681,21 +7667,12 @@ begin
   TMonitor.Enter(fGuidLock);
   try
     lTopic := EnsureGuidLocked<t>(lSettings, lCreated);
-    lToken := lTopic.Add(aHandler, TmaxDelivery.Posting, lState, nil, True, aMailbox, lInternalMailbox,
-      aMailboxCoalesceKeyOf);
   finally
     TMonitor.Exit(fGuidLock);
   end;
   if lCreated then
     PublishMetricGuidTopic(lSettings.Guid, lTopic);
-  if lTopic.TryGetCached(lLast) then
-  begin
-    if TInterlocked.CompareExchange(fMailboxClearActive, 0, 0) = 0 then
-      TryPostMailboxTypedDispatchItem<t>(lInternalMailbox, lTopic, aHandler, lLast, lToken, lState,
-        aMailboxCoalesceKeyOf);
-  end;
-
-  Result := TmaxTypedSubscription<t>.Create(lTopic, lToken, lState);
+  Result := AttachMailbox<t>(lTopic, aMailbox, lInternalMailbox, aHandler, aMailboxCoalesceKeyOf);
 end;
 
 function TmaxBus.SubscribeGuidOf<t>(const aHandler: TmaxProcOf<t>; aMode: TmaxDelivery): ImaxSubscription;
@@ -7750,14 +7727,14 @@ var
   lAccepted, lMailboxAccepted: Boolean;
 begin
   if not TryPostDirect<t>(TTypedTopic<t>(fGuidHot[HotTopicSlot(TypeInfo(t))]), aEvent, lAccepted, lMailboxAccepted) then
-    PublishGuidPayload<t>(aEvent, False, lMailboxAccepted);
+    PublishGuidPayload<t>(aEvent, lMailboxAccepted);
 end;
 
 function TmaxBus.TryPostGuidOfWithMailboxOutcome<t>(const aEvent: t; out aMailboxAccepted: Boolean): Boolean;
 begin
   aMailboxAccepted := False;
   if not TryPostDirect<t>(TTypedTopic<t>(fGuidHot[HotTopicSlot(TypeInfo(t))]), aEvent, Result, aMailboxAccepted) then
-    Result := PublishGuidPayload<t>(aEvent, True, aMailboxAccepted);
+    Result := PublishGuidPayload<t>(aEvent, aMailboxAccepted);
 end;
 
 function TmaxBus.TryPostGuidOf<t>(const aEvent: t): boolean;

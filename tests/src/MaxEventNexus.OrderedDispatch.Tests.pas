@@ -61,6 +61,8 @@ type
     procedure RejectedReplayIsNeverThePostersError;
     procedure ReplayNeverRepeatsAnEvent;
     procedure SubscribingDestructorGetsTheEventOnce;
+    procedure ReleasedBusForgetsAFreedLane;
+    procedure FirstStickyPostReachesAJoiningSubscriber;
   end;
 
   [TestFixture]
@@ -1553,6 +1555,159 @@ begin
   CheckEquals(1, lHits, 'The subscriber got the event as a replay and as a post');
   lSub.Unsubscribe;
   lSub := nil;
+end;
+
+type
+  TReusedBlocks = array[0..15] of PByte;
+
+const
+  cPattern = $55;
+
+// Takes over the memory of a freed lane, so a late write into it shows up.
+procedure ReuseFreedLanes(out aBlocks: TReusedBlocks);
+var
+  i: Integer;
+begin
+  for i := 0 to High(aBlocks) do
+  begin
+    GetMem(aBlocks[i], TLaneQueue<Integer>.InstanceSize);
+    FillChar(aBlocks[i]^, TLaneQueue<Integer>.InstanceSize, cPattern);
+  end;
+end;
+
+function CountChangedBytes(const aBlocks: TReusedBlocks): Integer;
+var
+  i, j: Integer;
+begin
+  Result := 0;
+  for i := 0 to High(aBlocks) do
+  begin
+    for j := 0 to TLaneQueue<Integer>.InstanceSize - 1 do
+      if aBlocks[i][j] <> cPattern then
+        Inc(Result);
+    FreeMem(aBlocks[i]);
+  end;
+end;
+
+procedure TTestAsyncLane.ReleasedBusForgetsAFreedLane;
+var
+  lBlocks: TReusedBlocks;
+  lBus: ImaxBus;
+  lGate: TTestGate;
+  lHeld: THeldScheduler;
+  lSubs: array[1..2] of ImaxSubscription;
+  lTask: array[1..2] of TmaxProc;
+  lWorkers: TObjectList<TThread>;
+begin
+  lGate := TTestGate.Create;
+  try
+    lHeld := THeldScheduler.Create;
+    lBus := TmaxBus.Create(lHeld);
+    lSubs[1] := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+        lGate.Started.SetEvent;
+        lGate.Release.WaitFor(cWaitMs);
+      end, TmaxDelivery.Async);
+    lSubs[2] := maxBusObj(lBus).Subscribe<Integer>(
+      procedure(const aValue: Integer)
+      begin
+      end, TmaxDelivery.Async);
+    PostRange(lBus, 1, 1);
+    lTask[1] := lHeld.Queue.Dequeue();
+    lWorkers := StartWorkers(1,
+      procedure(aWorker: Integer)
+      begin
+        lTask[1]();
+      end);
+    try
+      Check(lGate.Started.WaitFor(cWaitMs) = wrSignaled);
+      lTask[2] := lHeld.Queue.Dequeue();
+      // The crew now holds the only reference to the second lane.
+      lSubs[2].Unsubscribe;
+      lBus := nil;
+      // This worker finds an abandoned bus and lets the lane go while the first one still runs.
+      lTask[2]();
+      ReuseFreedLanes(lBlocks);
+    finally
+      lGate.Release.SetEvent;
+      FinishWorkers(lWorkers);
+    end;
+    CheckEquals(0, CountChangedBytes(lBlocks), 'A worker wrote into a freed lane');
+  finally
+    lGate.Free;
+  end;
+end;
+
+function CountSignal(aHits: PInteger): TmaxProc;
+begin
+  Result :=
+    procedure
+    begin
+      TInterlocked.Increment(aHits^);
+    end;
+end;
+
+function CountValue(aHits: PInteger): TmaxProcOf<Integer>;
+begin
+  Result :=
+    procedure(const aValue: Integer)
+    begin
+      TInterlocked.Increment(aHits^);
+    end;
+end;
+
+procedure TTestAsyncLane.FirstStickyPostReachesAJoiningSubscriber;
+const
+  cRounds = 3000;
+var
+  i, lBad: Integer;
+  lBus: ImaxBus;
+  lHits: array[0..3] of TArray<Integer>;
+  lMailbox: ImaxMailbox;
+  lReady: TArray<Integer>;
+  lSubs: TArray<ImaxSubscription>;
+begin
+  lBad := 0;
+  for i := 0 to High(lHits) do
+    SetLength(lHits[i], cRounds);
+  SetLength(lReady, cRounds);
+  SetLength(lSubs, 4 * cRounds);
+  lMailbox := TmaxMailbox.Create;
+  lBus := TmaxBus.Create(TInlineScheduler.Create);
+  maxBusObj(lBus).EnableSticky<Integer>(True);
+  for i := 0 to cRounds - 1 do
+    maxBusObj(lBus).EnableStickyNamed('s' + IntToStr(i), True);
+  // Each round uses new topics, so every post is the first one.
+  FinishWorkers(StartWorkers(2,
+    procedure(aWorker: Integer)
+    var
+      j: Integer;
+      lName: string;
+    begin
+      for j := 0 to cRounds - 1 do
+      begin
+        lName := 's' + IntToStr(j);
+        TInterlocked.Increment(lReady[j]);
+        SpinUntil(lReady[j], 2);
+        if aWorker = 0 then
+        begin
+          TThread.SpinWait(j mod 50);
+          maxBusObj(lBus).TryPostNamedOf<Integer>(lName, 1);
+          lBus.TryPostNamed(lName);
+        end else begin
+          lSubs[4 * j] := maxBusObj(lBus).SubscribeNamedOf<Integer>(lName, CountValue(@lHits[0][j]));
+          lSubs[4 * j + 1] := lBus.SubscribeNamed(lName, CountSignal(@lHits[1][j]));
+          lSubs[4 * j + 2] := maxBusObj(lBus).SubscribeNamedOfIn<Integer>(lName, lMailbox, CountValue(@lHits[2][j]));
+          lSubs[4 * j + 3] := maxBusObj(lBus).SubscribeNamedIn(lName, lMailbox, CountSignal(@lHits[3][j]));
+        end;
+      end;
+    end));
+  lMailbox.PumpAll;
+  for i := 0 to cRounds - 1 do
+    if (lHits[0][i] <> 1) or (lHits[1][i] <> 1) or (lHits[2][i] <> 1) or (lHits[3][i] <> 1) then
+      Inc(lBad);
+  CheckEquals(0, lBad, 'A joining subscriber got the first event twice or not at all');
 end;
 
 { TTestTopicClaim }

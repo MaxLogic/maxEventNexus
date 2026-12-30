@@ -8,7 +8,7 @@
 - Treat payload methods from `AutoSubscribe` like explicit subscribers. `Async` methods keep their order, and one attributed method no longer slows down posts to every other topic. (NEXUS-1207)
 - Deliver a sticky value before later posts when an `Async` subscriber joins. The replay could overlap or follow a newer event. (NEXUS-1207)
 - Post to a busy async topic without 16 ms pauses. A thread that waited for the topic lock could sleep for a whole Windows timer tick. (NEXUS-1207)
-- Give a subscriber that joins during a post the sticky event once. It could get it both as a replay and as a post. (NEXUS-1207)
+- Give a subscriber that joins during a post the sticky event once. It could get it twice, or miss it on the first `TryPost`. This covers payloads, signals and mailboxes. (NEXUS-1207)
 - Report a handler error together with a refused `Main` delivery. The refusal used to hide it. (NEXUS-1207)
 - Deliver a burst of async posts from a few scheduled workers instead of scheduling every callback separately. A worker returns to the pool after 15 ms so other topics get a turn. (NEXUS-1206)
 - Post to an idle typed or GUID topic with one atomic claim instead of the topic monitor and a copied subscriber list. Payload types that share a cache slot also use this path. (NEXUS-1206)
